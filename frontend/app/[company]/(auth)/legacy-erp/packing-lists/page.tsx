@@ -26,7 +26,15 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { CheckCircle2, FilePlus2, ImageOff, ListOrdered, ListX, Package, Plus, RotateCcw, Save, Search, Trash2, X } from "lucide-react";
+import { CheckCircle2, FilePlus2, ImageOff, ListOrdered, ListX, Package, Plus, Printer, RotateCcw, Save, Search, Trash2, X } from "lucide-react";
+import { openDocumentReport, type DocumentReportTarget } from "@/components/reports/open-document-report";
+
+// Print Packing List — the "Packing List" report (Legacy ERP → Manage Reports, data source "Packing
+// List"), opened for this saved list's RecId. Same report, data and layout as running it from Manage
+// Reports; nothing is saved by printing.
+const PACKING_LIST_REPORT: DocumentReportTarget = {
+  dataSource: "packing-list", field: "packingListId", reportName: "Packing List", sourceLabel: "Packing List",
+};
 import { legacyErpApi, plmApi } from "@/lib/nexuscore-api";
 import { currentAccountLabel } from "@/lib/legacy-erp/saved-line-refs";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
@@ -296,6 +304,13 @@ export default function PackingListPage() {
   };
   useWorkspaceDirty(isDirty, save);
 
+  // Prints the SAVED list (the report reads the database), so unsaved edits are pointed out, not saved.
+  const printPackingList = () => {
+    if (!id) return;
+    if (isDirty) toast.info("Printing the saved Packing List — save first to include your unsaved changes.");
+    void openDocumentReport(router, PACKING_LIST_REPORT, { id, label: form.packagingNo });
+  };
+
   const setApproval = async (approve: boolean) => {
     if (!id) return;
     if (approve && isDirty) { toast.error("Save your changes before approving."); return; }
@@ -421,6 +436,7 @@ export default function PackingListPage() {
           {mode === "view" && !isApproved && <Button size="sm" variant="outline" onClick={() => setMode("edit")}>Edit</Button>}
           {id && !isApproved && <Button size="sm" variant="outline" onClick={() => setApproval(true)}><CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />Approve</Button>}
           {id && isApproved && <Button size="sm" variant="outline" onClick={() => setApproval(false)}><RotateCcw className="mr-1.5 h-3.5 w-3.5" />Unapprove</Button>}
+          {id && <Button size="sm" variant="outline" onClick={printPackingList}><Printer className="mr-1.5 h-3.5 w-3.5" />Print Packing List</Button>}
           {!readOnly && <Button size="sm" onClick={save} disabled={saving || !isDirty}><Save className="mr-1.5 h-3.5 w-3.5" />{saving ? "Saving..." : "Save"}</Button>}
         </div>
       </div>

@@ -83,6 +83,11 @@ export function AutocompleteTextCell({
   // field was focused. Until then the list is only being shown, so Tab/Enter just leave/commit the
   // field instead of picking the first suggestion — merely tabbing through never changes the value.
   const [pickedSinceFocus, setPickedSinceFocus] = useState(false);
+  // Whether the user moved through the list with the arrow keys since the last keystroke. With the
+  // text emptied (clearing an optional lookup), Tab/Enter pick a suggestion only when the user
+  // actually arrowed to it — otherwise the empty value is committed, instead of the first option of
+  // the unfiltered list being picked behind the user's back.
+  const [navigatedSinceType, setNavigatedSinceType] = useState(false);
   const q = openOnFocus && !typedSinceFocus ? "" : value.trim().toLowerCase();
   // Matches Code AND Name (not just whichever of the two happens to be non-empty) — fields
   // built on this component may bind either one as the primary searchable value (e.g. Name
@@ -113,7 +118,7 @@ export function AutocompleteTextCell({
   // free text is never rejected just because nothing in the list matched it.
   const resolveHighlightedOrTyped = () => {
     setOpen(false);
-    const mayPick = !openOnFocus || pickedSinceFocus;
+    const mayPick = (!openOnFocus || pickedSinceFocus) && (value.trim() !== "" || navigatedSinceType);
     if (mayPick && filtered.length && highlighted >= 0 && highlighted < filtered.length) selectSuggestion(filtered[highlighted]);
     else onCommit(value);
   };
@@ -136,15 +141,15 @@ export function AutocompleteTextCell({
           value={value}
           disabled={disabled}
           placeholder={placeholder}
-          onChange={(v) => { onChange(v); setTypedSinceFocus(true); setPickedSinceFocus(true); setOpen(true); }}
-          onFocus={openOnFocus ? () => { setTypedSinceFocus(false); setPickedSinceFocus(false); setOpen(true); } : undefined}
+          onChange={(v) => { onChange(v); setTypedSinceFocus(true); setPickedSinceFocus(true); setNavigatedSinceType(false); setOpen(true); }}
+          onFocus={() => { setNavigatedSinceType(false); if (openOnFocus) { setTypedSinceFocus(false); setPickedSinceFocus(false); setOpen(true); } }}
           onClick={openOnFocus ? () => setOpen(true) : undefined}
           onBlur={() => { setOpen(false); onCommit(value); }}
           onDoubleClick={onDoubleClick}
           onKeyDown={(e) => {
             if (e.key === "Escape") { e.preventDefault(); setOpen(false); onCancel(); return; }
-            if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); setPickedSinceFocus(true); setHighlighted((h) => Math.min(h + 1, Math.max(filtered.length - 1, 0))); return; }
-            if (e.key === "ArrowUp") { e.preventDefault(); setPickedSinceFocus(true); setHighlighted((h) => Math.max(h - 1, 0)); return; }
+            if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); setPickedSinceFocus(true); setNavigatedSinceType(true); setHighlighted((h) => Math.min(h + 1, Math.max(filtered.length - 1, 0))); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setPickedSinceFocus(true); setNavigatedSinceType(true); setHighlighted((h) => Math.max(h - 1, 0)); return; }
             // Enter/Tab resolve immediately (same net effect as blur) rather than routing
             // through the grid's shared handleEditorKeyDown — that helper calls persistRow
             // synchronously off the row's current state, but resolving a brand-new typed value

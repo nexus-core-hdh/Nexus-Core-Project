@@ -95,7 +95,9 @@ export default function FinancialReceiptPage() {
 
   const hydrate = async (r: any) => {
     const cash = r.cashId ? await legacyErpApi.lookupTable("cash").then((all: any) => (Array.isArray(all) ? all : []).find((c: any) => String(c.id) === String(r.cashId))).catch(() => null) : null;
-    const costCenter = r.costCenterId ? await legacyErpApi.lookupTable("cost-center").then((all: any) => (Array.isArray(all) ? all : []).find((c: any) => String(c.id) === String(r.costCenterId))).catch(() => null) : null;
+    // By id (inactive included): the "cost-center" search lists active cost centers only, but a saved
+    // receipt must still show the cost center it was saved with.
+    const costCenter = r.costCenterId ? await legacyErpApi.lookupTableGet("cost-center", Number(r.costCenterId)).catch(() => null) : null;
     return sanitizeRecord({
       ...r,
       receiptDate: r.receiptDate ? String(r.receiptDate).slice(0, 10) : emptyForm.receiptDate,

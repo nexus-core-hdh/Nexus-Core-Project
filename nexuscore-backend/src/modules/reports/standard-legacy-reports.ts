@@ -5,6 +5,7 @@
 import type { ReportDefinitionInput, ReportFilter } from './report-builder.service';
 import { ORDER_FORM_SECTIONS, ORDER_FORM_SOURCE_KEY, ORDER_FORM_WORK_ORDER_FIELD } from './work-order-order-form.report';
 import { GATE_PASS_RECEIPT_FIELD, GATE_PASS_SECTIONS, GATE_PASS_SOURCE_KEY } from './inward-gate-pass.report';
+import { PACKING_LIST_FIELD, PACKING_LIST_REPORT_NAME, PACKING_LIST_SECTIONS, PACKING_LIST_SOURCE_KEY } from './packing-list.report';
 import { DYEING_FIELDS, DYEING_REPORT_NAME, DYEING_SECTIONS, DYEING_SOURCE_KEY } from './dyeing-follow-up.report';
 import {
   PROCESS_FOLLOW_UP_EMPTY_FIELD, PROCESS_FOLLOW_UP_FIELDS, PROCESS_FOLLOW_UP_REPORT_NAME, PROCESS_FOLLOW_UP_SECTIONS, PROCESS_FOLLOW_UP_SOURCE_KEY,
@@ -587,6 +588,15 @@ const DOCUMENTS: Def[] = [
     dataSource: GATE_PASS_SOURCE_KEY,
     columns: cols(...GATE_PASS_SECTIONS.map(([key]) => key)),
     filters: [ask(GATE_PASS_RECEIPT_FIELD, 'eq')],
+  },
+  {
+    // Run from Manage Reports (choose the Packing List), or from the Packing List screen's Print
+    // Packing List button (which passes the open list to the "ask when running" filter).
+    name: PACKING_LIST_REPORT_NAME,
+    description: 'A Packing List printed as the packing list form: header, Order and Packaged quantities per size, and the boxes with size quantities, Qty Per Box, Total Qty and Net / Gross Weight, with totals.',
+    dataSource: PACKING_LIST_SOURCE_KEY,
+    columns: cols(...PACKING_LIST_SECTIONS.map(([key]) => key)),
+    filters: [ask(PACKING_LIST_FIELD, 'eq')],
   },
   // Opened from the Work Orders list (the selected Work Orders) or a Work Order: Print → Yarn /
   // Fabric / Trim Requirement. Same layout for the three materials.

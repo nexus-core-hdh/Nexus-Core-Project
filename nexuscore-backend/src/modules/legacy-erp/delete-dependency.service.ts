@@ -29,7 +29,10 @@ export type DeleteEntityType =
   | 'FI_Receipt'
   | 'FI_ReceiptItem'
   | 'StyleCard'
-  | 'GL_Account';
+  | 'GL_Account'
+  | 'GL_Receipt'
+  | 'GL_ReceiptItem'
+  | 'FI_CostCenter';
 
 export interface DeleteDependencyCheck {
   label: string;
@@ -61,7 +64,95 @@ const ENTITY_LABELS: Record<DeleteEntityType, string> = {
   FI_ReceiptItem: 'Voucher line',
   StyleCard: 'Sample/Style Card',
   GL_Account: 'Account',
+  GL_Receipt: 'GL Receipt',
+  GL_ReceiptItem: 'GL Receipt line',
+  FI_CostCenter: 'Cost Center',
 };
+
+// FI_CostCenter (Cost Centers) — every column with a live FK into FI_CostCenter.RecId, read from
+// pg_constraint (35 tables, all carrying IsDeleted except FI_CostCenterTotal, whose balance rows
+// block regardless), plus three integer CostCenterId columns with no FK (FI_Account,
+// IM_InvoiceCCDistribution, SM_ServiceCCDistribution) counted conservatively — they can only ever
+// block a delete — and GL_Integration.CostCenterCode (by CODE, same company). IM_Mark.CostCenters /
+// MA_Process.CostCenters are free-text lists of undocumented format and are not matched.
+// Exported so the test suite can assert it still covers every live FK into FI_CostCenter.
+export const COST_CENTER_REFERENCES: Array<[label: string, table: string]> = [
+  ['Bank Account integration', 'FI_BankAccountIA'],
+  ['Bank Receipt', 'FI_BankReceipt'],
+  ['Bank Receipt line', 'FI_BankReceiptItem'],
+  ['Budget', 'FI_Budget'],
+  ['Budget line', 'FI_BudgetItem'],
+  ['Cash', 'FI_Cash'],
+  ['Cash integration', 'FI_CashIA'],
+  ['Cheque Receipt', 'FI_ChequeReceipt'],
+  ['Expense', 'FI_Expense'],
+  ['Financial Receipt', 'FI_Receipt'],
+  ['Financial Receipt line', 'FI_ReceiptItem'],
+  ['Tax integration', 'FI_TaxIA'],
+  ['GL Receipt line', 'GL_ReceiptItem'],
+  ['Employee', 'HR_Employee'],
+  ['Employee cost distribution', 'HR_EmployeeCCDistribution'],
+  ['Demand Receipt', 'IM_DemandReceipt'],
+  ['Demand Receipt line', 'IM_DemandReceiptItem'],
+  ['Invoice', 'IM_Invoice'],
+  ['Inventory Item integration', 'IM_ItemIA'],
+  ['Purchase Order', 'IM_OrderReceipt'],
+  ['Purchase Order line', 'IM_OrderReceiptItem'],
+  ['Quotation', 'IM_QuotationReceipt'],
+  ['Quotation line', 'IM_QuotationReceiptItem'],
+  ['Inventory Receipt', 'IM_Receipt'],
+  ['Inventory Receipt line', 'IM_ReceiptItem'],
+  ['Work Order', 'MA_WorkOrder'],
+  ['Company integration', 'MD_CompanyIA'],
+  ['Department', 'MD_Department'],
+  ['User', 'MD_User'],
+  ['Booking line', 'SM_BookingItem'],
+  ['Contract', 'SM_Contract'],
+  ['Contract line', 'SM_ContractItem'],
+  ['Discount', 'SM_Discount'],
+  ['POS', 'SM_Pos'],
+  ['Service integration', 'SM_ServiceIA'],
+  // No FK, integer id columns — conservative.
+  ['Current Account', 'FI_Account'],
+  ['Invoice cost distribution', 'IM_InvoiceCCDistribution'],
+  ['Service cost distribution', 'SM_ServiceCCDistribution'],
+];
+
+const costCenterChecks: CheckSpec[] = [
+  ...COST_CENTER_REFERENCES.map(([label, table]) => ({
+    label,
+    existsSql: (id: number | string) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "CostCenterId" = ${id} AND "IsDeleted" = 0)`,
+  })),
+  { label: 'Cost center balance', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_CostCenterTotal" WHERE "CostCenterId" = ${id})` },
+  {
+    label: 'GL Integration rule',
+    existsSql: (id) => Prisma.sql`EXISTS (
+      SELECT 1 FROM "GL_Integration" gi JOIN "FI_CostCenter" c ON c."RecId" = ${id}
+      WHERE gi."IsDeleted" = 0 AND gi."CompanyId" IS NOT DISTINCT FROM c."CompanyId"
+        AND LOWER(gi."CostCenterCode") = LOWER(c."CostCenterCode")
+    )`,
+  },
+];
+
+// GL_Receipt — every column with a live FK into GL_Receipt.RecId (read from pg_constraint; all of
+// these tables carry IsDeleted). A source document (invoice, receipt, voucher, ...) still pointing
+// at the GL receipt blocks deleting it. GL_ReceiptAttachment / GL_ReceiptItem are its own children
+// and are not listed: the GL receipt's remove() soft-deletes its lines with it.
+export const GL_RECEIPT_REFERENCES: Array<[label: string, table: string]> = [
+  ['Bank Credit', 'FI_BankCredit'],
+  ['Bank Receipt', 'FI_BankReceipt'],
+  ['Cheque Receipt', 'FI_ChequeReceipt'],
+  ['Cheque Receipt line', 'FI_ChequeReceiptItem'],
+  ['Import warehouse line', 'FI_EximImportWarehouseItem'],
+  ['Financial Receipt', 'FI_Receipt'],
+  ['Financial Receipt line', 'FI_ReceiptItem'],
+  ['Demand Receipt', 'IM_DemandReceipt'],
+  ['Invoice', 'IM_Invoice'],
+  ['Purchase Order', 'IM_OrderReceipt'],
+  ['Quotation', 'IM_QuotationReceipt'],
+  ['Inventory Receipt', 'IM_Receipt'],
+  ['Contract', 'SM_Contract'],
+];
 
 // GL_Account (Chart of Accounts) — every column that references GL_Account.RecId, read live from
 // pg_constraint (31 FK columns, all ON DELETE NO ACTION / NOT VALID), plus columns with no FK that
@@ -272,6 +363,16 @@ const CHECKS: Record<DeleteEntityType, CheckSpec[]> = {
     { label: 'Study Template', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "StudyTemplateCard" WHERE "styleCardId" = ${id})` },
   ],
   GL_Account: glAccountChecks,
+  GL_Receipt: GL_RECEIPT_REFERENCES.map(([label, table]) => ({
+    label,
+    existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "GLReceiptId" = ${id} AND "IsDeleted" = 0)`,
+  })),
+  // GL_ReceiptItem's own FKs in: another GL line's ParentItemId, and GL_ReceiptItemInv (invoice detail).
+  GL_ReceiptItem: [
+    { label: 'GL Receipt line (parent link)', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_ReceiptItem" WHERE "ParentItemId" = ${id} AND "IsDeleted" = 0)` },
+    { label: 'GL Receipt line invoice detail', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_ReceiptItemInv" WHERE "GLReceiptItemId" = ${id} AND "IsDeleted" = 0)` },
+  ],
+  FI_CostCenter: costCenterChecks,
 };
 
 // Lets a generic, config-driven delete path (legacy-master-lookup.service.ts's remove()) find out

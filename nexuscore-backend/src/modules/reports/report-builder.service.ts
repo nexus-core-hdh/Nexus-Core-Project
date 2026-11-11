@@ -37,6 +37,8 @@ import { ORDER_FORM_WORK_ORDER_FIELD, ReportSection, SectionColumnConfig, cleanS
 import { OrderManufacturingService } from '../legacy-erp/order-manufacturing.service';
 import { CostingService } from '../costing/costing.service';
 import { COSTING_FORM_SHEET_FIELD, COSTING_FORM_SOURCE_KEY, costingFormSections } from './costing-form.report';
+import { PackingListReportService } from '../legacy-erp/packing-list-report.service';
+import { PACKING_LIST_FIELD, PACKING_LIST_SOURCE_KEY, packingListSections } from './packing-list.report';
 import { currentLegacyCompany } from '../legacy-erp/legacy-company-scope';
 import {
   OM_ENTRY_FIELDS, OM_ENTRY_SOURCE_KEY, OM_ENTRY_VIEW_SIZES, OM_ENTRY_VIEW_SUMMARY, OrderManufacturingContext, orderManufacturingEntrySections,
@@ -169,6 +171,9 @@ export class ReportBuilderService {
     @Optional() private readonly orderManufacturing?: OrderManufacturingService,
     // Builds the PLM Costing Form document source from the saved Costing Sheet (same reason it is optional).
     @Optional() private readonly costing?: CostingService,
+    // Builds the Packing List document source (Manage Reports, and the Packing List screen's Print
+    // Packing List button — same report). Optional for the same reason.
+    @Optional() private readonly packingListReport?: PackingListReportService,
   ) {
     this.schema = new LegacySchemaCatalog(prisma);
   }
@@ -701,6 +706,19 @@ export class ReportBuilderService {
             applied: `Receipt ${data.header.receiptNo}`,
             // The printed form has no title line (removed on request); its header carries the company.
             document: { showTitle: false, companyAddress: data.company.address, showSectionTitles: false },
+          };
+        },
+      },
+      [PACKING_LIST_SOURCE_KEY]: {
+        fields: [PACKING_LIST_FIELD], noun: 'Packing List',
+        build: async (values, user, columns) => {
+          if (!this.packingListReport) throw new BadRequestException('This document report is not available here');
+          const data = await recordId(values, PACKING_LIST_FIELD, 'Packing List', (id) => this.packingListReport!.build(id, user.companyId));
+          return {
+            sections: packingListSections(data, columns),
+            applied: `Packing List ${data.header.packingNo ?? ''}`.trim(),
+            // The form's title line is "Packing List"; the company name and address print beside it.
+            document: { showTitle: true, companyAddress: data.company.address, showSectionTitles: true, compactTables: data.sizes.length > 10 },
           };
         },
       },

@@ -7,6 +7,9 @@ import { AccountController } from './account.controller';
 import { AccountService } from './account.service';
 import { GlAccountController } from './gl-account.controller';
 import { GlAccountService } from './gl-account.service';
+import { GlReceiptController } from './gl-receipt.controller';
+import { GlReceiptService } from './gl-receipt.service';
+import { GlReceiptAttachmentsService } from './gl-receipt-attachments.service';
 import { AccountSatellitesService } from './account-satellites.service';
 import { AccountAttachmentsService } from './account-attachments.service';
 import { TrimCardController } from './trim-card.controller';
@@ -68,6 +71,7 @@ import { CuttingCardController } from './cutting-card.controller';
 import { CuttingCardService } from './cutting-card.service';
 import { WorkOrderOrderFormService } from './work-order-order-form.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
+import { PackingListReportService } from './packing-list-report.service';
 import { YarnRequirementReportService } from './yarn-requirement-report.service';
 import { DyeingFollowUpService } from './dyeing-follow-up.service';
 import { ProcessFollowUpService } from './process-follow-up.service';
@@ -76,6 +80,7 @@ import { PackingListService } from './packing-list.service';
 import { InvoiceController } from './invoice.controller';
 import { InvoiceService } from './invoice.service';
 import { InvoiceAttachmentsService } from './invoice-attachments.service';
+import { InvoiceJournalService } from './invoice-journal.service';
 import { LegacyCompanyContextService } from './legacy-company-context.service';
 import { OrderManufacturingController } from './order-manufacturing.controller';
 import { OrderManufacturingService } from './order-manufacturing.service';
@@ -113,6 +118,7 @@ import { AuditModule } from '../audit/audit.module';
     WarehouseController,
     AccountController,
     GlAccountController,
+    GlReceiptController,
     TrimCardController,
     PackingListController,
     InvoiceController,
@@ -155,6 +161,8 @@ import { AuditModule } from '../audit/audit.module';
     WarehouseService,
     AccountService,
     GlAccountService,
+    GlReceiptService,
+    GlReceiptAttachmentsService,
     AccountSatellitesService,
     AccountAttachmentsService,
     TrimCardService,
@@ -187,12 +195,14 @@ import { AuditModule } from '../audit/audit.module';
     CuttingCardService,
     WorkOrderOrderFormService,
     InventoryReceiptGatePassService,
+    PackingListReportService,
     YarnRequirementReportService,
     DyeingFollowUpService,
     ProcessFollowUpService,
     PackingListService,
     InvoiceService,
     InvoiceAttachmentsService,
+    InvoiceJournalService,
     LegacyCompanyContextService,
     OrderManufacturingService,
     DeleteDependencyService,
@@ -214,6 +224,6 @@ import { AuditModule } from '../audit/audit.module';
   // and paging) instead of a second query of those tables.
   // WorkOrderOrderFormService / InventoryReceiptGatePassService build the Report Builder's Order Form
   // and Inward Gate Pass document sources (reports/work-order-order-form.report.ts, inward-gate-pass.report.ts).
-  exports: [LegacyMasterLookupService, PurchaseOrderService, FiReceiptService, InventoryReceiptService, WorkOrderOrderFormService, InventoryReceiptGatePassService, YarnRequirementReportService, DyeingFollowUpService, ProcessFollowUpService, OrderManufacturingService, LegacyCompanyContextService],
+  exports: [LegacyMasterLookupService, PurchaseOrderService, FiReceiptService, InventoryReceiptService, WorkOrderOrderFormService, InventoryReceiptGatePassService, PackingListReportService, YarnRequirementReportService, DyeingFollowUpService, ProcessFollowUpService, OrderManufacturingService, LegacyCompanyContextService],
 })
 export class LegacyErpModule {}

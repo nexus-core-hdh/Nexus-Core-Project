@@ -7,6 +7,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PermissionModule, Permissions } from '../../common/decorators/permissions.decorator';
 import { InvoiceService } from './invoice.service';
 import { InvoiceAttachmentsService } from './invoice-attachments.service';
+import { InvoiceJournalService } from './invoice-journal.service';
 
 // Invoices (legacy IM_Invoice) — one per receipt type (:receiptType = the invoice type, numbered
 // like the receipt type it invoices). Writes require invoices:create / :update / :delete through the
@@ -16,7 +17,7 @@ import { InvoiceAttachmentsService } from './invoice-attachments.service';
 @PermissionModule('invoices', 'Invoices (legacy IM_Invoice)')
 @Controller('legacy-erp/invoices/:receiptType')
 export class InvoiceController {
-  constructor(private readonly svc: InvoiceService, private readonly attachments: InvoiceAttachmentsService) {}
+  constructor(private readonly svc: InvoiceService, private readonly attachments: InvoiceAttachmentsService, private readonly journals: InvoiceJournalService) {}
 
   @Get() list(@Param('receiptType', ParseIntPipe) receiptType: number, @Query('search') search?: string, @Paging() paging?: ListPaging | null) {
     return this.svc.list(receiptType, search, paging ?? null);
@@ -97,6 +98,24 @@ export class InvoiceController {
   @Permissions({ module: 'approval', action: 'approve' })
   unapprove(@Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
     return this.svc.unapprove(id, receiptType, userId, { id: userId, companyId });
+  }
+
+  /** JV: the approved invoice's journal voucher (a locked GL receipt, server-built), or the one it
+   *  already has (created: false). Needs invoices:update AND financial-receipts:create (it writes a
+   *  GL receipt). See invoice-journal.service.ts. */
+  @Post(':id/journal')
+  @Permissions({ module: 'invoices', action: 'update' }, { module: 'financial-receipts', action: 'create' })
+  createJournal(@Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.journals.createJournal(receiptType, id, { userId: Number(userId) || 1, auditUserId: userId, auditCompanyId: companyId });
+  }
+
+  /** Reverse JV: a reversing GL receipt is created and the invoice unlinked (it can then be
+   *  unapproved and corrected). Needs approval:approve (it re-opens an approved document) AND
+   *  financial-receipts:create (it writes a GL receipt). */
+  @Post(':id/journal/reverse')
+  @Permissions({ module: 'approval', action: 'approve' }, { module: 'financial-receipts', action: 'create' })
+  reverseJournal(@Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.journals.reverseJournal(receiptType, id, { userId: Number(userId) || 1, auditUserId: userId, auditCompanyId: companyId });
   }
 
   @Get(':id/attachments') async listAttachments(@Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @Query('kind') kind: 'document' | 'picture') {

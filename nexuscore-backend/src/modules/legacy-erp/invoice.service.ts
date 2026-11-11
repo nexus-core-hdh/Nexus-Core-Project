@@ -26,7 +26,11 @@ import { assertSameCompany, currentLegacyCompany } from './legacy-company-scope'
 // Approve / Unapprove: IsApproved / ApprovedAt / ApprovedBy, behind approval:approve (controller),
 // same as the Packing List and Inventory Receipts. An approved invoice is locked (header, receipt
 // link, attachments, delete) and also locks its receipt's lines (inventory-receipt.service.ts
-// assertUnlocked). Nothing here posts stock or accounting: stock stays the receipt's.
+// assertUnlocked). Nothing here posts stock or accounting: stock stays the receipt's; the accounting
+// entry is a separate, explicit step after approval — the invoice's Journal Voucher
+// (invoice-journal.service.ts, linked through IM_Invoice.GLReceiptId). While a live JV exists the
+// invoice cannot be edited, deleted or unapproved. Approve / Unapprove / Delete / Save lock the
+// invoice row (lockInvoice) so they serialize with each other and with JV creation / reversal.
 // Company isolation: every invoice belongs to the request's legacy company (IM_Invoice.CompanyId /
 // WorkplaceId, from legacy-company-scope.ts — never client input); lists, reads, writes and the
 // receipt it links to are all limited to that company. Another company's invoice is "not found".
@@ -74,7 +78,13 @@ const liveInvoiceOf = (alias: string, except?: number) => Prisma.sql`
 const RECEIPTS_OF_V = Prisma.sql`COALESCE(x."IsDeleted", 0) = 0 AND (x."InvoiceId" = v."RecId" OR x."RecId" = v."InventoryReceiptId")`;
 // Display labels: account, warehouse, the receipt numbers (first receipt first) and the first
 // receipt's own fields the invoice shows; "receiptApproved" when ANY included receipt is approved.
+// Journal Voucher: the existing IM_Invoice.GLReceiptId -> GL_Receipt FK points at the invoice's live
+// JV (invoice-journal.service.ts). A live JV is a non-deleted, non-cancelled GL receipt; while one
+// exists the invoice is frozen (no edit / delete / attachment change / unapprove) — reverse it first.
+export const LIVE_JOURNAL_JOIN = Prisma.sql`
+  LEFT JOIN "GL_Receipt" jv ON jv."RecId" = v."GLReceiptId" AND COALESCE(jv."IsDeleted", 0) = 0 AND COALESCE(jv."IsCancelled", 0) = 0`;
 const JOINS = Prisma.sql`
+  ${LIVE_JOURNAL_JOIN}
   LEFT JOIN "FI_Account" acc ON acc."RecId" = v."CurrentAccountId"
   LEFT JOIN "IM_Warehouse" wh ON wh."RecId" = v."InWarehouseId"
   LEFT JOIN "IM_Receipt" r ON r."RecId" = v."InventoryReceiptId" AND COALESCE(r."IsDeleted", 0) = 0
@@ -86,7 +96,8 @@ const LABELS = Prisma.sql`
   wh."WarehouseCode" as "warehouseCode", wh."WarehouseName" as "warehouseName",
   rs.nos as "inventoryReceiptNo", COALESCE(rs.n, 0) as "receiptCount", r."ShipmentDate" as "shipmentDate", r."DocumentNo" as "receiptDocumentNo",
   r."PlateNumber" as "vehicleNo", r."DriverName" as "driverName",
-  COALESCE(rs.approved, 0)::int as "receiptApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo"`;
+  COALESCE(rs.approved, 0)::int as "receiptApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo",
+  jv."RecId"::int as "glReceiptId", jv."ReceiptNo" as "glReceiptNo"`;
 
 export const invoiceScreenKey = (receiptType: number) => `/legacy-erp/receipt-invoices?receiptType=${receiptType}`;
 const codePrefix = (receiptType: number) => `INV${receiptType}`;
@@ -126,7 +137,10 @@ export class InvoiceService {
     if (!rows.length) throw new NotFoundException('Invoice not found');
     const row = sanitizeRawRow(rows[0]);
     const receipts = await this.receiptsOf(id);
-    return { ...row, isApproved: Number(row.isApproved) ? 1 : 0, receipts, inventoryReceiptIds: receipts.map((r: any) => Number(r.id)) };
+    const isApproved = Number(row.isApproved) ? 1 : 0;
+    // JV status: "created" = a live JV is linked; "pending" = approved, no JV yet; "none" = not approved.
+    const journalStatus = row.glReceiptId ? 'created' : isApproved ? 'pending' : 'none';
+    return { ...row, isApproved, journalStatus, receipts, inventoryReceiptIds: receipts.map((r: any) => Number(r.id)) };
   }
 
   /** The receipts an invoice covers (first receipt first): number, date, document, account, lines and
@@ -314,11 +328,30 @@ export class InvoiceService {
     return { subTotal: t.sub, vatAmount: t.grand - t.sub, grandTotal: t.grand, lines: t.lines };
   }
 
-  private assertEditable(inv: { isApproved?: unknown; receiptNo?: string }) {
+  private assertEditable(inv: { isApproved?: unknown; receiptNo?: string; glReceiptId?: unknown; glReceiptNo?: string | null }) {
+    this.assertNoJournal(inv);
     if (Number(inv.isApproved)) throw new ConflictException(`Invoice ${inv.receiptNo ?? ''} is approved — unapprove it before changing it.`);
   }
+  private assertNoJournal(inv: { receiptNo?: string; glReceiptId?: unknown; glReceiptNo?: string | null }) {
+    if (inv.glReceiptId) {
+      throw new ConflictException(`Invoice ${inv.receiptNo ?? ''} has journal voucher ${inv.glReceiptNo ?? inv.glReceiptId} — reverse the JV before changing, unapproving or deleting the invoice.`);
+    }
+  }
+  /** The invoice row locked FOR UPDATE (its own company / type, not deleted) with its approval and
+   *  live JV, re-read inside `tx` — so approve / unapprove / delete / JV creation serialize. */
+  async lockInvoice(tx: Prisma.TransactionClient, id: number, receiptType: number) {
+    const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId;
+    await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "IM_Invoice" WHERE "RecId" = ${id} AND "CompanyId" = ${cid} FOR UPDATE`);
+    const rows = await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT v."RecId"::int as id, v."ReceiptNo" as "receiptNo", COALESCE(v."IsApproved", 0)::int as "isApproved",
+        jv."RecId"::int as "glReceiptId", jv."ReceiptNo" as "glReceiptNo"
+      FROM "IM_Invoice" v ${LIVE_JOURNAL_JOIN}
+      WHERE v."RecId" = ${id} AND v."CompanyId" = ${cid} AND v."ReceiptType" = ${receiptType} AND COALESCE(v."IsDeleted", 0) = 0`);
+    if (!rows.length) throw new NotFoundException('Invoice not found');
+    return sanitizeRawRow(rows[0]) as { id: number; receiptNo: string; isApproved: number; glReceiptId: number | null; glReceiptNo: string | null };
+  }
   private refuseServerFields(dto: Record<string, any>) {
-    for (const k of ['isApproved', 'approvedAt', 'approvedBy', 'receiptNo', 'receiptType', 'subTotal', 'vatAmount', 'grandTotal']) {
+    for (const k of ['isApproved', 'approvedAt', 'approvedBy', 'receiptNo', 'receiptType', 'subTotal', 'vatAmount', 'grandTotal', 'glReceiptId', 'glReceiptNo', 'journalStatus']) {
       if (dto[k] !== undefined) throw new ForbiddenException(`${k} is set by the server — it cannot be written directly.`);
     }
   }
@@ -425,6 +458,7 @@ export class InvoiceService {
     const values: Record<string, any> = { ...dto, inventoryReceiptId: newReceiptId, subTotal: totals.subTotal, vatAmount: totals.vatAmount, grandTotal: totals.grandTotal };
     const cols = [...WRITABLE, 'SubTotal', 'VatAmount', 'GrandTotal'].filter((c) => toDb(c, values[camel(c)]) !== undefined);
     await this.prisma.$transaction(async (tx) => {
+      this.assertEditable(await this.lockInvoice(tx, id, receiptType)); // approved / JV'd meanwhile → refused
       if (newReceiptId !== Number(before.inventoryReceiptId)) await this.assertReceipt(newReceiptId, receiptType, id, tx, true);
       await tx.$executeRaw(Prisma.sql`
         UPDATE "IM_Invoice" SET ${Prisma.join(cols.map((c) => Prisma.sql`"${Prisma.raw(c)}" = ${toDb(c, values[camel(c)])}`))}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
@@ -442,10 +476,12 @@ export class InvoiceService {
   async remove(id: number, receiptType: number, userId: number, user?: { id: string; companyId: string }) {
     const inv = await this.get(id, receiptType);
     this.assertEditable(inv);
-    await this.prisma.$transaction([
-      this.prisma.$executeRaw`UPDATE "IM_Invoice" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${id}`,
-      this.prisma.$executeRaw`UPDATE "IM_Receipt" SET "InvoiceId" = NULL WHERE "InvoiceId" = ${id}`,
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      // Re-checked under the row lock: an approve / JV committed meanwhile wins.
+      this.assertEditable(await this.lockInvoice(tx, id, receiptType));
+      await tx.$executeRaw`UPDATE "IM_Invoice" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${id}`;
+      await tx.$executeRaw`UPDATE "IM_Receipt" SET "InvoiceId" = NULL WHERE "InvoiceId" = ${id}`;
+    });
     if (user) await this.audit.recordSafe({ userId: user.id, companyId: user.companyId, screenKey: invoiceScreenKey(receiptType), entityType: TABLE, entityId: String(id), action: AUDIT_ACTIONS.DELETE, documentNo: inv.receiptNo, before: { 'Invoice (IM_Invoice)': inv } });
     return { message: 'Deleted' };
   }
@@ -454,12 +490,18 @@ export class InvoiceService {
   async approve(id: number, receiptType: number, userId: string, user?: { id: string; companyId: string }) {
     const inv = await this.get(id, receiptType);
     if (inv.isApproved) return inv;
-    const totals = await this.totalsFor(inv.inventoryReceiptIds);
-    if (!totals.lines) throw new BadRequestException('The linked Inventory Receipt has no lines — add at least one line before approving.');
-    await this.prisma.$executeRaw`
-      UPDATE "IM_Invoice" SET "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1},
-        "SubTotal" = ${totals.subTotal}, "VatAmount" = ${totals.vatAmount}, "GrandTotal" = ${totals.grandTotal}, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
-      WHERE "RecId" = ${id}`;
+    const changed = await this.prisma.$transaction(async (tx) => {
+      // Row lock: a concurrent approve / unapprove / delete / JV waits; state re-read under it.
+      if ((await this.lockInvoice(tx, id, receiptType)).isApproved) return false;
+      const totals = await this.totalsFor(inv.inventoryReceiptIds, tx);
+      if (!totals.lines) throw new BadRequestException('The linked Inventory Receipt has no lines — add at least one line before approving.');
+      await tx.$executeRaw`
+        UPDATE "IM_Invoice" SET "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1},
+          "SubTotal" = ${totals.subTotal}, "VatAmount" = ${totals.vatAmount}, "GrandTotal" = ${totals.grandTotal}, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
+        WHERE "RecId" = ${id}`;
+      return true;
+    });
+    if (!changed) return this.get(id, receiptType);
     if (user) await this.audit.recordSafe({ userId: user.id, companyId: user.companyId, screenKey: invoiceScreenKey(receiptType), entityType: TABLE, entityId: String(id), action: AUDIT_ACTIONS.APPROVE, documentNo: inv.receiptNo, before: { Status: 'Unapproved' }, after: { Status: 'Approved' } });
     return this.get(id, receiptType);
   }
@@ -467,9 +509,18 @@ export class InvoiceService {
   async unapprove(id: number, receiptType: number, userId: string, user?: { id: string; companyId: string }) {
     const inv = await this.get(id, receiptType);
     if (!inv.isApproved) return inv;
-    await this.prisma.$executeRaw`
-      UPDATE "IM_Invoice" SET "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
-      WHERE "RecId" = ${id}`;
+    this.assertNoJournal(inv);
+    const changed = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockInvoice(tx, id, receiptType);
+      // A JV created meanwhile freezes the invoice: reverse the JV first (invoice-journal.service.ts).
+      this.assertNoJournal(locked);
+      if (!locked.isApproved) return false;
+      await tx.$executeRaw`
+        UPDATE "IM_Invoice" SET "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
+        WHERE "RecId" = ${id}`;
+      return true;
+    });
+    if (!changed) return this.get(id, receiptType);
     if (user) await this.audit.recordSafe({ userId: user.id, companyId: user.companyId, screenKey: invoiceScreenKey(receiptType), entityType: TABLE, entityId: String(id), action: 'unapprove', documentNo: inv.receiptNo, before: { Status: 'Approved' }, after: { Status: 'Unapproved' } });
     return this.get(id, receiptType);
   }

@@ -659,7 +659,7 @@ describe("record-name hooks are wired safely in every screen", () => {
     "finance-erp/payable/vendor-payments", "finance-erp/payable/debit-notes", "finance-erp/receivable/sales-orders",
     "finance-erp/receivable/sales-invoices", "finance-erp/receivable/sales-tax-invoice", "finance-erp/receivable/credit-notes",
     "finance-erp/receivable/customer-receipts", "finance-erp/inventory/receipt", "finance-erp/inventory/issuance",
-    "finance-erp/inventory/demand", "finance-erp/general-ledger/journal-entries", "finance-erp/fixed-assets/register",
+    "finance-erp/inventory/demand", "finance-erp/general-ledger/gl-receipts", "finance-erp/fixed-assets/register",
     "legacy-erp/sizes", "legacy-erp/unit-sets", "legacy-erp/cutting-card",
     // Cutting Entry (Colour-wise and Complete Order) is one shared screen component.
     "components/legacy-erp/cutting-entry-screen.tsx",

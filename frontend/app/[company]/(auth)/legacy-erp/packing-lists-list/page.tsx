@@ -16,8 +16,13 @@ import { useServerPaging } from "@/hooks/legacy-erp/use-server-paging";
 import { ListPager } from "@/components/legacy-erp/list-pager";
 import type { PageRequest } from "@/lib/nexuscore-api";
 import { toast } from "sonner";
-import { navigateOrOpenTab } from "@/lib/workspace/navigate";
-import { Search, RefreshCw, Plus, Eye, Pencil, Trash2, Package, SearchX, ChevronRight } from "lucide-react";
+import { navigateOrOpenTab, replaceWorkspaceUrl } from "@/lib/workspace/navigate";
+import { resolveTabKey } from "@/lib/workspace/registry";
+import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
+import { useWorkspaceStore } from "@/lib/store/workspace-store";
+import { useWorkspaceLookupStore } from "@/lib/store/workspace-lookup-store";
+import { useWorkspaceTabContext } from "@/components/layout/workspace/workspace-tab-context";
+import { Search, RefreshCw, Plus, Eye, Pencil, Trash2, Package, SearchX, ChevronRight, MousePointerClick, XCircle } from "lucide-react";
 import { formatCell } from "@/lib/legacy-erp/humanize";
 import { worklistCellValue } from "@/lib/legacy-erp/worklist-types";
 import { WorklistDesignModal } from "@/components/legacy-erp/worklist-design-modal";
@@ -30,11 +35,39 @@ import { useRowSelection } from "@/hooks/use-row-selection";
 // listing shape as the other legacy lists (trim-cards-list/page.tsx); Add/View/Edit open the
 // Packing List form (../packing-lists/page.tsx) as its own workspace record tab.
 const FORM_PATH = "/legacy-erp/packing-lists";
+const LIST_PATH = "/legacy-erp/packing-lists-list";
 
 const formatDate = (v: unknown) => (v ? String(v).slice(0, 10) : "");
 
 export default function PackingListListPage() {
   const router = useRouter();
+
+  // Selection mode — opened with ?mode=lookup from a Packing List lookup field (e.g. the Packing List
+  // report's "Packing List" filter in Manage Reports), exactly like the Yarn Card list's lookup mode:
+  // double-click / Select hands { id, code, name } back to that field and closes this tab.
+  const params = useWorkspaceSearchParams();
+  const lookupMode = params.get("mode") === "lookup";
+  const requestId = params.get("requestId") || undefined;
+  const returnTab = params.get("returnTab") ? decodeURIComponent(params.get("returnTab")!) : undefined;
+  const tabCtx = useWorkspaceTabContext();
+  const closeTab = useWorkspaceStore((s) => s.closeTab);
+  const activateTab = useWorkspaceStore((s) => s.activateTab);
+  const resolveLookup = useWorkspaceLookupStore((s) => s.resolve);
+  const closeSelf = () => {
+    closeTab(tabCtx?.tabKey ?? LIST_PATH);
+    if (returnTab) {
+      const [returnPath] = returnTab.split("?");
+      activateTab(resolveTabKey(returnPath, returnTab));
+      replaceWorkspaceUrl(router, returnTab);
+    } else {
+      router.back();
+    }
+  };
+  const returnAndClose = (row: any) => {
+    if (!lookupMode || !requestId) return;
+    resolveLookup(requestId, { id: row.id, code: row.packagingNo, name: row.packagingNo });
+    closeSelf();
+  };
 
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState<any[]>([]);
@@ -105,6 +138,7 @@ export default function PackingListListPage() {
   const createNew = () => navigateOrOpenTab(router, `${FORM_PATH}?mode=create`);
 
   const getRowActions = (row: any): RowAction[] => [
+    { key: "select", label: "Select", icon: MousePointerClick, hidden: !lookupMode, onSelect: () => returnAndClose(row) },
     { key: "view", label: "View", icon: Eye, onSelect: () => view(row.id) },
     { key: "update", label: "Update", icon: Pencil, onSelect: () => update(row.id) },
     { key: "delete", label: "Delete", icon: Trash2, onSelect: () => setDeleteTarget({ id: row.id, packagingNo: row.packagingNo }), destructive: true, separatorBefore: true, disabled: !!row.isApproved },
@@ -140,7 +174,7 @@ export default function PackingListListPage() {
           <div>
             <h1 className="text-[22px] font-semibold leading-tight tracking-tight">Packing List</h1>
             <div className="mt-0.5 flex items-center gap-2">
-              <p className="text-xs text-muted-foreground">Box-by-box packing of Work Orders, per Order size</p>
+              <p className="text-xs text-muted-foreground">{lookupMode ? "Double-click a Packing List, or use Select in its menu, to choose it" : "Box-by-box packing of Work Orders, per Order size"}</p>
               {!loading && (
                 <Badge variant="secondary" className="h-5 text-[11px] font-normal">
                   {paging.total.toLocaleString()} {paging.total === 1 ? "record" : "records"}
@@ -186,7 +220,7 @@ export default function PackingListListPage() {
           selectedIds={selectedIds}
           onRowClick={selectRow}
           onRowContextMenu={handleRowContextMenu}
-          onRowDoubleClick={(row) => view(row.id)}
+          onRowDoubleClick={(row) => (lookupMode ? returnAndClose(row) : view(row.id))}
           renderRowActions={(row) => (
             <RowActionsMenu actions={getRowActions(row)} className="opacity-60 group-hover:opacity-100 transition-opacity" />
           )}
@@ -208,6 +242,12 @@ export default function PackingListListPage() {
         />
         <ListPager paging={paging} loading={loading} />
       </div>
+
+      {lookupMode && (
+        <div className="flex items-center justify-end gap-2 border-t pt-4">
+          <Button variant="outline" size="sm" onClick={closeSelf}><XCircle className="h-3.5 w-3.5 mr-2" />Close</Button>
+        </div>
+      )}
 
       <WorklistBar
         worklists={wl.worklists}

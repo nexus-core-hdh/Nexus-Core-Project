@@ -26,6 +26,7 @@ import { DYEING_SOURCE } from './dyeing-follow-up.report';
 import { PROCESS_FOLLOW_UP_SOURCE } from './process-follow-up.report';
 import { OM_ENTRY_SOURCE } from './order-manufacturing-entry.report';
 import { COSTING_FORM_SOURCE } from './costing-form.report';
+import { PACKING_LIST_SOURCE } from './packing-list.report';
 import type { SectionColumnDef } from './work-order-order-form.report';
 
 export type ReportFieldType = 'string' | 'number' | 'date' | 'boolean';
@@ -721,6 +722,7 @@ export const REPORT_SOURCES: ReportSource[] = [
   PROCESS_FOLLOW_UP_SOURCE,
   OM_ENTRY_SOURCE,
   COSTING_FORM_SOURCE,
+  PACKING_LIST_SOURCE,
 ];
 
 export function findReportSource(key: string, module?: string): ReportSource | undefined {

@@ -127,7 +127,28 @@ const STUBS = {
       },
       update: (id, d) => { log(["invoice.update", id, d]); const v = db().invoices[id]; if (v.isApproved) return fail(409, "approved"); Object.assign(v, d); return out(view(v)); },
       approve: (id) => { Object.assign(db().invoices[id], { isApproved: 1, approvedAt: "2026-10-31T00:00:00.000Z" }); return out(view(db().invoices[id])); },
-      unapprove: (id) => { Object.assign(db().invoices[id], { isApproved: 0, approvedAt: null }); return out(view(db().invoices[id])); },
+      unapprove: (id) => {
+        const v = db().invoices[id];
+        if (v.glReceiptId) return fail(409, "Invoice " + v.receiptNo + " has journal voucher " + v.glReceiptNo + " — reverse the JV before changing, unapproving or deleting the invoice.");
+        Object.assign(v, { isApproved: 0, approvedAt: null }); return out(view(v));
+      },
+      // Journal Voucher (invoice-journal.service.ts): refused with the server's message when
+      // window.__jvFail is set; otherwise created once (a repeat returns the same one).
+      createJournal: (id) => {
+        log(["createJournal", type, id]);
+        const v = db().invoices[id];
+        if (window.__jvFail) return fail(422, window.__jvFail);
+        if (v.glReceiptId) return out({ created: false, glReceiptId: v.glReceiptId, glReceiptNo: v.glReceiptNo, invoice: view(v) });
+        Object.assign(v, { glReceiptId: 70, glReceiptNo: "00000007" });
+        return out({ created: true, glReceiptId: 70, glReceiptNo: "00000007", invoice: view(v) });
+      },
+      reverseJournal: (id) => {
+        log(["reverseJournal", type, id]);
+        const v = db().invoices[id];
+        const reversed = v.glReceiptNo;
+        Object.assign(v, { glReceiptId: null, glReceiptNo: null });
+        return out({ reversedGlReceiptId: 70, reversedGlReceiptNo: reversed, reversalGlReceiptId: 71, reversalGlReceiptNo: "00000008", invoice: view(v) });
+      },
       listAttachments: () => out([]),
     });
     exports.legacyErpApi = loose({
@@ -155,7 +176,7 @@ const STUBS = {
     exports.MasterAutocompleteField = (p) => { (window.__selectMaster = window.__selectMaster || {})[p.masterKey] = p.onSelect;
       return React.createElement("input", { "data-master": p.masterKey, readOnly: true, value: p.displayValue || "" }); };`,
   "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/receipt-invoices";`,
-  "@/lib/workspace/navigate": `exports.navigateOrOpenTab = () => {};`,
+  "@/lib/workspace/navigate": `exports.navigateOrOpenTab = (_r, href) => (window.__nav = window.__nav || []).push(href);`,
   "@/lib/store/workspace-store": `exports.useWorkspaceStore = (sel) => sel({ closeTab: (k) => { window.__closed = k; } });`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => ({ tabKey: "/legacy-erp/receipt-invoices?receiptType=" + ((window.__params || {}).receiptType || "2") });`,
   "@/lib/company-path": `exports.currentAppPath = () => "/legacy-erp/receipt-invoices";`,
@@ -363,6 +384,14 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     assert.equal(await page.evaluate(`document.querySelector('[data-testid=source-receipt-all]').checked`), true);
     await page.click(`document.querySelector('[data-testid=source-receipt-all]')`);
     assert.equal(await txt("[data-testid=source-receipt-count]"), "0 selected");
+    // With nothing ticked the picker's account filter resets and it re-fetches every account's
+    // receipts (asynchronously). Clicking Select All again before or after that re-fetch gave
+    // different results (a timing race), so wait for it, tick one receipt (which limits the list to
+    // its account again) and then Select All re-selects that account's eligible receipts.
+    await page.waitFor(`!!${ROW("IR-B1")}`, { label: "every account's receipts again" });
+    await tick("R2-1000");
+    await page.waitFor(`!${ROW("IR-B1")}`, { label: "limited to R2-1000's account again" });
+    await settleList();
     await page.click(`document.querySelector('[data-testid=source-receipt-all]')`);
     assert.equal(await txt("[data-testid=source-receipt-count]"), "2 selected · 2,778,280.00");
     await addSelected();
@@ -449,5 +478,46 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     await page.waitFor(`!document.querySelector('[data-testid=source-receipt-open]').disabled`, { label: "type chosen" });
     assert.deepEqual((await openList()).sort(), ["OPR-84", "OPR-B1", "R11-1005"]);
     await page.evaluate(`window.__sourceTypes = undefined`);
+  });
+
+  it("after Approve the Save slot is JV: a refusal shows the server's message; JV creates and opens the voucher; then Reverse JV replaces Unapprove", async () => {
+    await page.evaluate(`window.__open({ receiptType: "2", id: "1" })`);
+    await page.waitFor(`document.querySelector('#inv-no')?.value === 'INV2-00000001' && ${gridLoaded} && !!${button("Approve")}`, { label: "invoice 1 reopened" });
+    await page.evaluate(`window.__calls = []; window.__toasts = []; window.__nav = []; window.__jvFail = null`);
+    await page.click(button("Approve"));
+    await page.waitFor(`!!${button("JV")}`, { label: "JV action after approval" });
+    assert.deepEqual(await page.evaluate(`[!!${button("Save")}, !!${button("Unapprove")}, !!${button("Reverse JV")}]`), [false, true, false]);
+    assert.match(await txt("[data-testid=invoice-status-note]"), /Click JV to record it in the General Ledger/);
+
+    // Refused (e.g. a missing mapping): the server's message is shown, nothing changes.
+    await page.evaluate(`window.__jvFail = "Journal voucher not created for invoice INV2-00000001:\\n- Receipt IR-1 line 1 has no GL Account. Set it on the receipt line."`);
+    await page.click(button("JV"));
+    await page.waitFor(`(window.__toasts || []).some((t) => t[0] === 'error')`, { label: "refusal toast" });
+    assert.match((await page.evaluate(`window.__toasts`)).find((t) => t[0] === "error")[1], /has no GL Account/);
+    assert.deepEqual(await page.evaluate(`window.__nav`), [], "nothing opened");
+    assert.equal(await page.evaluate(`!!${button("JV")}`), true);
+
+    // Created: the GL Receipt screen opens on the new voucher; the button now names it.
+    await page.evaluate(`window.__jvFail = null; window.__toasts = []`);
+    await page.click(button("JV"));
+    await page.waitFor(`!!${button("JV 00000007")}`, { label: "JV created" });
+    assert.deepEqual(await page.evaluate(`window.__nav`), ["/finance-erp/general-ledger/gl-receipts?id=70&mode=view"]);
+    assert.deepEqual(await page.evaluate(`[!!${button("Unapprove")}, !!${button("Reverse JV")}, !!${button("Save")}, !!${button("Delete")}]`), [false, true, false, false]);
+    assert.match(await txt("[data-testid=invoice-status-note]"), /Journal voucher 00000007 records this invoice/);
+    // Pressing it again opens the same voucher without another request.
+    await page.click(button("JV 00000007"));
+    assert.equal((await calls("createJournal")).length, 2, "the refused try + the creation only");
+    assert.equal((await page.evaluate(`window.__nav`)).length, 2);
+
+    // Reverse JV: confirm, then the invoice is reopened for Unapprove.
+    await page.click(button("Reverse JV"));
+    // Wait until the dialog is fully mounted (Radix moves focus into it), so the click isn't lost.
+    await page.waitFor(`/Reverse journal voucher 00000007\\?/.test(document.querySelector('[role=alertdialog]')?.textContent || '') && document.querySelector('[role=alertdialog]').contains(document.activeElement)`, { label: "confirm reversal" });
+    await page.click(`[...document.querySelectorAll('[role=alertdialog] button')].find((b) => b.textContent.trim() === 'Reverse')`);
+    await page.waitFor(`!!${button("Unapprove")} && !!${button("JV")}`, { label: "reversed" });
+    assert.deepEqual((await calls("reverseJournal")).length, 1);
+    assert.ok((await page.evaluate(`window.__toasts`)).some((t) => t[0] === "success" && /00000007 reversed by 00000008/.test(t[1])));
+    await page.click(button("Unapprove"));
+    await page.waitFor(`!!${button("Save")}`, { label: "reopened" });
   });
 });

@@ -88,6 +88,8 @@ const STUBS = {
   "@/components/legacy-erp/master-autocomplete-field": `exports.MasterAutocompleteField = () => null;`,
   "@/components/legacy-erp/work-orders-lookup": `exports.WorkOrdersLookupDialog = () => null;`,
   "@/components/legacy-erp/entity-list-lookup-dialog": `exports.EntityListLookupDialog = () => null;`,
+  // Print Packing List → the shared "open a Manage Reports document report for this record" helper.
+  "@/components/reports/open-document-report": `exports.openDocumentReport = async (_router, target, record) => { (window.__printed = window.__printed || []).push([target, record]); };`,
   sonner: `const t = (kind) => (m) => (window.__toasts = window.__toasts || []).push([kind, String(m)]);
     exports.toast = { success: t("success"), error: t("error"), info: t("info"), warning: t("warning") }; exports.Toaster = () => null;`,
 };
@@ -252,6 +254,27 @@ describe("Packing List: several box rows in a real browser", { skip: browser ? f
     g = await grid();
     assert.deepEqual(g.rows.map((r) => [r["From (Box)"], r["To (Box)"], r.Color]), [["1", "1", "MIXED GRAY R-5"], ["3", "5", "MIXED GRAY R-5"]]);
     assert.equal(g.total.Total, "132");
+  });
+
+  it("Print Packing List opens the Manage Reports Packing List report for this exact record, without saving", async () => {
+    // Earlier tests changed record 1's boxes, so wait for its title rather than a row count.
+    await page.evaluate(`window.__open(1, "view")`);
+    await page.sleep(100);
+    await page.waitFor(`/Packing List — PL-00001/.test(document.querySelector('#screen h1')?.textContent || '') && !!${button("Print Packing List")}`, { label: "PL-00001 open" });
+    await page.evaluate(`window.__printed = []; window.__calls = []`);
+    await page.click(button("Print Packing List"));
+    await page.waitFor(`(window.__printed || []).length === 1`, { label: "report opened" });
+    assert.deepEqual(await page.evaluate(`window.__printed`), [[
+      { dataSource: "packing-list", field: "packingListId", reportName: "Packing List", sourceLabel: "Packing List" },
+      { id: 1, label: "PL-00001" },
+    ]]);
+    const writes = (await page.evaluate(`window.__calls || []`)).filter((c) => !["get", "getLines", "summary", "context", "workOrderContext"].includes(c[0]));
+    assert.deepEqual(writes, [], "printing sends no create / update / saveLines / approve call");
+    await page.evaluate(`window.__open(null)`);
+    await page.sleep(150);
+    await page.waitFor(`/New Packing List/.test(document.querySelector('#screen h1')?.textContent || '')`, { label: "new list open" });
+    assert.equal(await page.evaluate(`!!${button("Print Packing List")}`), false, "a new, unsaved list has no Print button");
+    await reopen(2, 1);
   });
 
   it("Manage Columns still hides and shows a size column; the other totals are unchanged", async () => {

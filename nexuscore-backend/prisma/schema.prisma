@@ -4101,6 +4101,41 @@ model PackingListItemSize {
   @@index([packingListItemId])
 }
 
+// Invoice JV item details as posted (migration 20261111000000_gl_receipt_item_source_snapshot): one
+// row per item line of a system-generated JV / its reversal, written with the line by
+// invoice-journal.service.ts through gl-receipt.service.ts insertGenerated (raw SQL). glReceiptItemId
+// is GL_ReceiptItem.RecId, sourceReceiptItemId IM_ReceiptItem.RecId (NOT VALID FKs in SQL — the
+// legacy tables aren't Prisma models); companyId is the legacy company (MD_Company.RecId). Display
+// only: debit / credit live on GL_ReceiptItem and are never derived from here.
+model GL_ReceiptItemSourceSnapshot {
+  id                  BigInt   @id @default(autoincrement())
+  glReceiptItemId     BigInt   @unique
+  companyId           Int
+  sourceReceiptItemId BigInt
+  sourceReceiptNo     String?
+  itemCode            String?
+  itemName            String?
+  colorCode           String?
+  colorName           String?
+  variant1Name        String?
+  unitCode            String?
+  grossQuantity       Decimal? @db.Decimal(28, 8)
+  quantity            Decimal? @db.Decimal(28, 8)
+  unitPrice           Decimal? @db.Decimal(28, 8)
+  vatIncluded         Boolean?
+  vatRate             Decimal? @db.Decimal(11, 8)
+  itemTotal           Decimal? @db.Decimal(28, 8)
+  discountRate        Decimal? @db.Decimal(11, 8)
+  discountAmount      Decimal? @db.Decimal(28, 8)
+  vatAmount           Decimal? @db.Decimal(28, 8)
+  vatBaseAmount       Decimal? @db.Decimal(28, 8)
+  netItemTotal        Decimal? @db.Decimal(28, 8)
+  createdAt           DateTime @default(now())
+  createdBy           Int?
+
+  @@index([sourceReceiptItemId])
+}
+
 // Fabric Card Yarn Recipe — the detailed, multi-row yarn composition for a Fabric Card. The
 // legacy IM_Item columns (UD_FabYarnCount1-4 / UD_FyarnRatio1-4) only ever support a fixed 4
 // slots with no room for Explanation/Variant/Process/Waste%/Dye Wastage% per yarn, so they can't

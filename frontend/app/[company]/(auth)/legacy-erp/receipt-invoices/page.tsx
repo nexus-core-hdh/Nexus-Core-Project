@@ -15,7 +15,10 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { CheckCircle2, FilePlus2, Lock, RotateCcw, Save, Search, Trash2, X } from "lucide-react";
+import { BookText, CheckCircle2, FilePlus2, Lock, RotateCcw, Save, Search, Trash2, Undo2, X } from "lucide-react";
+import { useRouter } from "@/lib/app-navigation";
+import { navigateOrOpenTab } from "@/lib/workspace/navigate";
+import { GL_RECEIPT_PATH } from "@/lib/finance-erp/general-ledger/gl-receipt";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -63,6 +66,8 @@ const emptyForm: Record<string, any> = {
   inventoryReceiptId: "", inventoryReceiptNo: "", shipmentDate: "", receiptDocumentNo: "", receiptApproved: 0, vehicleNo: "", driverName: "",
   orderId: "", orderNo: "",
   isApproved: 0, approvedAt: null,
+  // Its live Journal Voucher (IM_Invoice.GLReceiptId), if one was created.
+  glReceiptId: "", glReceiptNo: "",
 };
 const dateOnly = (v: unknown) => (v ? String(v).slice(0, 10) : "");
 const str = (v: unknown) => (v === null || v === undefined ? "" : String(v));
@@ -153,6 +158,7 @@ export default function InvoicePage() {
     receiptDocumentNo: str(r.receiptDocumentNo), receiptApproved: Number(r.receiptApproved) ? 1 : 0, orderId: str(r.orderId), orderNo: str(r.orderNo),
     vehicleNo: str(r.vehicleNo), driverName: str(r.driverName),
     isApproved: Number(r.isApproved) ? 1 : 0, approvedAt: r.approvedAt ?? null,
+    glReceiptId: str(r.glReceiptId), glReceiptNo: str(r.glReceiptNo),
   });
   const show = (r: any) => {
     const f = fromInvoice(r);
@@ -328,6 +334,37 @@ export default function InvoicePage() {
     try { show(await invoices.unapprove(invoiceId)); toast.success("Invoice reopened"); }
     catch (e: any) { toast.error(e.message || "Unapprove failed"); } finally { setBusy(false); }
   };
+  // ── Journal Voucher (after approval) ───────────────────────────────────────────────────────────
+  // The JV is built on the server from the receipt lines and the accounts set on them / on the
+  // Current Account; a missing mapping comes back as one message listing every problem.
+  const router = useRouter();
+  const hasJournal = !!form.glReceiptId;
+  const [reverseOpen, setReverseOpen] = useState(false);
+  const openJournal = (id: number | string) => navigateOrOpenTab(router, `${GL_RECEIPT_PATH}?id=${id}&mode=view`);
+  const journal = async () => {
+    if (!invoiceId) return;
+    if (hasJournal) { openJournal(form.glReceiptId); return; }
+    setBusy(true);
+    try {
+      const r: any = await invoices.createJournal(invoiceId);
+      show(r.invoice);
+      toast.success(r.created ? `Journal voucher ${r.glReceiptNo} created` : `Journal voucher ${r.glReceiptNo} already exists`);
+      openJournal(r.glReceiptId);
+    } catch (e: any) {
+      toast.error(e.message || "Journal voucher not created", { duration: 12000 });
+    } finally { setBusy(false); }
+  };
+  const reverseJournal = async () => {
+    if (!invoiceId) return;
+    setBusy(true);
+    try {
+      const r: any = await invoices.reverseJournal(invoiceId);
+      show(r.invoice);
+      setReverseOpen(false);
+      toast.success(`Journal voucher ${r.reversedGlReceiptNo} reversed by ${r.reversalGlReceiptNo}`);
+    } catch (e: any) { toast.error(e.message || "Reversal failed"); } finally { setBusy(false); }
+  };
+
   const remove = async () => {
     if (!invoiceId) return;
     try { await invoices.delete(invoiceId); toast.success("Invoice deleted"); setDeleteOpen(false); setInvoiceId(null); setForm(emptyForm); lastSavedRef.current = emptyForm; clearSources(); previewNumber(); }
@@ -359,16 +396,29 @@ export default function InvoicePage() {
         <div className="flex flex-wrap items-center gap-1.5">
           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={newRecord}><FilePlus2 className="mr-1.5 h-3.5 w-3.5" />New</Button>
           {invoiceId && !isApproved && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={approve} disabled={busy}><CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />Approve</Button>}
-          {isApproved && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={unapprove} disabled={busy}><RotateCcw className="mr-1.5 h-3.5 w-3.5" />Unapprove</Button>}
+          {isApproved && !hasJournal && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={unapprove} disabled={busy}><RotateCcw className="mr-1.5 h-3.5 w-3.5" />Unapprove</Button>}
+          {hasJournal && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setReverseOpen(true)} disabled={busy}><Undo2 className="mr-1.5 h-3.5 w-3.5" />Reverse JV</Button>}
           {!readOnly && <Button size="sm" className="h-7 text-xs" onClick={save} disabled={saving}><Save className="mr-1.5 h-3.5 w-3.5" />{saving ? "Saving..." : "Save"}</Button>}
+          {/* An approved invoice can't be saved; its Save slot becomes the JV action. */}
+          {isApproved && (
+            <Button size="sm" className="h-7 text-xs" onClick={journal} disabled={busy} title={hasJournal ? "Open the journal voucher" : "Create the journal voucher"}>
+              <BookText className="mr-1.5 h-3.5 w-3.5" />{hasJournal ? `JV ${form.glReceiptNo}` : "JV"}
+            </Button>
+          )}
           {invoiceId && !isApproved && <Button size="sm" variant="ghost" className="h-7 text-xs text-destructive" onClick={() => setDeleteOpen(true)}><Trash2 className="mr-1 h-3.5 w-3.5" />Delete</Button>}
           <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={close}><X className="mr-1 h-3.5 w-3.5" />Close</Button>
         </div>
       </div>
 
-      {isApproved && (
-        <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground">
-          This invoice is approved, so it and its receipt&apos;s lines are locked. Click <span className="font-medium text-foreground">Unapprove</span> to change them.
+      {isApproved && !hasJournal && (
+        <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground" data-testid="invoice-status-note">
+          This invoice is approved, so it and its receipt&apos;s lines are locked. Click <span className="font-medium text-foreground">JV</span> to record it in the General Ledger, or <span className="font-medium text-foreground">Unapprove</span> to change it.
+        </p>
+      )}
+      {hasJournal && (
+        <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground" data-testid="invoice-status-note">
+          Journal voucher <span className="font-medium text-foreground">{form.glReceiptNo}</span> records this invoice in the General Ledger, so the invoice is locked.
+          To correct it, <span className="font-medium text-foreground">Reverse JV</span> first — a reversing voucher is created and both stay in the ledger.
         </p>
       )}
       {!isApproved && receiptLocked && (
@@ -599,6 +649,22 @@ export default function InvoicePage() {
           <AlertDialogFooter>
             <AlertDialogCancel>No</AlertDialogCancel>
             <AlertDialogAction className="bg-destructive hover:bg-destructive/90" onClick={remove}>Yes</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={reverseOpen} onOpenChange={setReverseOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reverse journal voucher {form.glReceiptNo}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              A reversing voucher with every debit and credit swapped is created, dated today. Both vouchers stay in the General Ledger and cancel each other out.
+              Invoice {form.receiptNo} is then no longer journalled: you can unapprove and correct it, approve it again and create a new JV.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>No</AlertDialogCancel>
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); void reverseJournal(); }} disabled={busy}>Reverse</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -117,7 +117,17 @@ const TABLES: Record<string, TableLookupConfig> = {
   // fields (fi-receipt.service.ts's CashId/CostCenterId columns). No new table. FI_Cash has no
   // separate Name column — same "use Explanation as the display name" convention as `tax` above.
   cash: { table: 'FI_Cash', codeColumn: 'CashCode', nameColumn: 'Explanation', searchColumns: ['CashCode', 'Explanation'] },
-  'cost-center': { table: 'FI_CostCenter', codeColumn: 'CostCenterCode', nameColumn: 'CostCenterName', searchColumns: ['CostCenterCode', 'CostCenterName'] },
+  // Cost Center is ALSO a manageable master (activeColumn + label): the Finance ERP › General
+  // Ledger › Cost Centers screen lists/creates/edits/(de)activates/soft-deletes FI_CostCenter rows
+  // through the generic master-lookup endpoints below — configuration only, no new table/column.
+  // FI_CostCenter has its own InUse flag, so pickers (GL Receipt lines, Financial Receipt) offer
+  // only active cost centers; saved references resolve through getById(includeInactive). It has
+  // CompanyId, so companyScopeSql() isolates it per company and create() stamps the company.
+  // Deletes go through DeleteDependencyService ('FI_CostCenter': every live reference blocks).
+  'cost-center': {
+    table: 'FI_CostCenter', codeColumn: 'CostCenterCode', nameColumn: 'CostCenterName', searchColumns: ['CostCenterCode', 'CostCenterName'],
+    activeColumn: 'InUse', label: 'Cost Center', orderColumn: 'CostCenterCode',
+  },
   // Subcontract Type / Subcontract Receipt — two DELIBERATELY separate masters (confirmed via a
   // whole-repo + live-schema search that neither concept existed anywhere before: no table, no
   // column, no lookup). Same "new table, exact structural mirror of MD_Fabric/MD_DyeType" pattern
@@ -170,6 +180,10 @@ const TABLES: Record<string, TableLookupConfig> = {
   // only active accounts, but this stays read-only here — accounts are maintained solely on the
   // Chart of Accounts screen (gl-account.service.ts), which the pickers' search icon opens.
   // It has CompanyId, so companyScopeSql() isolates it per company.
+  // Packing List — the already-existing IM_PackagingList header (Packing No), read-only. Used by the
+  // Packing List report's "Packing List" filter (Manage Reports) to pick the list to print. It has
+  // CompanyId, so companyScopeSql() keeps each company to its own lists. No new table.
+  'packing-list': { table: 'IM_PackagingList', codeColumn: 'PackagingNo', nameColumn: 'PackagingNo', searchColumns: ['PackagingNo'] },
   'gl-account': {
     table: 'GL_Account', codeColumn: 'AccountCode', nameColumn: 'AccountName', searchColumns: ['AccountCode', 'AccountName'],
     activeColumn: 'InUse', orderColumn: 'AccountCode',

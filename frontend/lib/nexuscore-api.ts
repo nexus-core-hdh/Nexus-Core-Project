@@ -995,6 +995,10 @@ export const legacyErpApi = {
       delete: (id: number) => api.delete(`${base}/${id}`),
       approve: (id: number) => api.post(`${base}/${id}/approve`, {}),
       unapprove: (id: number) => api.post(`${base}/${id}/unapprove`, {}),
+      // Journal Voucher (invoice-journal.service.ts): the approved invoice's server-built JV, or the
+      // one it already has ({ created, glReceiptId, glReceiptNo, invoice }); and its reversal.
+      createJournal: (id: number) => api.post(`${base}/${id}/journal`, {}),
+      reverseJournal: (id: number) => api.post(`${base}/${id}/journal/reverse`, {}),
       listAttachments: (id: number, kind: "document" | "picture") => api.get(`${base}/${id}/attachments?kind=${kind}`),
       uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`${base}/${id}/attachments`, d),
       removeAttachment: (id: number, attId: number) => api.delete(`${base}/${id}/attachments/${attId}`),
@@ -1173,6 +1177,26 @@ export const legacyErpApi = {
     create: (d: Record<string, any>) => api.post(`/legacy-erp/gl-accounts`, d),
     update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-accounts/${id}`, d),
     delete: (id: number) => api.delete(`/legacy-erp/gl-accounts/${id}`),
+  },
+  // GL Receipts — the legacy GL_Receipt / GL_ReceiptItem / GL_ReceiptAttachment tables
+  // (gl-receipt.controller.ts). Header Debit/Credit are kept = the sum of the lines by the server.
+  glReceipts: {
+    list: (search?: string, paging?: PageRequest) => api.get(withPaging(`/legacy-erp/gl-receipts${search ? `?search=${encodeURIComponent(search)}` : ''}`, paging)),
+    get: (id: number) => api.get(`/legacy-erp/gl-receipts/${id}`),
+    getByReceiptNo: (receiptNo: string) => api.get(`/legacy-erp/gl-receipts/by-receipt-no/${encodeURIComponent(receiptNo)}`),
+    previewNextReceiptNo: () => api.get(`/legacy-erp/gl-receipts/next-receipt-no`),
+    accountBalance: (accountId: number) => api.get(`/legacy-erp/gl-receipts/account-balance/${accountId}`),
+    create: (d: Record<string, any>) => api.post('/legacy-erp/gl-receipts', d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-receipts/${id}`, d),
+    delete: (id: number) => api.delete(`/legacy-erp/gl-receipts/${id}`),
+    listItems: (id: number) => api.get(`/legacy-erp/gl-receipts/${id}/items`),
+    createItem: (id: number, d: Record<string, any>) => api.post(`/legacy-erp/gl-receipts/${id}/items`, d),
+    updateItem: (id: number, itemId: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-receipts/${id}/items/${itemId}`, d),
+    removeItem: (id: number, itemId: number) => api.delete(`/legacy-erp/gl-receipts/${id}/items/${itemId}`),
+    listAttachments: (id: number, kind: "document" | "picture") => api.get(`/legacy-erp/gl-receipts/${id}/attachments?kind=${kind}`),
+    uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/gl-receipts/${id}/attachments`, d),
+    removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/gl-receipts/${id}/attachments/${attId}`),
+    attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/gl-receipts/${id}/attachments/${attId}/content`,
   },
   lookupParameters: (group: "style-group" | "brand" | "style-department", search?: string) =>
     api.get(`/legacy-erp/lookup/parameters/${group}${search ? `?search=${encodeURIComponent(search)}` : ''}`),

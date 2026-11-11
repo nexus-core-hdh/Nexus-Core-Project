@@ -76,7 +76,9 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
       icon: BookOpen,
       items: [
         { title: "Chart of Accounts", href: `${BASE}/general-ledger/chart-of-accounts`, icon: Network },
-        { title: "Journal Entries", href: `${BASE}/general-ledger/journal-entries-list`, icon: BookText },
+        // GL Receipts (journal vouchers) — the real GL_Receipt tables; replaced the former
+        // frontend-only "Journal Entries" mock screens.
+        { title: "GL Receipts", href: `${BASE}/general-ledger/gl-receipts-list`, icon: BookText },
         { title: "Ledger / Trial Balance", href: `${BASE}/general-ledger/ledger-trial-balance`, icon: Scale },
         { title: "Bank Reconciliation", href: `${BASE}/general-ledger/bank-reconciliation`, icon: Waves },
         { title: "Cost Centers", href: `${BASE}/general-ledger/cost-centers`, icon: GitBranch },
