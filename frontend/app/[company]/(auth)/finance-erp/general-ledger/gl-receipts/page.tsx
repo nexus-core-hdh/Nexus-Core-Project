@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { FilePlus2, List, Lock, Pencil, RefreshCw, Save, Search, Trash2 } from "lucide-react";
+import { CheckCircle2, FilePlus2, List, Lock, Pencil, RefreshCw, Save, Search, Trash2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -24,7 +24,7 @@ import { useMasterLookupField } from "@/hooks/use-master-lookup-field";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import { GL_RECEIPT_PATH, GL_RECEIPTS_LIST_PATH, codeName, glReceiptStatus } from "@/lib/finance-erp/general-ledger/gl-receipt";
 import { cn } from "@/lib/utils";
-import { GlReceiptLineGrid, type GlReceiptLineGridHandle } from "./_components/gl-receipt-line-grid";
+import { GlReceiptLineGrid, type GlReceiptLineGridHandle, type LineParty } from "./_components/gl-receipt-line-grid";
 
 // GL Receipt — one GL_Receipt (journal voucher) with its GL_ReceiptItem lines and
 // GL_ReceiptAttachment files, through legacyErpApi.glReceipts (gl-receipt.service.ts). Layout
@@ -58,6 +58,10 @@ interface Header {
   debit: number;
   credit: number;
   readOnlyReason: string | null;
+  /** draft → posted (gl-receipt.service.ts); only posted vouchers count in balances. */
+  postingStatus?: "draft" | "posted" | "cancelled" | "closed" | "approved-not-posted";
+  reversedBy?: { id: number; receiptNo: string } | null;
+  reverses?: { id: number; receiptNo: string } | null;
   resource: { resource: string; resourceType: string | null; resourceNo: string | null } | null;
 }
 
@@ -126,8 +130,11 @@ export default function GlReceiptPage() {
   const [tab, setTab] = useState("General");
   const grid = useRef<GlReceiptLineGridHandle>(null);
   const [totals, setTotals] = useState({ debit: 0, credit: 0 });
-  const [account, setAccount] = useState<{ id: number; name: string } | null>(null);
-  const [balance, setBalance] = useState<{ balance: number; side: string } | null>(null);
+  const [account, setAccount] = useState<{ id: number; name: string; lineId: number | null; party: LineParty | null } | null>(null);
+  const [balance, setBalance] = useState<{ balance: number; side: string; draftDebit: number; draftCredit: number } | null>(null);
+  const [posting, setPosting] = useState(false);
+  const [confirmReverse, setConfirmReverse] = useState(false);
+  const [parties, setParties] = useState<Array<{ id: number; code: string; name: string }>>([]);
   const [balanceTick, setBalanceTick] = useState(0);
 
   const readOnly = mode === "view" || !!header?.readOnlyReason;
@@ -171,7 +178,7 @@ export default function GlReceiptPage() {
     if (!account) { setBalance(null); return; }
     let live = true;
     client.accountBalance(account.id)
-      .then((b: any) => live && setBalance({ balance: Number(b.balance) || 0, side: b.side ?? "" }))
+      .then((b: any) => live && setBalance({ balance: Number(b.balance) || 0, side: b.side ?? "", draftDebit: Number(b.draftDebit) || 0, draftCredit: Number(b.draftCredit) || 0 }))
       .catch(() => live && setBalance(null));
     return () => { live = false; };
   }, [account?.id, balanceTick]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -210,6 +217,58 @@ export default function GlReceiptPage() {
       navigateOrOpenTab(router, GL_RECEIPTS_LIST_PATH);
     } catch (e: any) {
       toast.error(e?.message || "Could not delete the GL receipt");
+    }
+  };
+
+  // Posting lifecycle (gl-receipt.service.ts post / reverse): the server validates and refuses with
+  // every problem listed; nothing is posted from the browser's own totals.
+  const isDraft = !header?.postingStatus || header.postingStatus === "draft";
+  const isPosted = header?.postingStatus === "posted";
+  const generated = !!header?.resource || !!header?.reverses;
+  const post = async () => {
+    if (!receiptId || dirty) { toast.error("Save the voucher before posting it"); return; }
+    setPosting(true);
+    try {
+      apply(await client.post(receiptId));
+      setMode("view");
+      setBalanceTick((n) => n + 1);
+      toast.success(`GL receipt ${header?.receiptNo} posted`);
+    } catch (e: any) {
+      toast.error(e?.message || "The voucher could not be posted", { duration: 12000 });
+    } finally {
+      setPosting(false);
+    }
+  };
+  const reverse = async () => {
+    setConfirmReverse(false);
+    if (!receiptId) return;
+    setPosting(true);
+    try {
+      const r: any = await client.reverse(receiptId);
+      apply(r.voucher);
+      setBalanceTick((n) => n + 1);
+      toast.success(`Reversed by GL receipt ${r.reversal.receiptNo}`);
+    } catch (e: any) {
+      toast.error(e?.message || "The voucher could not be reversed", { duration: 12000 });
+    } finally {
+      setPosting(false);
+    }
+  };
+  // Party of the selected draft line (needed on a Supplier/Customer GL Account; the server checks it).
+  useEffect(() => {
+    if (readOnly || parties.length) return;
+    // Promise.resolve().then: a missing client (e.g. a stubbed API) becomes a rejection, never a crash.
+    Promise.resolve().then(() => legacyErpApi.accounts.list(undefined, { page: 1, pageSize: 500 } as any))
+      .then((r: any) => setParties((Array.isArray(r) ? r : r?.rows ?? []).map((a: any) => ({ id: Number(a.id), code: a.code, name: a.name }))))
+      .catch(() => {});
+  }, [readOnly, parties.length]);
+  const setLineParty = async (currentAccountId: number | null, role: "supplier" | "customer" | null) => {
+    if (!receiptId || !account?.lineId) return;
+    try {
+      await client.setItemParty(receiptId, account.lineId, { currentAccountId, role });
+      await grid.current?.reload();
+    } catch (e: any) {
+      toast.error(e?.message || "The party could not be set");
     }
   };
 
@@ -255,17 +314,31 @@ export default function GlReceiptPage() {
           {receiptId && !readOnly && (
             <Button variant="outline" size="sm" className={cn(btn, "text-destructive hover:text-destructive")} onClick={() => setConfirmDelete(true)}><Trash2 className="mr-1 h-3.5 w-3.5" />Delete</Button>
           )}
+          {receiptId && isDraft && (
+            <Button size="sm" className={btn} onClick={post} disabled={posting || saving || loading} data-testid="gl-post" title="Validate and post: balanced, active accounts, parties on Supplier/Customer GL Accounts. A posted voucher can only be reversed.">
+              <CheckCircle2 className="mr-1 h-3.5 w-3.5" />{posting ? "Posting..." : "Post"}
+            </Button>
+          )}
+          {receiptId && isPosted && !generated && !header?.reversedBy && (
+            <Button variant="outline" size="sm" className={btn} onClick={() => setConfirmReverse(true)} disabled={posting} data-testid="gl-reverse">
+              <Undo2 className="mr-1 h-3.5 w-3.5" />Reverse
+            </Button>
+          )}
           {receiptId && <Button variant="ghost" size="sm" className={btn} onClick={() => load(receiptId)} title="Refresh" disabled={loading}><RefreshCw className="h-3.5 w-3.5" /></Button>}
         </div>
       </div>
 
-      {/* System-generated voucher (an invoice's JV or its reversal): locked from creation. */}
+      {/* Posted voucher: read-only; generated ones are corrected from their source document. */}
       {header?.isLocked && (
         <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground" data-testid="gl-generated-note">
           {header.resource?.resource
             ? <>Journal voucher of {header.resource.resource} <span className="font-medium text-foreground">{header.resource.resourceNo}</span>. </>
             : <>{header.explanation ? <>{header.explanation}. </> : null}</>}
-          This voucher was generated by the system and is locked; correct it by reversing it from its source document.
+          {header.reverses ? <>Reverses GL receipt <span className="font-medium text-foreground">{header.reverses.receiptNo}</span>. </> : null}
+          {header.reversedBy ? <>Reversed by GL receipt <span className="font-medium text-foreground">{header.reversedBy.receiptNo}</span>. </> : null}
+          {generated
+            ? "This voucher was generated by the system and is posted; correct it by reversing it from its source document."
+            : "This voucher is posted and read-only; correct it with Reverse."}
         </p>
       )}
 
@@ -362,10 +435,41 @@ export default function GlReceiptPage() {
             <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2 gap-y-1">
               <span className="text-right text-foreground/80" data-testid="gl-account-name-label">Account Name</span>
               <span className="min-w-0 break-words" data-testid="gl-account-name">{account?.name ?? ""}</span>
-              <span className="text-right text-foreground/80" data-testid="gl-balance-label">Balance</span>
-              <span data-testid="gl-account-balance" className="tabular-nums whitespace-nowrap">
+              <span className="text-right text-foreground/80" data-testid="gl-balance-label" title="Posted vouchers only — drafts are shown separately">Balance (posted)</span>
+              <span data-testid="gl-account-balance" className="tabular-nums whitespace-nowrap" title="Posted vouchers only">
                 {account && balance ? <>{format(balance.balance, "amount")}<span className="ml-6">{balance.side}</span></> : ""}
               </span>
+              {account && balance && (balance.draftDebit || balance.draftCredit) ? (
+                <>
+                  <span className="text-right text-foreground/80">Unposted</span>
+                  <span className="tabular-nums whitespace-nowrap text-[11px] text-amber-700 dark:text-amber-400" data-testid="gl-account-draft">
+                    Dr {format(balance.draftDebit, "amount")} · Cr {format(balance.draftCredit, "amount")} (drafts, not in the balance)
+                  </span>
+                </>
+              ) : null}
+              {account?.lineId ? (
+                <>
+                  <span className="text-right text-foreground/80">Party</span>
+                  {readOnly || !isDraft ? (
+                    <span data-testid="gl-line-party">{account.party ? `${account.party.code ?? ""} — ${account.party.name ?? ""} (${account.party.role})` : ""}</span>
+                  ) : (
+                    <span className="flex flex-wrap items-center gap-1">
+                      <select aria-label="Party of the selected line" data-testid="gl-line-party-select" className="h-[22px] max-w-[220px] rounded-[2px] border border-input bg-background px-1 text-[12px]"
+                        value={account.party?.id ?? ""} onChange={(e) => setLineParty(e.target.value ? Number(e.target.value) : null, account.party?.role ?? null)}>
+                        <option value="">— none —</option>
+                        {parties.map((p) => <option key={p.id} value={p.id}>{p.code} — {p.name}</option>)}
+                      </select>
+                      {account.party && (
+                        <select aria-label="Role" className="h-[22px] rounded-[2px] border border-input bg-background px-1 text-[12px]" value={account.party.role}
+                          onChange={(e) => setLineParty(account.party!.id, e.target.value as "supplier" | "customer")}>
+                          <option value="supplier">Supplier</option>
+                          <option value="customer">Customer</option>
+                        </select>
+                      )}
+                    </span>
+                  )}
+                </>
+              ) : null}
             </div>
             <div className="ml-auto flex min-w-0 max-w-full flex-col items-end gap-1.5">
               <div className="grid grid-cols-[minmax(110px,auto)_minmax(110px,auto)] gap-x-6 gap-y-0.5 text-right">
@@ -399,6 +503,21 @@ export default function GlReceiptPage() {
           )}
         </TabsContent>
       </Tabs>
+
+      <AlertDialog open={confirmReverse} onOpenChange={setConfirmReverse}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reverse GL receipt {header?.receiptNo}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              A new posted voucher dated today is created with every debit and credit swapped (supplier/customer entries too), so the two net to zero. This voucher stays on record unchanged. A voucher can be reversed only once.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>No</AlertDialogCancel>
+            <AlertDialogAction onClick={reverse}>Reverse</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <AlertDialogContent>

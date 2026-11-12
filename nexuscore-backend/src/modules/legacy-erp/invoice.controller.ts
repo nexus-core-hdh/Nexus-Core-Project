@@ -8,6 +8,7 @@ import { PermissionModule, Permissions } from '../../common/decorators/permissio
 import { InvoiceService } from './invoice.service';
 import { InvoiceAttachmentsService } from './invoice-attachments.service';
 import { InvoiceJournalService } from './invoice-journal.service';
+import { InvoiceLineService } from './invoice-line.service';
 
 // Invoices (legacy IM_Invoice) — one per receipt type (:receiptType = the invoice type, numbered
 // like the receipt type it invoices). Writes require invoices:create / :update / :delete through the
@@ -17,7 +18,10 @@ import { InvoiceJournalService } from './invoice-journal.service';
 @PermissionModule('invoices', 'Invoices (legacy IM_Invoice)')
 @Controller('legacy-erp/invoices/:receiptType')
 export class InvoiceController {
-  constructor(private readonly svc: InvoiceService, private readonly attachments: InvoiceAttachmentsService, private readonly journals: InvoiceJournalService) {}
+  constructor(
+    private readonly svc: InvoiceService, private readonly attachments: InvoiceAttachmentsService,
+    private readonly journals: InvoiceJournalService, private readonly lines: InvoiceLineService,
+  ) {}
 
   @Get() list(@Param('receiptType', ParseIntPipe) receiptType: number, @Query('search') search?: string, @Paging() paging?: ListPaging | null) {
     return this.svc.list(receiptType, search, paging ?? null);
@@ -86,6 +90,23 @@ export class InvoiceController {
 
   @Delete(':id') remove(@Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
     return this.svc.remove(id, receiptType, Number(userId) || 1, { id: userId, companyId });
+  }
+
+  /** One receipt's lines as the invoice shows them: the receipt line with the invoice's own values
+   *  laid over it where the line was edited on the invoice (invoice-line.service.ts). */
+  @Get(':id/receipts/:receiptId/lines') listLines(
+    @Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @Param('receiptId', ParseIntPipe) receiptId: number,
+  ) {
+    return this.lines.listLines(receiptType, id, receiptId);
+  }
+
+  /** Edit a line ON THE INVOICE (its own values; the receipt line is never written). invoices:update
+   *  (the controller's PUT rule), unapproved invoice without a JV only. */
+  @Put(':id/lines/:receiptItemId') updateLine(
+    @Param('receiptType', ParseIntPipe) receiptType: number, @Param('id', ParseIntPipe) id: number, @Param('receiptItemId', ParseIntPipe) receiptItemId: number,
+    @Body() dto: Record<string, any>, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string,
+  ) {
+    return this.lines.updateLine(receiptType, id, receiptItemId, dto, { userId: Number(userId) || 1, auditUserId: userId, auditCompanyId: companyId });
   }
 
   @Post(':id/approve')

@@ -14,8 +14,9 @@ import { assertSameCompany, currentLegacyCompany } from './legacy-company-scope'
 // an invoice header (IM_Invoice) is linked to ONE Inventory Receipt (IM_Invoice.InventoryReceiptId ->
 // IM_Receipt, and back via IM_Receipt.InvoiceId). IM_Invoice has no line table and no Shipment Date
 // or order column — its detail lines, Shipment Date, Receipt Document and Order (the receipt's
-// Subcontract Order, IM_Receipt.ScriptId) are the linked receipt's, read and written through the
-// Inventory Receipt's own APIs and rules (inventory-receipt.service.ts). No new table or column.
+// Subcontract Order, IM_Receipt.ScriptId) are the linked receipt's. The invoice can change its lines'
+// pricing / info values WITHOUT touching the receipt: those go to its own IM_InvoiceLine rows
+// (invoice-line.service.ts, INVOICE_LINE_FIELDS below), which its grid, totals and JV read first.
 //
 // Invoice type = IM_Invoice.ReceiptType, numbered like the receipt type it invoices (2 = Purchase
 // Receipt invoices, ...) — the database has no invoice-type list. One invoice per receipt; the
@@ -99,6 +100,26 @@ const LABELS = Prisma.sql`
   COALESCE(rs.approved, 0)::int as "receiptApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo",
   jv."RecId"::int as "glReceiptId", jv."ReceiptNo" as "glReceiptNo"`;
 
+// The invoice's OWN line values (IM_InvoiceLine, invoice-line.service.ts): a row per (invoice,
+// receipt line) once the line is edited on the invoice. The invoice's effective line = that row when
+// it exists, else the receipt line — used for its grid, totals and Journal Voucher. Receipt lines are
+// never written through the invoice. Pairs: [IM_ReceiptItem column, IM_InvoiceLine column].
+export const INVOICE_LINE_FIELDS = [
+  ['Quantity', 'quantity'], ['GrossQuantity', 'grossQuantity'], ['UnitId', 'unitId'], ['UnitPrice', 'unitPrice'],
+  ['VatIncluded', 'vatIncluded'], ['VatRate', 'vatRate'], ['ColorCardId', 'colorCardId'], ['GLAccountId', 'glAccountId'],
+  ['Explanation', 'explanation'], ['ItemTotal', 'itemTotal'], ['NetItemTotal', 'netItemTotal'],
+] as const;
+export type InvoiceLineReceiptColumn = (typeof INVOICE_LINE_FIELDS)[number][0];
+/** LEFT JOIN of receipt line `i` to invoice `invoiceId`'s own values (alias il; null id → no invoice). */
+export const invoiceLineJoin = (invoiceId: Prisma.Sql | number | null) =>
+  Prisma.sql`LEFT JOIN "IM_InvoiceLine" il ON il."receiptItemId" = i."RecId" AND il."invoiceId" = ${invoiceId}::bigint`;
+/** A receipt line `i` column as the invoice sees it: the invoice's own value when it has a row (even
+ *  if that value is null — e.g. a cleared Gross Quantity), else the receipt line's. */
+export const effectiveLine = (column: InvoiceLineReceiptColumn) => {
+  const own = INVOICE_LINE_FIELDS.find(([c]) => c === column)![1];
+  return Prisma.raw(`(CASE WHEN il."id" IS NULL THEN i."${column}" ELSE il."${own}" END)`);
+};
+
 export const invoiceScreenKey = (receiptType: number) => `/legacy-erp/receipt-invoices?receiptType=${receiptType}`;
 const codePrefix = (receiptType: number) => `INV${receiptType}`;
 
@@ -151,8 +172,8 @@ export class InvoiceService {
         x."CurrentAccountId" as "currentAccountId", COALESCE(x."IsApproved", 0)::int as "isApproved",
         li.lines, li.sub::float as "subTotal", li.grand::float as "grandTotal"
       FROM "IM_Invoice" v JOIN "IM_Receipt" x ON ${RECEIPTS_OF_V}
-      CROSS JOIN LATERAL (SELECT count(*)::int AS lines, COALESCE(SUM(i."ItemTotal"), 0) AS sub, COALESCE(SUM(i."NetItemTotal"), 0) AS grand
-        FROM "IM_ReceiptItem" i WHERE i."InventoryReceiptId" = x."RecId" AND COALESCE(i."IsDeleted", 0) = 0) li
+      CROSS JOIN LATERAL (SELECT count(*)::int AS lines, COALESCE(SUM(${effectiveLine('ItemTotal')}), 0) AS sub, COALESCE(SUM(${effectiveLine('NetItemTotal')}), 0) AS grand
+        FROM "IM_ReceiptItem" i ${invoiceLineJoin(invoiceId)} WHERE i."InventoryReceiptId" = x."RecId" AND COALESCE(i."IsDeleted", 0) = 0) li
       WHERE v."RecId" = ${invoiceId}
       ORDER BY (x."RecId" = v."InventoryReceiptId") DESC, x."RecId"`);
     return rows.map(sanitizeRawRow);
@@ -319,12 +340,14 @@ export class InvoiceService {
   }
 
   /** Header totals from the included receipts' lines (see the file comment) — a consolidated
-   *  invoice's are the same sums over all its receipts' lines. */
-  private async totalsFor(receiptIds: number[], client: Prisma.TransactionClient | PrismaService = this.prisma) {
+   *  invoice's are the same sums over all its receipts' lines — as `invoiceId` sees them (its own
+   *  line values where it has them, IM_InvoiceLine). No invoiceId (a new invoice): the receipts'. */
+  async totalsFor(receiptIds: number[], client: Prisma.TransactionClient | PrismaService = this.prisma, invoiceId: number | null = null) {
     if (!receiptIds.length) return { subTotal: 0, vatAmount: 0, grandTotal: 0, lines: 0 };
     const [t] = await client.$queryRaw<any[]>(Prisma.sql`
-      SELECT COALESCE(SUM("ItemTotal"), 0)::float AS sub, COALESCE(SUM("NetItemTotal"), 0)::float AS grand, count(*)::int AS lines
-      FROM "IM_ReceiptItem" WHERE "InventoryReceiptId" IN (${Prisma.join(receiptIds)}) AND COALESCE("IsDeleted", 0) = 0`);
+      SELECT COALESCE(SUM(${effectiveLine('ItemTotal')}), 0)::float AS sub, COALESCE(SUM(${effectiveLine('NetItemTotal')}), 0)::float AS grand, count(*)::int AS lines
+      FROM "IM_ReceiptItem" i ${invoiceLineJoin(invoiceId)}
+      WHERE i."InventoryReceiptId" IN (${Prisma.join(receiptIds)}) AND COALESCE(i."IsDeleted", 0) = 0`);
     return { subTotal: t.sub, vatAmount: t.grand - t.sub, grandTotal: t.grand, lines: t.lines };
   }
 
@@ -454,7 +477,7 @@ export class InvoiceService {
     if (newReceiptId !== Number(before.inventoryReceiptId)) await this.assertReceipt(newReceiptId, receiptType, id);
     await this.assertMasters(dto);
     const toDb = await this.toDb();
-    const totals = await this.totalsFor(newReceiptId !== Number(before.inventoryReceiptId) ? [newReceiptId] : beforeIds);
+    const totals = await this.totalsFor(newReceiptId !== Number(before.inventoryReceiptId) ? [newReceiptId] : beforeIds, this.prisma, id);
     const values: Record<string, any> = { ...dto, inventoryReceiptId: newReceiptId, subTotal: totals.subTotal, vatAmount: totals.vatAmount, grandTotal: totals.grandTotal };
     const cols = [...WRITABLE, 'SubTotal', 'VatAmount', 'GrandTotal'].filter((c) => toDb(c, values[camel(c)]) !== undefined);
     await this.prisma.$transaction(async (tx) => {
@@ -466,6 +489,10 @@ export class InvoiceService {
       if (newReceiptId !== Number(before.inventoryReceiptId)) {
         await tx.$executeRaw`UPDATE "IM_Receipt" SET "InvoiceId" = NULL WHERE "RecId" = ${Number(before.inventoryReceiptId)} AND "InvoiceId" = ${id}`;
         await tx.$executeRaw`UPDATE "IM_Receipt" SET "InvoiceId" = ${id} WHERE "RecId" = ${newReceiptId}`;
+        // The invoice's own values for the lines of the receipt it no longer covers go with it, so
+        // relinking that receipt later never brings old edits back.
+        await tx.$executeRaw`DELETE FROM "IM_InvoiceLine" WHERE "invoiceId" = ${id}
+          AND "receiptItemId" NOT IN (SELECT "RecId" FROM "IM_ReceiptItem" WHERE "InventoryReceiptId" = ${newReceiptId})`;
       }
     });
     const after = await this.get(id, receiptType);
@@ -493,7 +520,7 @@ export class InvoiceService {
     const changed = await this.prisma.$transaction(async (tx) => {
       // Row lock: a concurrent approve / unapprove / delete / JV waits; state re-read under it.
       if ((await this.lockInvoice(tx, id, receiptType)).isApproved) return false;
-      const totals = await this.totalsFor(inv.inventoryReceiptIds, tx);
+      const totals = await this.totalsFor(inv.inventoryReceiptIds, tx, id);
       if (!totals.lines) throw new BadRequestException('The linked Inventory Receipt has no lines — add at least one line before approving.');
       await tx.$executeRaw`
         UPDATE "IM_Invoice" SET "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1},

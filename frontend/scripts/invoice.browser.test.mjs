@@ -72,6 +72,14 @@ const STUBS = {
     const receiptClient = () => loose({
       get: (id) => out(db().receipts[id]),
       listItems: (id) => out(db().lines[id] || []),
+      // As inventory-receipt.service.ts assertItemUnlocked: an approved receipt's lines refuse writes.
+      updateItem: (receiptId, itemId, d) => {
+        log(["updateItem", receiptId, itemId, d]);
+        if (db().receipts[receiptId].isApproved) return fail(409, "approved");
+        const l = (db().lines[receiptId] || []).find((x) => x.id === itemId);
+        Object.assign(l, d);
+        return out(l);
+      },
       update: (id, d) => {
         log(["receipt.update", id, d]); const r = db().receipts[id];
         if (r.isApproved) return fail(409, "approved");
@@ -148,6 +156,28 @@ const STUBS = {
         const reversed = v.glReceiptNo;
         Object.assign(v, { glReceiptId: null, glReceiptNo: null });
         return out({ reversedGlReceiptId: 70, reversedGlReceiptNo: reversed, reversalGlReceiptId: 71, reversalGlReceiptNo: "00000008", invoice: view(v) });
+      },
+      // The invoice's own line values (invoice-line.service.ts): lines() lays them over the receipt
+      // lines; updateLine() stores an edit on the invoice (never on db().lines), refused while the
+      // invoice is approved / has a JV; amounts recomputed (Gross Quantity wins when > 0).
+      lines: (id, receiptId) => {
+        log(["invoice.lines", id, receiptId]);
+        const own = (db().invoiceLines || {})[id] || {};
+        return out((db().lines[receiptId] || []).map((l) => (own[l.id] ? { ...l, ...own[l.id], invoiceLine: true } : { ...l, invoiceLine: false })));
+      },
+      updateLine: (id, itemId, d) => {
+        log(["invoice.updateLine", id, itemId, d]);
+        const v = db().invoices[id];
+        if (v.isApproved || v.glReceiptId) return fail(409, "invoice locked");
+        const receiptLine = Object.values(db().lines).flat().find((l) => l.id === itemId);
+        const store = ((db().invoiceLines = db().invoiceLines || {})[id] = (db().invoiceLines || {})[id] || {});
+        const next = { ...receiptLine, ...(store[itemId] || {}) };
+        for (const k of ["quantity", "grossQuantity", "unitId", "unitPrice", "vatIncluded", "vatRate", "colorCardId", "glAccountId", "explanation"]) if (d[k] !== undefined) next[k] = d[k];
+        const q = Number(next.grossQuantity) > 0 ? Number(next.grossQuantity) : Number(next.quantity) || 0;
+        next.itemTotal = q * (Number(next.unitPrice) || 0);
+        next.netItemTotal = next.vatIncluded ? next.itemTotal : next.itemTotal * (1 + (Number(next.vatRate) || 0) / 100);
+        store[itemId] = next;
+        return out({ ...next, invoiceLine: true });
       },
       listAttachments: () => out([]),
     });
@@ -286,7 +316,11 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     assert.equal(await page.evaluate(`document.querySelectorAll('.ir-grid table input:not([disabled])').length + [...document.querySelectorAll('.ir-grid button')].filter((b) => /Add/.test(b.textContent)).length`), 0, "lines locked");
     await page.click(button("Unapprove"));
     await page.waitFor(`!!${button("Save")}`, { label: "reopened for editing" });
-    assert.equal(await page.evaluate(`[...document.querySelectorAll('.ir-grid button')].some((b) => /Add/.test(b.textContent))`), true, "Add Row back");
+    // Unapproved: the lines' values can be edited on the invoice again (rows stay the receipt's — no Add Row).
+    await page.click(`document.querySelector('.ir-grid tbody [data-col=price]')`);
+    await page.waitFor(`!!document.querySelector('.ir-grid table input:not([disabled])')`, { label: "price editor after Unapprove" });
+    await page.press("Escape");
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('.ir-grid button')].some((b) => /Add/.test(b.textContent))`), false, "rows are the receipt's");
   });
 
   it("a separate screen per receipt type: Outside Process Receive (11) lists its own receipts and numbers its own invoices", async () => {
@@ -514,10 +548,58 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     // Wait until the dialog is fully mounted (Radix moves focus into it), so the click isn't lost.
     await page.waitFor(`/Reverse journal voucher 00000007\\?/.test(document.querySelector('[role=alertdialog]')?.textContent || '') && document.querySelector('[role=alertdialog]').contains(document.activeElement)`, { label: "confirm reversal" });
     await page.click(`[...document.querySelectorAll('[role=alertdialog] button')].find((b) => b.textContent.trim() === 'Reverse')`);
-    await page.waitFor(`!!${button("Unapprove")} && !!${button("JV")}`, { label: "reversed" });
+    await page.waitFor(`!!${button("Unapprove")} && !!${button("JV")}`, { timeout: 15000, label: "reversed" });
     assert.deepEqual((await calls("reverseJournal")).length, 1);
     assert.ok((await page.evaluate(`window.__toasts`)).some((t) => t[0] === "success" && /00000007 reversed by 00000008/.test(t[1])));
     await page.click(button("Unapprove"));
     await page.waitFor(`!!${button("Save")}`, { label: "reopened" });
+  });
+
+  it("an unapproved invoice of an APPROVED receipt edits its own line values on the invoice: saved via the invoice, the receipt's lines untouched, persisted on reopen; item stays locked; approved invoice locked again", async () => {
+    const priceCell = `document.querySelector('.ir-grid tbody [data-col=price]')`;
+    await page.evaluate(`window.__db.receipts[83].isApproved = 1; window.__db.invoiceLines = {}; window.__open({ receiptType: "2", id: "1" })`);
+    await page.sleep(80);
+    await page.waitFor(`document.querySelector('#inv-no')?.value === 'INV2-00000001' && ${gridLoaded} && !!document.querySelector('[data-testid=invoice-lines-note]')`, { label: "invoice of an approved receipt" });
+    assert.match(await txt("[data-testid=document-title]"), /\[Unapproved\] - INV2-00000001/);
+    assert.match(await txt("[data-testid=invoice-lines-note]"), /Line changes are saved on this invoice only — receipt 00000083 keeps its own values\. The receipt is approved, so its Order stays locked\./);
+    const receiptLineBefore = await page.evaluate(`JSON.stringify(window.__db.lines[83])`);
+    await page.evaluate(`window.__toasts = []; window.__calls = []`);
+
+    // Price: the editor opens; Enter saves through the invoice (never the receipt API).
+    await page.click(priceCell);
+    await page.waitFor(`!!document.querySelector('.ir-grid table input:not([disabled])')`, { label: "price editor" });
+    await page.evaluate(`document.querySelector('.ir-grid table input:not([disabled])').select()`);
+    await page.type("50000");
+    await page.press("Enter");
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'invoice.updateLine')`, { label: "saved on the invoice" });
+    const [upd] = await calls("invoice.updateLine");
+    assert.deepEqual([upd[1], upd[2], upd[3].unitPrice], [1, 501, 50000], "invoice 1, receipt line 501, the new price");
+    assert.equal((await calls("updateItem")).length, 0, "the receipt line API is never called");
+    assert.equal(await page.evaluate(`JSON.stringify(window.__db.lines[83])`), receiptLineBefore, "receipt line unchanged");
+    assert.equal((await page.evaluate(`window.__toasts`)).filter((t) => t[0] === "error").length, 0);
+
+    // The item (Name) stays the receipt's: clicking it says so and opens no picker.
+    await page.click(`document.querySelector('.ir-grid tbody [data-col=name]')`);
+    await page.waitFor(`(window.__toasts || []).some((t) => t[0] === 'info')`, { label: "locked column message" });
+    assert.match((await page.evaluate(`window.__toasts`)).find((t) => t[0] === "info")[1], /^Only Quantity, Gross Quantity, Unit, Price, VAT, Color, Account Code and Explanation can be changed on the invoice/);
+    assert.equal(await page.evaluate(`!!document.querySelector('[role=dialog]')`), false, "no item picker");
+
+    // Reopen: the invoice shows its own price; totals follow (23 × 50,000 + 18%).
+    await page.evaluate(`window.__open({ receiptType: "2", id: "1" })`);
+    await page.sleep(80);
+    await page.waitFor(`document.querySelector('#inv-no')?.value === 'INV2-00000001' && /50,000|50000/.test(${priceCell}?.textContent || '')`, { label: "edit persisted on reopen" });
+    await page.waitFor(`document.querySelector('[data-total=grandTotal]')?.textContent === '1,357,000.0000'`, { label: "totals from the invoice's own values" });
+
+    // Approved invoice: the lines lock again; clicking says why.
+    await page.click(button("Approve"));
+    await page.waitFor(`!!${button("Unapprove")}`, { label: "approved" });
+    await page.evaluate(`window.__toasts = []`);
+    await page.click(priceCell);
+    await page.waitFor(`(window.__toasts || []).some((t) => t[0] === 'info')`, { label: "approved reason" });
+    assert.equal((await page.evaluate(`window.__toasts`)).find((t) => t[0] === "info")[1], "Invoice INV2-00000001 is approved — unapprove it to change its lines.");
+    assert.equal(await page.evaluate(`document.querySelectorAll('.ir-grid table input:not([disabled])').length`), 0);
+    await page.click(button("Unapprove"));
+    await page.waitFor(`!!${button("Save")}`, { label: "unapproved again" });
+    await page.evaluate(`window.__db.receipts[83].isApproved = 0; window.__db.invoiceLines = {}`);
   });
 });

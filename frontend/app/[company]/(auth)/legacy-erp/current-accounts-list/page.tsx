@@ -38,6 +38,13 @@ import { resolveTabKey } from "@/lib/workspace/registry";
 const CURRENT_ACCOUNTS_LIST_PATH = "/legacy-erp/current-accounts-list";
 
 const fmt = (n: any) => Number(n ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Supplier/customer ledger amounts (account.service.ts list): null when the party has no posted
+// entries (ledgerStatus "none") or the ledger isn't installed ("unavailable") — shown as such, never 0.00.
+const LEDGER_NOTE: Record<string, string> = { none: "No posted transactions", unavailable: "Supplier/customer ledger not installed" };
+const ledgerCell = (row: any, v: any, cls = "") =>
+  row.ledgerStatus && row.ledgerStatus !== "posted"
+    ? <span className="text-xs text-muted-foreground" title={LEDGER_NOTE[row.ledgerStatus] ?? ""}>—</span>
+    : <span className={cn("font-mono", cls)}>{fmt(v)}</span>;
 const balanceTone = (n: any) => {
   const v = Number(n ?? 0);
   if (v < 0) return "text-red-600 dark:text-red-400";
@@ -177,15 +184,16 @@ export default function CurrentAccountListPage() {
       },
       { key: "name", label: "Name", sortable: true, render: (row: any) => <span className="font-medium">{row.name}</span> },
       { key: "specialCode", label: "Special Code", sortable: true, render: (row: any) => row.specialCode || <span className="text-muted-foreground">—</span> },
-      { key: "debit", label: "Debit", sortable: true, align: "right", render: (row: any) => <span className="font-mono">{fmt(row.debit)}</span> },
-      { key: "credit", label: "Credit", sortable: true, align: "right", render: (row: any) => <span className="font-mono">{fmt(row.credit)}</span> },
+      { key: "debit", label: "Debit", sortable: true, align: "right", render: (row: any) => ledgerCell(row, row.debit) },
+      { key: "credit", label: "Credit", sortable: true, align: "right", render: (row: any) => ledgerCell(row, row.credit) },
       {
         key: "balance", label: "Balance", sortable: true, align: "right",
-        render: (row: any) => <span className={cn("font-mono font-semibold", balanceTone(row.balance))}>{fmt(row.balance)}</span>,
+        render: (row: any) => ledgerCell(row, row.balance, cn("font-semibold", balanceTone(row.balance))),
       },
       {
-        key: "balanceTrial", label: "Balance Trial (BT)", sortable: true, align: "right",
-        render: (row: any) => <span className={cn("font-mono font-semibold", balanceTone(row.balanceTrial))}>{fmt(row.balanceTrial)}</span>,
+        // No documented definition of BT exists — left blank rather than invented.
+        key: "balanceTrial", label: "Balance Trial (BT)", sortable: false, align: "right",
+        render: () => <span className="text-xs text-muted-foreground" title="BT has no defined meaning yet">—</span>,
       },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps

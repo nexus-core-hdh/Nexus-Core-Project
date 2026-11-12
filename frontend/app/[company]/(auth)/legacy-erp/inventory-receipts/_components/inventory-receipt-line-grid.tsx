@@ -549,6 +549,14 @@ export interface InventoryReceiptItemsApi {
 interface Props {
   inventoryReceiptId: number | null;
   readOnly?: boolean;
+  /** Why the lines are read-only (e.g. "Receipt IR-29 is approved — …"): shown when an editable
+   *  column's cell is clicked / Enter / F2 on a read-only grid, instead of nothing happening. */
+  readOnlyReason?: string;
+  /** Line-values-only mode (an invoice editing its own line values, invoice-line.service.ts): only
+   *  these columns can be edited; rows can't be added or deleted and the item / Work Order pickers are
+   *  off. Clicking any other editable column says why (lockedColumnReason). */
+  editableColumns?: ColKey[];
+  lockedColumnReason?: string;
   /** Which receipt type's API this instance reads/writes through — defaults to Purchase
    *  Receipt's own client, unchanged for every existing caller that doesn't pass this. */
   api?: InventoryReceiptItemsApi;
@@ -636,7 +644,7 @@ export interface InventoryReceiptLineGridHandle {
 }
 
 export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandle, Props>(function InventoryReceiptLineGrid(
-  { inventoryReceiptId, readOnly = false, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout },
+  { inventoryReceiptId, readOnly = false, readOnlyReason, editableColumns, lockedColumnReason, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout },
   ref,
 ) {
   const router = useRouter();
@@ -1079,6 +1087,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
   const persistRow = useCallback(async (clientId: string, row: LineRow) => {
     if (!inventoryReceiptId) return;
     if (row.__rowId == null && isBlankLine(row)) return;
+    if (row.__rowId == null && editableColumns) return; // line-values-only: lines are the receipt's
     try {
       if (row.__rowId == null) {
         const saved: any = await api.createItem(inventoryReceiptId, buildDto(row));
@@ -1091,7 +1100,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     } catch (e: any) {
       toast.error(e.message || "Failed to save line");
     }
-  }, [inventoryReceiptId, buildDto, api]);
+  }, [inventoryReceiptId, buildDto, api, editableColumns]);
 
   const commitDrafts = async (newInventoryReceiptId: number) => {
     const draftRows = rows.filter((r) => !isBlankLine(r) && r.__rowId == null);
@@ -1388,10 +1397,18 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
   }, []);
 
   const activateCell = useCallback((row: LineRow, col: ColKey) => {
-    if (readOnly) return;
+    if (readOnly) {
+      // Locked lines (approved receipt / invoice): say why on an editable column, one toast at a time.
+      if (readOnlyReason && COLUMN_BY_KEY.get(col)?.editable) toast.info(readOnlyReason, { id: "line-grid-read-only" });
+      return;
+    }
     setCursor({ clientId: row.clientId, col });
     const def = COLUMN_BY_KEY.get(col);
     if (!def?.editable) return;
+    if (editableColumns && !editableColumns.includes(col)) {
+      if (lockedColumnReason) toast.info(lockedColumnReason, { id: "line-grid-locked-column" });
+      return;
+    }
     // Work Order is purely a picker (no typable value) — open the Work Orders List popup, as Purchase
     // Order's grid does for its own Manufacturing Order cell.
     if (col === "workOrderNo") { setWoLookupClientId(row.clientId); return; }
@@ -1399,7 +1416,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     if (col === "name") { setInventoryLookupClientId(row.clientId); return; }
     preEditSnapshotRef.current = row;
     setEditing(true);
-  }, [readOnly]);
+  }, [readOnly, readOnlyReason, editableColumns, lockedColumnReason]);
 
   // Work Order lookup — the Work Orders List popup (WorkOrdersLookupDialog: MA_WorkOrder via the
   // Work Orders List screen's own workOrders.list(), non-deleted, searched by Order No), the same
@@ -1452,7 +1469,11 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
   const startResize = gridColumns.startResize;
   const autoFitColumn = (key: GridKey) => gridColumns.autoFitColumn(key, gridRootRef.current);
 
-  const totalTableWidth = gridColumns.totalWidth(!readOnly ? DEL_W : 0);
+  // Rows can be added / deleted only on a fully editable grid (not read-only, not line-values-only).
+  const rowsEditable = !readOnly && !editableColumns;
+  /** The column's own editor / picker controls are live. */
+  const canEdit = (col: ColKey) => !readOnly && (!editableColumns || editableColumns.includes(col));
+  const totalTableWidth = gridColumns.totalWidth(rowsEditable ? DEL_W : 0);
 
   // Item summary footer — same pattern as Purchase Order's own line grid
   // (purchase-order-line-grid.tsx): Total Records/Quantity/Amount from this grid's own rows,
@@ -1515,7 +1536,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
           <Button variant="outline" size="sm" className="h-7 px-2.5 text-[13px]" onClick={gridColumns.manageColumns.openModal}>
             <ListOrdered className="h-3.5 w-3.5 mr-1" />Manage Columns
           </Button>
-          {!readOnly && (
+          {rowsEditable && (
             <Button variant="ghost" size="sm" className="h-7 px-2.5 text-[13px]" onClick={addRow}>
               <Plus className="h-3.5 w-3.5 mr-1" />Add Row
             </Button>
@@ -1526,7 +1547,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
       <Table role="grid" aria-label="Purchase receipt detail lines" className="table-fixed" style={{ width: totalTableWidth, minWidth: "100%" }}>
         <colgroup>
           {displayColumnDefs.map((col) => <col key={col.key} style={{ width: gridColumns.getWidth(col.key) }} />)}
-          {!readOnly && <col style={{ width: DEL_W }} />}
+          {rowsEditable && <col style={{ width: DEL_W }} />}
         </colgroup>
         <TableHeader>
           <TableRow className={cn(HEADER_H, "bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white")}>
@@ -1568,7 +1589,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
                 </TableHead>
               );
             })}
-            {!readOnly && <TableHead role="columnheader" aria-label="Delete line actions" className={cn("p-0", CELL_BORDER)} />}
+            {rowsEditable && <TableHead role="columnheader" aria-label="Delete line actions" className={cn("p-0", CELL_BORDER)} />}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -1638,10 +1659,10 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
                         <TableCell key={col.key} className={cellCls(r.clientId, "workOrderNo", firstBorder)}>
                           <div
                             {...staticCellProps(r, "workOrderNo", r.workOrderNo || "", "left", !r.workOrderNo)}
-                            title={r.workOrderNo || (readOnly ? undefined : "Select Work Order")}>
-                            {!readOnly && <Search className="mr-1.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+                            title={r.workOrderNo || (!canEdit("workOrderNo") ? undefined : "Select Work Order")}>
+                            {canEdit("workOrderNo") && <Search className="mr-1.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
                             <span data-col="workOrderNo" className="min-w-0 flex-1 truncate">{r.workOrderNo || (readOnly ? "—" : "")}</span>
-                            {!readOnly && r.workOrderReceiptItemId != null && (
+                            {canEdit("workOrderNo") && r.workOrderReceiptItemId != null && (
                               <button
                                 type="button" aria-label="Clear Work Order" title="Clear Work Order"
                                 className="ml-1 shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -1675,8 +1696,8 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
                         <TableCell key={col.key} className={cellCls(r.clientId, "name", firstBorder)}>
                           <div
                             {...staticCellProps(r, "name", r.name || "", "left", !r.name)}
-                            title={r.name || (readOnly ? undefined : "Select Inventory")}>
-                            {!readOnly && <Search className="mr-1.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+                            title={r.name || (!canEdit("name") ? undefined : "Select Inventory")}>
+                            {canEdit("name") && <Search className="mr-1.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
                             <span data-col="name" className="min-w-0 flex-1 truncate">{r.name || (readOnly ? "—" : "")}</span>
                           </div>
                         </TableCell>
@@ -2064,7 +2085,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
                     );
                   })}
 
-                  {!readOnly && (
+                  {rowsEditable && (
                     <TableCell className={cn("text-center", CELL_BORDER)}>
                       <div className="flex h-full items-center justify-center">
                         {rows.length > 1 && (

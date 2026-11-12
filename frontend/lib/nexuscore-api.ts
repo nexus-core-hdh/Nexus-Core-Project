@@ -81,6 +81,15 @@ export async function fetchAllPages<T = any>(fetchPage: (req: PageRequest) => Pr
   return out;
 }
 
+/** "?from=…&to=…" for the accounting reads (only the dates given). */
+export function dateQuery(q: { from?: string; to?: string }): string {
+  const s = new URLSearchParams();
+  if (q.from) s.set("from", q.from);
+  if (q.to) s.set("to", q.to);
+  const t = s.toString();
+  return t ? `?${t}` : "";
+}
+
 export function withPaging(path: string, p?: PageRequest): string {
   if (!p) return path;
   const qs = new URLSearchParams({ page: String(p.page), pageSize: String(p.pageSize) });
@@ -999,6 +1008,10 @@ export const legacyErpApi = {
       // one it already has ({ created, glReceiptId, glReceiptNo, invoice }); and its reversal.
       createJournal: (id: number) => api.post(`${base}/${id}/journal`, {}),
       reverseJournal: (id: number) => api.post(`${base}/${id}/journal/reverse`, {}),
+      // The invoice's own line values (invoice-line.service.ts): one receipt's lines as the invoice
+      // shows them, and an edit made on the invoice (the receipt line is never written).
+      lines: (id: number, receiptId: number) => api.get(`${base}/${id}/receipts/${receiptId}/lines`),
+      updateLine: (id: number, receiptItemId: number, d: any) => api.put(`${base}/${id}/lines/${receiptItemId}`, d),
       listAttachments: (id: number, kind: "document" | "picture") => api.get(`${base}/${id}/attachments?kind=${kind}`),
       uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`${base}/${id}/attachments`, d),
       removeAttachment: (id: number, attId: number) => api.delete(`${base}/${id}/attachments/${attId}`),
@@ -1012,6 +1025,9 @@ export const legacyErpApi = {
     get: (id: number) => api.get(`/legacy-erp/financial-receipts/${id}`),
     getByReceiptNo: (receiptNo: string) => api.get(`/legacy-erp/financial-receipts/by-receipt-no/${encodeURIComponent(receiptNo)}`),
     previewNextReceiptNo: () => api.get(`/legacy-erp/financial-receipts/next-receipt-no`),
+    /** Post to the GL + supplier/customer ledger (fi-receipt-posting.service.ts). */
+    post: (id: number, d: { counterAccountId: number | null; roles?: Record<string, "supplier" | "customer"> }) => api.post(`/legacy-erp/financial-receipts/${id}/post`, d),
+    reverse: (id: number) => api.post(`/legacy-erp/financial-receipts/${id}/reverse`, {}),
     create: (d: any) => api.post('/legacy-erp/financial-receipts', d),
     update: (id: number, d: any) => api.put(`/legacy-erp/financial-receipts/${id}`, d),
     delete: (id: number) => api.delete(`/legacy-erp/financial-receipts/${id}`),
@@ -1178,6 +1194,12 @@ export const legacyErpApi = {
     update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-accounts/${id}`, d),
     delete: (id: number) => api.delete(`/legacy-erp/gl-accounts/${id}`),
   },
+  // VAT accounts (gl-vat-account.service.ts → GL_VatAccountSetting): the company's Input / Output VAT
+  // GL account that invoice JVs post VAT to. { inputVatAccountId, inputVatAccountCode/Name, output… }.
+  glVatAccounts: {
+    get: () => api.get(`/legacy-erp/gl-vat-accounts`),
+    update: (d: { inputVatAccountId?: number | null; outputVatAccountId?: number | null }) => api.put(`/legacy-erp/gl-vat-accounts`, d),
+  },
   // GL Receipts — the legacy GL_Receipt / GL_ReceiptItem / GL_ReceiptAttachment tables
   // (gl-receipt.controller.ts). Header Debit/Credit are kept = the sum of the lines by the server.
   glReceipts: {
@@ -1193,10 +1215,26 @@ export const legacyErpApi = {
     createItem: (id: number, d: Record<string, any>) => api.post(`/legacy-erp/gl-receipts/${id}/items`, d),
     updateItem: (id: number, itemId: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-receipts/${id}/items/${itemId}`, d),
     removeItem: (id: number, itemId: number) => api.delete(`/legacy-erp/gl-receipts/${id}/items/${itemId}`),
+    /** Draft → posted (validated, then locked). gl-receipt.service.ts post(). */
+    post: (id: number) => api.post(`/legacy-erp/gl-receipts/${id}/post`, {}),
+    /** Posted manual voucher → reversing voucher. */
+    reverse: (id: number) => api.post(`/legacy-erp/gl-receipts/${id}/reverse`, {}),
+    /** Party of a draft line on a Supplier/Customer GL Account ({ currentAccountId: null } clears). */
+    setItemParty: (id: number, itemId: number, d: { currentAccountId: number | null; role?: "supplier" | "customer" | null }) =>
+      api.put(`/legacy-erp/gl-receipts/${id}/items/${itemId}/party`, d),
     listAttachments: (id: number, kind: "document" | "picture") => api.get(`/legacy-erp/gl-receipts/${id}/attachments?kind=${kind}`),
     uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/gl-receipts/${id}/attachments`, d),
     removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/gl-receipts/${id}/attachments/${attId}`),
     attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/gl-receipts/${id}/attachments/${attId}/content`,
+  },
+  // Read-only accounting views (accounting.controller.ts): GL balances from POSTED vouchers only
+  // (gl-balance.service.ts), the supplier/customer ledger (party-ledger.service.ts), reconciliation.
+  accounting: {
+    status: () => api.get(`/legacy-erp/accounting/status`),
+    trialBalance: (q: { from?: string; to?: string } = {}) => api.get(`/legacy-erp/accounting/trial-balance${dateQuery(q)}`),
+    accountLedger: (accountId: number, q: { from?: string; to?: string } = {}) => api.get(`/legacy-erp/accounting/account-ledger/${accountId}${dateQuery(q)}`),
+    partyStatement: (currentAccountId: number, q: { from?: string; to?: string } = {}) => api.get(`/legacy-erp/accounting/party-statement/${currentAccountId}${dateQuery(q)}`),
+    reconciliation: (q: { from?: string; to?: string } = {}) => api.get(`/legacy-erp/accounting/reconciliation${dateQuery(q)}`),
   },
   lookupParameters: (group: "style-group" | "brand" | "style-department", search?: string) =>
     api.get(`/legacy-erp/lookup/parameters/${group}${search ? `?search=${encodeURIComponent(search)}` : ''}`),

@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { sanitizeRawRow } from './raw-row.util';
 import { assertOwnedChild, assertOwnedRow } from './legacy-company-scope';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
+import { PartyLedgerService } from './party-ledger.service';
 
 interface SatelliteConfig {
   table: string;
@@ -49,7 +50,10 @@ const camel = (col: string) => col[0].toLowerCase() + col.slice(1);
 
 @Injectable()
 export class AccountSatellitesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly partyLedger: PartyLedgerService = new PartyLedgerService(prisma),
+  ) {}
 
   private config(tab: string): SatelliteConfig {
     const cfg = SATELLITES[tab];
@@ -101,20 +105,14 @@ export class AccountSatellitesService {
     return { message: 'Deleted' };
   }
 
-  // Monthly / Forex Balance Breakdowns tabs — read-only aggregate view of FI_AccountTotal
+  // Monthly / Forex Balance Breakdowns tabs — monthly debit / credit from the supplier/customer
+  // subledger (FI_PartyLedgerEntry — the same source as the Current Accounts list and the Account
+  // Statement), per calendar year (no fiscal-year configuration exists), base currency only. Not the
+  // legacy FI_AccountTotal, which nothing writes. `available: false` when the subledger isn't
+  // installed, so the tab says so instead of showing zeros.
   async totals(accountId: number) {
     await assertOwnedRow(this.prisma, 'FI_Account', accountId, 'Current account');
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT "RecId" as id, "FiscalYear" as "fiscalYear", "ForexId" as "forexId",
-        "Debit01"::float as "debit01", "Debit02"::float as "debit02", "Debit03"::float as "debit03", "Debit04"::float as "debit04",
-        "Debit05"::float as "debit05", "Debit06"::float as "debit06", "Debit07"::float as "debit07", "Debit08"::float as "debit08",
-        "Debit09"::float as "debit09", "Debit10"::float as "debit10", "Debit11"::float as "debit11", "Debit12"::float as "debit12",
-        "Credit01"::float as "credit01", "Credit02"::float as "credit02", "Credit03"::float as "credit03", "Credit04"::float as "credit04",
-        "Credit05"::float as "credit05", "Credit06"::float as "credit06", "Credit07"::float as "credit07", "Credit08"::float as "credit08",
-        "Credit09"::float as "credit09", "Credit10"::float as "credit10", "Credit11"::float as "credit11", "Credit12"::float as "credit12"
-      FROM "FI_AccountTotal" WHERE "CurrentAccountId" = ${accountId}
-      ORDER BY "FiscalYear" DESC, "ForexId"
-    `);
-    return sanitizeRawRow(rows);
+    const rows = await this.partyLedger.monthly(accountId);
+    return { available: rows !== null, source: 'supplier-customer-ledger', rows: rows ?? [] };
   }
 }

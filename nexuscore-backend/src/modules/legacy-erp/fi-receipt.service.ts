@@ -6,6 +6,7 @@ import { assertOwnedChild, assertOwnedRow, assertRefsSameCompany, currentLegacyC
 import { sanitizeRawRow } from './raw-row.util';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { DeleteDependencyService } from './delete-dependency.service';
+import { assertFiReceiptEditable } from './fi-receipt-posting.service';
 
 // Financial Receipt — a genuinely separate legacy entity from IM_Receipt (Inventory Receipt):
 // FI_Receipt/FI_ReceiptItem is the Finance module's cash/bank/GL receipt voucher spine
@@ -32,7 +33,10 @@ const ITEM_COLUMNS = [
 ] as const;
 
 const camel = (col: string) => col[0].toLowerCase() + col.slice(1);
-const HEADER_SELECT = Prisma.raw(['"RecId" as id', ...HEADER_COLUMNS.map((c) => `"${c}" as "${camel(c)}"`)].join(', '));
+// Posting state (fi-receipt-posting.service.ts) — read-only, never in HEADER_COLUMNS (not writable).
+const HEADER_SELECT = Prisma.raw(['"RecId" as id', ...HEADER_COLUMNS.map((c) => `"${c}" as "${camel(c)}"`),
+  '"GLReceiptId"::int as "glReceiptId"', '(SELECT g."ReceiptNo" FROM "GL_Receipt" g WHERE g."RecId" = "FI_Receipt"."GLReceiptId") as "glReceiptNo"',
+  '("GLReceiptId" IS NOT NULL) as "isPosted"'].join(', '));
 const ITEM_SELECT = Prisma.raw(['"RecId" as id', '"CurrentAccountReceiptId" as "fiReceiptId"', ...ITEM_COLUMNS.map((c) => `"${c}" as "${camel(c)}"`)].join(', '));
 
 @Injectable()
@@ -156,17 +160,22 @@ export class FiReceiptService {
     const cols = HEADER_COLUMNS.filter((c) => c !== 'ReceiptNo' && c !== 'ReceiptType' && toDb(c, dto[camel(c)]) !== undefined);
     if (!cols.length) return this.get(id);
     const assignments = Prisma.join(cols.map((c) => Prisma.sql`"${Prisma.raw(c)}" = ${toDb(c, dto[camel(c)])}`));
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      UPDATE "FI_Receipt" SET ${assignments}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
-      WHERE "RecId" = ${id}
-      RETURNING ${HEADER_SELECT}
-    `);
+    // A posted receipt (its GL voucher exists) is read-only until reversed.
+    const rows = await this.prisma.$transaction(async (tx) => {
+      await assertFiReceiptEditable(tx, id);
+      return tx.$queryRaw<any[]>(Prisma.sql`
+        UPDATE "FI_Receipt" SET ${assignments}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
+        WHERE "RecId" = ${id}
+        RETURNING ${HEADER_SELECT}
+      `);
+    });
     return sanitizeRawRow(rows[0]);
   }
 
   async remove(id: number, userId: number) {
     await this.get(id);
     await this.prisma.$transaction(async (tx) => {
+      await assertFiReceiptEditable(tx, id);
       await this.deleteGuard.assertDeletable('FI_Receipt', id, tx);
       await tx.$executeRaw`
         UPDATE "FI_Receipt" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${id}
@@ -194,12 +203,22 @@ export class FiReceiptService {
     const cols = ITEM_COLUMNS.filter((c) => toDb(c, dto[camel(c)]) !== undefined);
     const colList = Prisma.raw(['"CurrentAccountReceiptId"', ...cols.map((c) => `"${c}"`), '"InsertedAt"', '"InsertedBy"', '"IsDeleted"', '"UUID"'].join(', '));
     const values = cols.map((c) => toDb(c, dto[camel(c)]));
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      INSERT INTO "FI_ReceiptItem" (${colList})
-      VALUES (${fiReceiptId}, ${Prisma.join(values)}, now(), ${userId}, 0, gen_random_uuid())
-      RETURNING ${ITEM_SELECT}
-    `);
+    const rows = await this.prisma.$transaction(async (tx) => {
+      await assertFiReceiptEditable(tx, fiReceiptId);
+      return tx.$queryRaw<any[]>(Prisma.sql`
+        INSERT INTO "FI_ReceiptItem" (${colList})
+        VALUES (${fiReceiptId}, ${Prisma.join(values)}, now(), ${userId}, 0, gen_random_uuid())
+        RETURNING ${ITEM_SELECT}
+      `);
+    });
     return sanitizeRawRow(rows[0]);
+  }
+
+  /** The receipt a line belongs to (for the posted-receipt guard). */
+  private async ownerOf(itemId: number): Promise<number> {
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT "CurrentAccountReceiptId"::int as id FROM "FI_ReceiptItem" WHERE "RecId" = ${itemId}`);
+    if (!rows.length) throw new NotFoundException('Line not found');
+    return rows[0].id;
   }
 
   async updateItem(itemId: number, dto: Record<string, any>, userId: number, fiReceiptId?: number) {
@@ -213,11 +232,15 @@ export class FiReceiptService {
       return sanitizeRawRow(rows[0]);
     }
     const assignments = Prisma.join(cols.map((c) => Prisma.sql`"${Prisma.raw(c)}" = ${toDb(c, dto[camel(c)])}`));
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      UPDATE "FI_ReceiptItem" SET ${assignments}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
-      WHERE "RecId" = ${itemId} AND "IsDeleted" = 0 ${owner}
-      RETURNING ${ITEM_SELECT}
-    `);
+    const parent = await this.ownerOf(itemId);
+    const rows = await this.prisma.$transaction(async (tx) => {
+      await assertFiReceiptEditable(tx, parent);
+      return tx.$queryRaw<any[]>(Prisma.sql`
+        UPDATE "FI_ReceiptItem" SET ${assignments}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
+        WHERE "RecId" = ${itemId} AND "IsDeleted" = 0 ${owner}
+        RETURNING ${ITEM_SELECT}
+      `);
+    });
     if (!rows.length) throw new NotFoundException('Line not found');
     return sanitizeRawRow(rows[0]);
   }
@@ -225,7 +248,9 @@ export class FiReceiptService {
   async removeItem(itemId: number, userId: number, fiReceiptId?: number) {
     await assertOwnedChild(this.prisma, 'FI_ReceiptItem', 'CurrentAccountReceiptId', 'FI_Receipt', itemId, 'Line');
     const owner = fiReceiptId !== undefined ? Prisma.sql`AND "CurrentAccountReceiptId" = ${fiReceiptId}` : Prisma.sql``;
+    const parent = await this.ownerOf(itemId);
     const result = await this.prisma.$transaction(async (tx) => {
+      await assertFiReceiptEditable(tx, parent);
       await this.deleteGuard.assertDeletable('FI_ReceiptItem', itemId, tx);
       return tx.$executeRaw(Prisma.sql`
         UPDATE "FI_ReceiptItem" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${itemId} ${owner}

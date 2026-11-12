@@ -330,7 +330,7 @@ describe("GL Receipt screen and list in a real browser", { skip: browser ? false
     await open({ screen: "list", params: {} });
     await page.waitFor(`/00000002/.test(document.querySelector('#screen tbody')?.textContent || '')`, { timeout: 10000, label: "list" });
     const listRows = await page.evaluate(`[...document.querySelectorAll('#screen tbody tr')].map((tr) => [...tr.children].slice(1).map((td) => td.textContent.trim()))`);
-    assert.deepEqual(listRows[0], ["00000001", "6/16/2026", "1-General Ledger Receipt", "INV#3607", "L.S FLEECE CROSS 85% CTN 15% POLY 340 GSM Fabric DYE", fmt(642462.8), fmt(642462.8), "Open"]);
+    assert.deepEqual(listRows[0], ["00000001", "6/16/2026", "1-General Ledger Receipt", "INV#3607", "L.S FLEECE CROSS 85% CTN 15% POLY 340 GSM Fabric DYE", fmt(642462.8), fmt(642462.8), "Draft"]); // "Open" was renamed "Draft" (not yet posted)
     assert.equal(listRows[1][7], "Approved");
     assert.equal(await page.evaluate(`window.__title`), "GL Receipts List");
     await page.evaluate(`[...document.querySelectorAll('#screen tbody tr')][0].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);

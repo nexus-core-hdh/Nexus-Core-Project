@@ -52,6 +52,18 @@ const STUBS = {
           r.deleted = true; return out({ message: "Deleted" });
         },
       },
+      // VAT accounts (gl-vat-account.service.ts): window.__vatFail refuses a save with that message.
+      glVatAccounts: {
+        get: () => { log(["vat.get"]); return out(db().vat || { inputVatAccountId: null, outputVatAccountId: null }); },
+        update: (d) => {
+          log(["vat.update", d]);
+          if (window.__vatFail) return Promise.reject(new Error(window.__vatFail));
+          const a = (id) => db().accounts.find((x) => x.id === id);
+          db().vat = { inputVatAccountId: d.inputVatAccountId, inputVatAccountCode: a(d.inputVatAccountId)?.accountCode ?? null, inputVatAccountName: a(d.inputVatAccountId)?.accountName ?? null,
+            outputVatAccountId: d.outputVatAccountId, outputVatAccountCode: a(d.outputVatAccountId)?.accountCode ?? null, outputVatAccountName: a(d.outputVatAccountId)?.accountName ?? null };
+          return out(db().vat);
+        },
+      },
     };
   `,
   "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() { (window.__nav = window.__nav || []).push("back"); } });`,
@@ -241,6 +253,35 @@ describe("Chart of Accounts in a real browser", { skip: browser ? false : "no Ch
     await reset({ mode: "lookup", requestId: "req-2" });
     await page.evaluate(`(${row("900")}).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
     assert.deepEqual(await page.evaluate(`window.__resolved`), [["req-2", { id: 8, code: "900", name: "Standalone" }]]);
+  });
+
+  it("VAT Accounts: not pre-set, only active accounts offered, Save sends the chosen ids; reopening shows them; a server refusal is shown; not offered in selection mode", async () => {
+    await reset();
+    await page.evaluate(`window.__db.vat = null; window.__vatFail = null; window.__calls = []; window.__toasts = []`);
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`!!document.querySelector('[data-testid=vat-accounts-dialog] select[aria-label="Input VAT Account"]:not([disabled])')`, { label: "VAT dialog" });
+    const sel = (name) => `document.querySelector('[data-testid=vat-accounts-dialog] select[aria-label="${name}"]')`;
+    assert.deepEqual(await page.evaluate(`[${sel("Input VAT Account")}.value, ${sel("Output VAT Account")}.value]`), ["", ""], "nothing pre-selected or guessed");
+    const offered = await page.evaluate(`[...${sel("Input VAT Account")}.options].map((o) => o.textContent)`);
+    assert.ok(offered.includes("02-01 — Trade Payables") && !offered.some((t) => /Suspense/.test(t)), `active accounts only: ${offered.join(" | ")}`);
+    const choose = (name, value) => page.evaluate(`(() => { const s = ${sel(name)}; const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(s, '${value}'); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await choose("Input VAT Account", "6");
+    await choose("Output VAT Account", "8");
+    await page.click(`[...document.querySelectorAll('[data-testid=vat-accounts-dialog] button')].find((b) => b.textContent.trim() === 'Save')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'vat.update') && !document.querySelector('[data-testid=vat-accounts-dialog]')`, { label: "saved and closed" });
+    assert.deepEqual((await page.evaluate(`window.__calls`)).find((c) => c[0] === "vat.update")[1], { inputVatAccountId: 6, outputVatAccountId: 8 });
+    // Reopen: the saved accounts are shown; clearing Output and a server refusal keeps the dialog open with the message.
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`${sel("Input VAT Account")}?.value === '6' && ${sel("Output VAT Account")}?.value === '8'`, { label: "saved values shown" });
+    await page.evaluate(`window.__vatFail = "Output VAT Account must be an active account in this company's Chart of Accounts"`);
+    await choose("Output VAT Account", "");
+    await page.click(`[...document.querySelectorAll('[data-testid=vat-accounts-dialog] button')].find((b) => b.textContent.trim() === 'Save')`);
+    await page.waitFor(`(window.__toasts || []).some((t) => t[0] === 'error')`, { label: "refusal shown" });
+    assert.match((await page.evaluate(`window.__toasts`)).find((t) => t[0] === "error")[1], /must be an active account/);
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-testid=vat-accounts-dialog]')`), true, "stays open");
+    await page.evaluate(`window.__vatFail = null`);
+    await reset({ mode: "lookup", requestId: "req-v" });
+    assert.equal(await page.evaluate(`!!(${toolbar("VAT Accounts")})`), false, "not in selection mode");
   });
 
   it("optional screenshot", { skip: process.env.COA_SCREENSHOT ? false : "set COA_SCREENSHOT to save one" }, async () => {

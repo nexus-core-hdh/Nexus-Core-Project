@@ -51,6 +51,9 @@ type QueryClient = Pick<PrismaService, '$queryRaw'>;
 interface CheckSpec {
   label: string;
   existsSql: (id: number | string) => Prisma.Sql;
+  /** A table created by a staged migration: the check runs only once that table exists (it can't
+   *  reference anything before then), so this guard keeps working on a database without it. */
+  requiresTable?: string;
 }
 
 const ENTITY_LABELS: Record<DeleteEntityType, string> = {
@@ -200,6 +203,26 @@ const glAccountChecks: CheckSpec[] = [
     )}))`,
   })),
   { label: 'Account balance', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_AccountTotal" WHERE "AccountId" = ${id})` },
+  // A company's Input / Output VAT account (GL_VatAccountSetting, gl-vat-account.service.ts).
+  {
+    label: 'VAT account setting',
+    existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_VatAccountSetting" WHERE "inputVatAccountId" = ${id} OR "outputVatAccountId" = ${id})`,
+  },
+  // An invoice's own line values (IM_InvoiceLine, invoice-line.service.ts — no IsDeleted column of
+  // its own): blocks while the invoice is live.
+  {
+    label: 'Invoice line',
+    existsSql: (id) => Prisma.sql`EXISTS (
+      SELECT 1 FROM "IM_InvoiceLine" il JOIN "IM_Invoice" v ON v."RecId" = il."invoiceId" AND COALESCE(v."IsDeleted", 0) = 0
+      WHERE il."glAccountId" = ${id})`,
+  },
+  // Supplier / customer subledger (FI_PartyLedgerEntry, party-ledger.service.ts): posted history,
+  // never deleted, so any entry on the account blocks.
+  {
+    label: 'Supplier/customer ledger entry',
+    requiresTable: 'FI_PartyLedgerEntry',
+    existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_PartyLedgerEntry" WHERE "glAccountId" = ${id})`,
+  },
   {
     label: 'GL Integration rule',
     existsSql: (id) => Prisma.sql`EXISTS (
@@ -363,10 +386,18 @@ const CHECKS: Record<DeleteEntityType, CheckSpec[]> = {
     { label: 'Study Template', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "StudyTemplateCard" WHERE "styleCardId" = ${id})` },
   ],
   GL_Account: glAccountChecks,
-  GL_Receipt: GL_RECEIPT_REFERENCES.map(([label, table]) => ({
-    label,
-    existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "GLReceiptId" = ${id} AND "IsDeleted" = 0)`,
-  })),
+  GL_Receipt: [
+    ...GL_RECEIPT_REFERENCES.map(([label, table]): CheckSpec => ({
+      label,
+      existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "GLReceiptId" = ${id} AND "IsDeleted" = 0)`,
+    })),
+    // Subledger tables (staged migration 20261114000000; checked once installed). Posted vouchers are
+    // read-only anyway — these keep the guard complete.
+    { label: 'Supplier/customer ledger entry', requiresTable: 'FI_PartyLedgerEntry',
+      existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_PartyLedgerEntry" WHERE "glReceiptId" = ${id})` },
+    { label: 'Voucher reversal link', requiresTable: 'GL_ReceiptReversal',
+      existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_ReceiptReversal" WHERE "originalGlReceiptId" = ${id} OR "reversalGlReceiptId" = ${id})` },
+  ],
   // GL_ReceiptItem's own FKs in: another GL line's ParentItemId, and GL_ReceiptItemInv (invoice detail).
   GL_ReceiptItem: [
     { label: 'GL Receipt line (parent link)', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_ReceiptItem" WHERE "ParentItemId" = ${id} AND "IsDeleted" = 0)` },
@@ -391,8 +422,15 @@ export class DeleteDependencyService {
   // = 1 write (same optional-tx pattern as approval.service.ts) so nothing can insert a new
   // dependency between the check and the delete.
   async checkDependencies(entityType: DeleteEntityType, id: number | string, tx?: Prisma.TransactionClient): Promise<DeleteDependencyResult> {
-    const checks = CHECKS[entityType];
     const client: QueryClient = tx ?? this.prisma;
+    let checks = CHECKS[entityType];
+    const needed = [...new Set(checks.map((c) => c.requiresTable).filter((t): t is string => !!t))];
+    if (needed.length) {
+      const present = await client.$queryRaw<{ t: string }[]>(Prisma.sql`
+        SELECT t FROM unnest(${needed}::text[]) t WHERE to_regclass('"' || t || '"') IS NOT NULL`);
+      const ok = new Set(present.map((r) => r.t));
+      checks = checks.filter((c) => !c.requiresTable || ok.has(c.requiresTable));
+    }
     if (!checks.length) {
       return { entityType, entityId: id, blocked: false, dependencies: [] };
     }

@@ -10,7 +10,8 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/
 import { legacyErpApi } from "@/lib/nexuscore-api";
 import { useDraftForm } from "@/hooks/legacy-erp/use-draft-form";
 import { toast } from "sonner";
-import { Search, Save, FilePlus2, Landmark, Lock, BadgeCheck } from "lucide-react";
+import { Search, Save, FilePlus2, Landmark, Lock, BadgeCheck, CheckCircle2, Undo2 } from "lucide-react";
+import { PostFinancialReceiptDialog } from "./_components/post-financial-receipt-dialog";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { useWorkspaceRecordId } from "@/hooks/use-workspace-record-id";
 import { useWorkspaceDirty } from "@/hooks/use-workspace-dirty";
@@ -71,7 +72,10 @@ export default function FinancialReceiptPage() {
   const [searching, setSearching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mode, setMode] = useState<"view" | "edit" | "create">(initialMode);
-  const readOnly = mode === "view";
+  // A posted receipt (its GL voucher exists — fi-receipt-posting.service.ts) is read-only until reversed.
+  const readOnly = mode === "view" || !!form.isPosted;
+  const [postOpen, setPostOpen] = useState(false);
+  const [reversing, setReversing] = useState(false);
   const [activeTab, setActiveTab] = useState("General");
 
   const lastSavedRef = useRef<Record<string, any>>(emptyForm);
@@ -218,7 +222,26 @@ export default function FinancialReceiptPage() {
     </Empty>
   );
 
-  const statusLabel = form.isApproved ? "Approved" : "Unapproved";
+  const statusLabel = form.isPosted ? `Posted · JV ${form.glReceiptNo ?? ""}` : form.isApproved ? "Approved (not posted)" : "Draft — not posted";
+  const reload = async () => {
+    if (!receiptId) return;
+    const f = await hydrate(await client.get(receiptId));
+    setForm(f);
+    lastSavedRef.current = f;
+  };
+  const reverse = async () => {
+    if (!receiptId) return;
+    setReversing(true);
+    try {
+      const r: any = await client.reverse(receiptId);
+      toast.success(`Reversed by journal voucher ${r.reversal.receiptNo} — the receipt can be corrected and posted again`);
+      await reload();
+    } catch (e: any) {
+      toast.error(e?.message || "The receipt could not be reversed", { duration: 12000 });
+    } finally {
+      setReversing(false);
+    }
+  };
   const titleText = receiptId ? `Financial Receipt [${statusLabel}] - ${form.receiptNo}` : "New Financial Receipt";
 
   return (
@@ -234,7 +257,7 @@ export default function FinancialReceiptPage() {
             </h1>
             <div className="mt-1 flex items-center gap-2">
               {receiptId && (
-                <Badge variant={form.isApproved ? "default" : "secondary"} className="h-5 text-[11px] font-normal">
+                <Badge variant={form.isPosted ? "default" : "secondary"} className="h-5 text-[11px] font-normal" data-testid="fi-posting-status">
                   {statusLabel}
                 </Badge>
               )}
@@ -268,6 +291,16 @@ export default function FinancialReceiptPage() {
           <div className="hidden h-6 w-px bg-border sm:block" />
           <Button variant="outline" size="sm" onClick={newRecord}><FilePlus2 className="h-3.5 w-3.5 mr-2" />New</Button>
           {!readOnly && <Button size="sm" onClick={save} disabled={saving}><Save className="h-3.5 w-3.5 mr-2" />{saving ? "Saving..." : "Save"}</Button>}
+          {receiptId && !form.isPosted && (
+            <Button size="sm" variant="outline" onClick={() => (isDirty ? toast.error("Save the receipt before posting it") : setPostOpen(true))} data-testid="fi-post">
+              <CheckCircle2 className="h-3.5 w-3.5 mr-2" />Post
+            </Button>
+          )}
+          {receiptId && form.isPosted && (
+            <Button size="sm" variant="outline" onClick={reverse} disabled={reversing} data-testid="fi-reverse">
+              <Undo2 className="h-3.5 w-3.5 mr-2" />{reversing ? "Reversing..." : "Reverse"}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -363,6 +396,9 @@ export default function FinancialReceiptPage() {
           </div>
         </div>
       </Tabs>
+      {receiptId && (
+        <PostFinancialReceiptDialog open={postOpen} onOpenChange={setPostOpen} receiptId={receiptId} receiptNo={form.receiptNo} onPosted={() => void reload()} />
+      )}
     </div>
   );
 }

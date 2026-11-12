@@ -1,144 +1,211 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { Scale } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, CircleSlash, RefreshCw } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { ReportHeader } from "@/components/finance-erp/report-header";
 import { FilterField } from "@/components/finance-erp/list-toolbar";
-import { SummaryCards, type SummaryCardItem } from "@/components/finance-erp/summary-cards";
-import { formatAmount, formatDate } from "@/lib/finance-erp/utils/format";
-import { BRANCHES, COST_CENTERS } from "@/lib/finance-erp/mock/master-data";
-import { getAccounts, type AccountNode } from "@/lib/finance-erp/general-ledger/chart-of-accounts";
-import { getGeneralLedgerForAccount, getTrialBalance } from "@/lib/finance-erp/general-ledger/ledger-trial-balance";
-
 import { DatePicker } from "@/components/ui/date-picker";
-const ALL = "__all__";
+import { legacyErpApi } from "@/lib/nexuscore-api";
+
+// Ledger / Trial Balance — the real general ledger (legacyErpApi.accounting → gl-balance.service.ts):
+// POSTED vouchers only (drafts are counted separately and never in a balance), company-scoped,
+// voucher-date ranges (no fiscal-period configuration exists: with a start date, the opening
+// balance is everything posted before it). Amounts arrive as exact decimal text and are only
+// formatted here. The Reconciliation tab runs accounting-reconciliation.service.ts.
+
+const num = (v: unknown) => Number(v ?? 0);
+const money = (v: unknown) => {
+  const n = num(v);
+  return n === 0 ? "—" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+};
+const net = (v: unknown) => {
+  const n = num(v);
+  return n === 0 ? "—" : `${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })} ${n > 0 ? "Dr" : "Cr"}`;
+};
+const STATUS_ICON: Record<string, React.ReactNode> = {
+  ok: <CheckCircle2 className="h-4 w-4 text-emerald-600" />,
+  fail: <AlertTriangle className="h-4 w-4 text-red-600" />,
+  warning: <AlertTriangle className="h-4 w-4 text-amber-600" />,
+  "not-supported": <CircleSlash className="h-4 w-4 text-muted-foreground" />,
+  unavailable: <CircleSlash className="h-4 w-4 text-muted-foreground" />,
+};
 
 export default function LedgerTrialBalancePage() {
-  const [accounts, setAccounts] = useState<AccountNode[]>([]);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [tb, setTb] = useState<any | null>(null);
   const [accountId, setAccountId] = useState<string>("");
-  const [branch, setBranch] = useState(ALL);
-  const [costCenter, setCostCenter] = useState(ALL);
-  const [dateFrom, setDateFrom] = useState("");
-  const [dateTo, setDateTo] = useState("");
+  const [ledger, setLedger] = useState<any | null>(null);
+  const [recon, setRecon] = useState<any | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const range = { from: from || undefined, to: to || undefined };
 
-  useEffect(() => { getAccounts().then((rows) => { setAccounts(rows); setAccountId(rows[0]?.id ?? ""); }); }, []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [t, r] = await Promise.all([legacyErpApi.accounting.trialBalance(range), legacyErpApi.accounting.reconciliation(range)]);
+      setTb(t);
+      setRecon(r);
+      setAccountId((cur) => cur || (t?.rows?.[0] ? String(t.rows[0].accountId) : ""));
+    } catch (e: any) {
+      setError(e?.message || "Could not load the general ledger");
+    } finally {
+      setLoading(false);
+    }
+  }, [from, to]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { void load(); }, [load]);
 
-  const branchFilter = branch === ALL ? undefined : branch;
-  const costCenterFilter = costCenter === ALL ? undefined : costCenter;
-  const ledgerRows = useMemo(
-    () => accountId ? getGeneralLedgerForAccount(accountId, dateFrom || undefined, dateTo || undefined, branchFilter, costCenterFilter) : [],
-    [accountId, dateFrom, dateTo, branchFilter, costCenterFilter],
-  );
-  const trialBalance = useMemo(
-    () => getTrialBalance(dateFrom || undefined, dateTo || undefined, branchFilter, costCenterFilter),
-    [dateFrom, dateTo, branchFilter, costCenterFilter],
-  );
+  useEffect(() => {
+    if (!accountId) { setLedger(null); return; }
+    let live = true;
+    legacyErpApi.accounting.accountLedger(Number(accountId), range)
+      .then((l: any) => live && setLedger(l))
+      .catch(() => live && setLedger(null));
+    return () => { live = false; };
+  }, [accountId, from, to]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const totalDebit = trialBalance.reduce((s, r) => s + r.debit, 0);
-  const totalCredit = trialBalance.reduce((s, r) => s + r.credit, 0);
-  const selectedAccount = accounts.find((a) => a.id === accountId);
-  const closingBalance = ledgerRows.at(-1)?.runningBalance ?? 0;
-
-  const summary: SummaryCardItem[] = [
-    { label: "Opening Balance", value: 0, tone: "default" },
-    { label: "Total Debit", value: ledgerRows.reduce((s, r) => s + r.debit, 0), tone: "default" },
-    { label: "Total Credit", value: ledgerRows.reduce((s, r) => s + r.credit, 0), tone: "default" },
-    { label: "Closing Balance", value: closingBalance, tone: closingBalance >= 0 ? "success" : "danger" },
-  ];
+  const period = from || to ? `${from || "…"} – ${to || "…"}` : "All posted vouchers";
 
   return (
     <div className="mx-auto max-w-[1500px] space-y-5 p-6 lg:p-8">
-      <ReportHeader title="Ledger / Trial Balance" branch={branch === ALL ? "All Branches" : BRANCHES.find((b) => b.id === branch)?.name} period={dateFrom && dateTo ? `${formatDate(dateFrom)} – ${formatDate(dateTo)}` : "All Time"} />
+      <ReportHeader title="Ledger / Trial Balance" period={period} />
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <FilterField label="Branch">
-          <Select value={branch} onValueChange={setBranch}>
-            <SelectTrigger className="h-9 text-sm"><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem value={ALL}>All Branches</SelectItem>{BRANCHES.map((b) => <SelectItem key={b.id} value={b.id}>{b.name}</SelectItem>)}</SelectContent>
-          </Select>
-        </FilterField>
-        <FilterField label="Cost Center">
-          <Select value={costCenter} onValueChange={setCostCenter}>
-            <SelectTrigger className="h-9 text-sm"><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem value={ALL}>All Cost Centers</SelectItem>{COST_CENTERS.map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
-          </Select>
-        </FilterField>
-        <FilterField label="From Date"><DatePicker value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="h-9 text-sm" /></FilterField>
-        <FilterField label="To Date"><DatePicker value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="h-9 text-sm" /></FilterField>
+      <div className="flex flex-wrap items-end gap-4">
+        <FilterField label="From (voucher date)"><DatePicker value={from} onValueChange={(v: string) => setFrom(v)} /></FilterField>
+        <FilterField label="To"><DatePicker value={to} onValueChange={(v: string) => setTo(v)} /></FilterField>
+        <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}><RefreshCw className="mr-1 h-3.5 w-3.5" />Refresh</Button>
+        {tb && (
+          <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
+            <Badge variant={tb.balanced ? "secondary" : "destructive"} data-testid="tb-balanced">{tb.balanced ? "Posted debits = credits" : "Posted debits ≠ credits"}</Badge>
+            {tb.draftVouchers > 0 && <Badge variant="outline" className="border-amber-500 text-amber-700">{tb.draftVouchers} draft voucher(s) not included</Badge>}
+            {tb.exceptionVouchers > 0 && <Badge variant="destructive">{tb.exceptionVouchers} unbalanced locked voucher(s) excluded</Badge>}
+          </div>
+        )}
       </div>
 
-      <Tabs defaultValue="ledger">
+      {error && <p className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/30">{error}</p>}
+
+      <Tabs defaultValue="trial-balance">
         <TabsList>
-          <TabsTrigger value="ledger">General Ledger</TabsTrigger>
           <TabsTrigger value="trial-balance">Trial Balance</TabsTrigger>
+          <TabsTrigger value="ledger">Account Ledger</TabsTrigger>
+          <TabsTrigger value="reconciliation">Reconciliation</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="ledger" className="space-y-4 pt-4">
-          <FilterField label="Account" className="max-w-sm">
-            <Select value={accountId} onValueChange={setAccountId}>
-              <SelectTrigger className="h-9 text-sm"><SelectValue /></SelectTrigger>
-              <SelectContent>{accounts.map((a) => <SelectItem key={a.id} value={a.id}>{a.code} - {a.name}</SelectItem>)}</SelectContent>
-            </Select>
-          </FilterField>
-          <SummaryCards items={summary} />
-          <div className="rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0">
-                  <TableHead>Date</TableHead><TableHead>Journal No.</TableHead><TableHead>Reference</TableHead><TableHead>Description</TableHead>
-                  <TableHead className="text-right">Debit</TableHead><TableHead className="text-right">Credit</TableHead><TableHead className="text-right">Balance</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody className="[&>tr>td]:border-r [&>tr>td:last-child]:border-r-0">
-                {ledgerRows.length === 0 ? (
-                  <TableRow><TableCell colSpan={7} className="py-8 text-center text-sm text-muted-foreground">No posted transactions for {selectedAccount?.name ?? "this account"}.</TableCell></TableRow>
-                ) : ledgerRows.map((r, i) => (
-                  <TableRow key={i}>
-                    <TableCell>{formatDate(r.date)}</TableCell>
-                    <TableCell className="font-mono text-xs">{r.journalNumber}</TableCell>
-                    <TableCell>{r.reference}</TableCell>
-                    <TableCell>{r.description}</TableCell>
-                    <TableCell className="text-right">{r.debit ? formatAmount(r.debit) : "—"}</TableCell>
-                    <TableCell className="text-right">{r.credit ? formatAmount(r.credit) : "—"}</TableCell>
-                    <TableCell className="text-right font-medium">{formatAmount(r.runningBalance)}</TableCell>
+        <TabsContent value="trial-balance" className="mt-4">
+          {loading && !tb ? <Skeleton className="h-48 w-full" /> : (
+            <div className="overflow-x-auto rounded-xl border">
+              <Table data-testid="trial-balance">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Account</TableHead>
+                    <TableHead className="text-right">Opening</TableHead>
+                    <TableHead className="text-right">Debit</TableHead>
+                    <TableHead className="text-right">Credit</TableHead>
+                    <TableHead className="text-right">Closing</TableHead>
+                    <TableHead className="text-right">Unposted (drafts)</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+                </TableHeader>
+                <TableBody>
+                  {(tb?.rows ?? []).length === 0 ? (
+                    <TableRow><TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">No posted vouchers in this period.</TableCell></TableRow>
+                  ) : tb.rows.map((r: any) => (
+                    <TableRow key={r.accountId} className="cursor-pointer" onClick={() => setAccountId(String(r.accountId))}>
+                      <TableCell><span className="font-mono text-xs">{r.accountCode}</span> <span>{r.accountName}</span></TableCell>
+                      <TableCell className="text-right tabular-nums">{net(r.opening)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(r.debit)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(r.credit)}</TableCell>
+                      <TableCell className="text-right font-medium tabular-nums">{net(r.closing)}</TableCell>
+                      <TableCell className="text-right text-xs tabular-nums text-amber-700">
+                        {num(r.draftDebit) || num(r.draftCredit) ? `Dr ${money(r.draftDebit)} · Cr ${money(r.draftCredit)}` : ""}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {tb && (
+                    <TableRow className="bg-muted/50 font-semibold">
+                      <TableCell>Total</TableCell>
+                      <TableCell className="text-right tabular-nums">{net(tb.totals.opening)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(tb.totals.debit)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(tb.totals.credit)}</TableCell>
+                      <TableCell className="text-right tabular-nums">Dr {money(tb.totals.closingDebit)} · Cr {money(tb.totals.closingCredit)}</TableCell>
+                      <TableCell />
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          )}
         </TabsContent>
 
-        <TabsContent value="trial-balance" className="space-y-4 pt-4">
-          <div className="rounded-lg border">
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0"><TableHead>Account Code</TableHead><TableHead>Account Name</TableHead><TableHead>Type</TableHead><TableHead className="text-right">Debit</TableHead><TableHead className="text-right">Credit</TableHead></TableRow>
-              </TableHeader>
-              <TableBody className="[&>tr>td]:border-r [&>tr>td:last-child]:border-r-0">
-                {trialBalance.map((r) => (
-                  <TableRow key={r.accountId}>
-                    <TableCell className="font-mono text-xs">{r.code}</TableCell>
-                    <TableCell>{r.name}</TableCell>
-                    <TableCell><Badge variant="outline" className="text-[10px] font-normal">{r.type}</Badge></TableCell>
-                    <TableCell className="text-right">{r.debit ? formatAmount(r.debit) : "—"}</TableCell>
-                    <TableCell className="text-right">{r.credit ? formatAmount(r.credit) : "—"}</TableCell>
+        <TabsContent value="ledger" className="mt-4 space-y-3">
+          <FilterField label="Account">
+            <Select value={accountId} onValueChange={setAccountId}>
+              <SelectTrigger className="h-9 w-[360px] text-sm"><SelectValue placeholder="Choose an account" /></SelectTrigger>
+              <SelectContent>
+                {(tb?.rows ?? []).map((r: any) => <SelectItem key={r.accountId} value={String(r.accountId)}>{r.accountCode} — {r.accountName}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </FilterField>
+          {ledger && (
+            <div className="overflow-x-auto rounded-xl border">
+              <Table data-testid="account-ledger">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Date</TableHead><TableHead>Voucher</TableHead><TableHead>Document</TableHead><TableHead>Explanation</TableHead>
+                    <TableHead className="text-right">Debit</TableHead><TableHead className="text-right">Credit</TableHead><TableHead className="text-right">Balance</TableHead>
                   </TableRow>
-                ))}
-                <TableRow className="font-semibold">
-                  <TableCell colSpan={3}>Total</TableCell>
-                  <TableCell className="text-right">{formatAmount(totalDebit)}</TableCell>
-                  <TableCell className="text-right">{formatAmount(totalCredit)}</TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-          </div>
-          <div className={`text-sm font-medium ${Math.abs(totalDebit - totalCredit) < 0.01 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"}`}>
-            {Math.abs(totalDebit - totalCredit) < 0.01 ? "Trial Balance is in balance." : `Out of balance by ${formatAmount(Math.abs(totalDebit - totalCredit))}.`}
-          </div>
+                </TableHeader>
+                <TableBody>
+                  <TableRow className="bg-muted/40"><TableCell colSpan={6}>Opening balance</TableCell><TableCell className="text-right tabular-nums">{net(ledger.opening)}</TableCell></TableRow>
+                  {ledger.lines.map((l: any) => (
+                    <TableRow key={l.lineId}>
+                      <TableCell className="whitespace-nowrap">{l.date}</TableCell>
+                      <TableCell className="font-mono text-xs">{l.voucherNo}</TableCell>
+                      <TableCell>{l.documentNo}</TableCell>
+                      <TableCell className="max-w-[420px] truncate">{l.explanation}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(l.debit)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{money(l.credit)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{net(l.balance)}</TableCell>
+                    </TableRow>
+                  ))}
+                  <TableRow className="bg-muted/50 font-semibold">
+                    <TableCell colSpan={4}>Closing balance</TableCell>
+                    <TableCell className="text-right tabular-nums">{money(ledger.totalDebit)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{money(ledger.totalCredit)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{net(ledger.closing)}</TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="reconciliation" className="mt-4 space-y-2" data-testid="reconciliation">
+          {recon && !recon.subledgerInstalled && (
+            <p className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-950/30">
+              The supplier/customer ledger isn&apos;t installed in this database yet — its checks are shown as unavailable.
+            </p>
+          )}
+          {(recon?.checks ?? []).map((c: any) => (
+            <details key={c.key} className="rounded-lg border bg-card px-3 py-2" open={c.status === "fail"}>
+              <summary className="flex cursor-pointer items-center gap-2 text-sm">
+                {STATUS_ICON[c.status]}<span className="font-medium">{c.label}</span>
+                <Badge variant="outline" className="ml-auto text-[10px] uppercase">{c.status}</Badge>
+              </summary>
+              <p className="mt-1 text-xs text-muted-foreground">{c.detail}</p>
+              {c.items?.length ? (
+                <pre className="mt-2 max-h-60 overflow-auto rounded bg-muted/40 p-2 text-[11px]">{JSON.stringify(c.items, null, 2)}</pre>
+              ) : null}
+            </details>
+          ))}
         </TabsContent>
       </Tabs>
     </div>

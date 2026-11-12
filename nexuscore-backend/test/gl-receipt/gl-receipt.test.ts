@@ -256,18 +256,28 @@ describe('read-only states, delete, resource, balance', () => {
       SELECT DISTINCT cl.relname AS t FROM pg_constraint c JOIN pg_class cl ON cl.oid = c.conrelid
       WHERE c.contype = 'f' AND c.confrelid = '"GL_Receipt"'::regclass`;
     const covered = new Set(GL_RECEIPT_REFERENCES.map(([, t]) => t));
+    covered.add('FI_PartyLedgerEntry'); // own checks (requiresTable) in delete-dependency.service.ts
+    covered.add('GL_ReceiptReversal');
     const missing = fks.map((f) => f.t).filter((t) => !covered.has(t) && t !== 'GL_ReceiptItem' && t !== 'GL_ReceiptAttachment');
     assert.deepEqual(missing, []);
   });
 
-  test('account balance = Σ debit − Σ credit of the account\'s live lines in the company (cancelled receipts excluded)', async () => {
+  test('account balance = POSTED Σ debit − Σ credit of the account in the company; drafts reported separately; cancelled / deleted excluded', async () => {
     const acc = { id: await gl(1, uniq('40-'), 'Balance test'), };
+    const other = await gl(1, uniq('41-'), 'Balance counter');
     const r1 = await newReceipt(A);
     await as(A, () => svc.createItem(r1.id, { accountId: acc.id, debit: 1000 }, ACTOR));
+    await as(A, () => svc.createItem(r1.id, { accountId: other, credit: 1000 }, ACTOR));
     const gone = await as(A, () => svc.createItem(r1.id, { accountId: acc.id, debit: 999 }, ACTOR));
     await as(A, () => svc.removeItem(r1.id, gone.id, ACTOR));
     const r2 = await newReceipt(A);
     await as(A, () => svc.createItem(r2.id, { accountId: acc.id, credit: 250.5 }, ACTOR));
+    await as(A, () => svc.createItem(r2.id, { accountId: other, debit: 250.5 }, ACTOR));
+    // Before posting: nothing posted, all of it draft.
+    const draft = await as(A, () => svc.accountBalance(acc.id));
+    assert.deepEqual({ d: draft.debit, c: draft.credit, bal: draft.balance, dd: draft.draftDebit, dc: draft.draftCredit }, { d: '0', c: '0', bal: '0', dd: '1000.00000000', dc: '250.50000000' });
+    await as(A, () => svc.post(r1.id, ACTOR));
+    await as(A, () => svc.post(r2.id, ACTOR));
     const cancelled = await newReceipt(A);
     await as(A, () => svc.createItem(cancelled.id, { accountId: acc.id, debit: 5000 }, ACTOR));
     await prisma.$executeRaw(Prisma.sql`UPDATE "GL_Receipt" SET "IsCancelled" = 1 WHERE "RecId" = ${cancelled.id}`);
@@ -276,7 +286,7 @@ describe('read-only states, delete, resource, balance', () => {
     await as(A, () => svc.remove(deleted.id, ACTOR));
 
     const b = await as(A, () => svc.accountBalance(acc.id));
-    assert.deepEqual({ d: b.debit, c: b.credit, bal: b.balance, side: b.side }, { d: 1000, c: 250.5, bal: 749.5, side: 'DB' });
+    assert.deepEqual({ d: b.debit, c: b.credit, bal: b.balance, side: b.side, dd: b.draftDebit }, { d: '1000.00000000', c: '250.50000000', bal: '749.5', side: 'DB', dd: '0' });
     await assert.rejects(as(B, () => svc.accountBalance(acc.id)), /Account not found/);
   });
 

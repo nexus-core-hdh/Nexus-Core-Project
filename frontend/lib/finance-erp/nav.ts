@@ -10,6 +10,23 @@ import {
 
 const BASE = "/finance-erp";
 
+/** Finance menu entries that open an existing, functional Legacy ERP screen instead of the
+ *  Finance demo screen (Finance menu migration, Phase A). Each href is EXACTLY the href of that
+ *  screen's own MenuItem row ("1 - Purchase Order"; "Inventory Receipts › 2 - Purchase Receipt"),
+ *  so the screen index (de-duplicated by href), permission checks (by href) and tab titles all
+ *  resolve to the one legacy screen. The demo routes (/finance-erp/payable/purchase-orders(-list),
+ *  /finance-erp/inventory/receipt(-list)) stay in place, just no longer linked from this menu. */
+export const FINANCE_LEGACY_DESTINATIONS = {
+  purchaseOrder: "/legacy-erp/purchase-orders-list",
+  /** Inventory Receipts list, receipt type 2 = Purchase Receipt (purchase GRN). */
+  purchaseReceipt: "/legacy-erp/inventory-receipts-list?receiptType=2",
+  /** Phase B — Receipt Invoices list, type 2 = Purchase Receipt Invoice ("Invoices › 2 - Purchase
+   *  Receipt Invoice"). Labelled "Purchase Invoice" in this menu: PO → receipt quantities are
+   *  checked (Pending Orders import), but no PO / GRN / invoice price, amount, tax or tolerance
+   *  matching exists, so the menu doesn't promise "GRN Matching". */
+  purchaseInvoice: "/legacy-erp/receipt-invoices-list?receiptType=2",
+} as const;
+
 /** The complete Finance module navigation tree (spec section 11). Merged additively into the
  *  sidebar's nav groups in nav-main.tsx — see mergeFinanceErpModule — so it appears regardless of
  *  what the backend's own menu-items API returns (this module has no backend entries yet). */
@@ -23,7 +40,7 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
       icon: Boxes,
       items: [
         { title: "Demand", href: `${BASE}/inventory/demand-list`, icon: ClipboardList },
-        { title: "Receipt", href: `${BASE}/inventory/receipt-list`, icon: ArrowDownToLine },
+        { title: "Receipt", href: FINANCE_LEGACY_DESTINATIONS.purchaseReceipt, icon: ArrowDownToLine },
         { title: "Issuance", href: `${BASE}/inventory/issuance-list`, icon: ArrowUpFromLine },
       ],
     },
@@ -32,8 +49,8 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
       href: "#",
       icon: HandCoins,
       items: [
-        { title: "Purchase Order", href: `${BASE}/payable/purchase-orders-list`, icon: ShoppingCart },
-        { title: "Purchase Invoice / GRN Matching", href: `${BASE}/payable/purchase-invoices-list`, icon: FileText },
+        { title: "Purchase Order", href: FINANCE_LEGACY_DESTINATIONS.purchaseOrder, icon: ShoppingCart },
+        { title: "Purchase Invoice", href: FINANCE_LEGACY_DESTINATIONS.purchaseInvoice, icon: FileText },
         { title: "Vendor Bills", href: `${BASE}/payable/vendor-bills-list`, icon: Receipt },
         { title: "Debit Note", href: `${BASE}/payable/debit-notes-list`, icon: FileMinus },
         { title: "Vendor Payments", href: `${BASE}/payable/vendor-payments-list`, icon: Wallet },

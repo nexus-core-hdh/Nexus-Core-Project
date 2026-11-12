@@ -4101,6 +4101,50 @@ model PackingListItemSize {
   @@index([packingListItemId])
 }
 
+// VAT accounts for invoice JVs (migration 20261113000000_gl_vat_account_setting,
+// gl-vat-account.service.ts, raw SQL): one row per legacy company (MD_Company.RecId); the accounts are
+// GL_Account.RecId (NOT VALID FKs in SQL). Set by an accountant; never defaulted.
+model GL_VatAccountSetting {
+  id                 BigInt   @id @default(autoincrement())
+  companyId          Int      @unique
+  inputVatAccountId  Int?
+  outputVatAccountId Int?
+  createdAt          DateTime @default(now())
+  createdBy          Int?
+  updatedAt          DateTime @default(now())
+  updatedBy          Int?
+}
+
+// Receipt Invoice — the invoice's own line values (migration 20261112000000_im_invoice_line,
+// invoice-line.service.ts, raw SQL): one row per (invoice, receipt line), written when the line is
+// first edited on the invoice; the invoice's effective line is this row, else the receipt line.
+// invoiceId = IM_Invoice.RecId, receiptItemId = IM_ReceiptItem.RecId, glAccountId = GL_Account.RecId
+// (NOT VALID FKs in SQL — legacy tables aren't Prisma models); companyId = the legacy company.
+model IM_InvoiceLine {
+  id            BigInt   @id @default(autoincrement())
+  invoiceId     BigInt
+  receiptItemId BigInt
+  companyId     Int
+  quantity      Decimal? @db.Decimal(28, 8)
+  grossQuantity Decimal? @db.Decimal(28, 8)
+  unitId        Int?
+  unitPrice     Decimal? @db.Decimal(28, 8)
+  vatIncluded   Int?     @db.SmallInt
+  vatRate       Decimal? @db.Decimal(11, 8)
+  colorCardId   String?
+  glAccountId   Int?
+  explanation   String?  @db.VarChar(100)
+  itemTotal     Decimal? @db.Decimal(28, 8)
+  netItemTotal  Decimal? @db.Decimal(28, 8)
+  createdAt     DateTime @default(now())
+  createdBy     Int?
+  updatedAt     DateTime @default(now())
+  updatedBy     Int?
+
+  @@unique([invoiceId, receiptItemId])
+  @@index([receiptItemId])
+}
+
 // Invoice JV item details as posted (migration 20261111000000_gl_receipt_item_source_snapshot): one
 // row per item line of a system-generated JV / its reversal, written with the line by
 // invoice-journal.service.ts through gl-receipt.service.ts insertGenerated (raw SQL). glReceiptItemId

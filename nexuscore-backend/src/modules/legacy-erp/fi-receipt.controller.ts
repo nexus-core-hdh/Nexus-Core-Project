@@ -1,11 +1,12 @@
 import { ListPaging, Paging } from './list-paging.util';
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Put, Query, Res } from '@nestjs/common';
-import { PermissionModule } from '../../common/decorators/permissions.decorator';
+import { PermissionModule, Permissions } from '../../common/decorators/permissions.decorator';
 import { sendStoredFile } from '../../common/security/file-safety';
 import type { Response } from 'express';
 import { ApiTags } from '@nestjs/swagger';
 import { FiReceiptService } from './fi-receipt.service';
 import { FiReceiptAttachmentsService } from './fi-receipt-attachments.service';
+import { FiReceiptPostingService } from './fi-receipt-posting.service';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
 @ApiTags('Legacy ERP - Financial Receipts')
@@ -15,6 +16,7 @@ export class FiReceiptController {
   constructor(
     private readonly svc: FiReceiptService,
     private readonly attachments: FiReceiptAttachmentsService,
+    private readonly posting: FiReceiptPostingService,
   ) {}
 
   @Get() list(@Query('search') search?: string, @Paging() paging?: ListPaging | null) {
@@ -31,6 +33,20 @@ export class FiReceiptController {
 
   @Get(':id') get(@Param('id', ParseIntPipe) id: number) {
     return this.svc.get(id);
+  }
+
+  /** Post to the GL + supplier/customer ledger (fi-receipt-posting.service.ts). Body:
+   *  { counterAccountId, roles?: { [currentAccountId]: 'supplier' | 'customer' } }. */
+  @Post(':id/post')
+  @Permissions({ module: 'financial-receipts', action: 'update' }, { module: 'approval', action: 'approve' })
+  post(@Param('id', ParseIntPipe) id: number, @Body() dto: Record<string, any>, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.posting.post(id, dto ?? {}, { userId: Number(userId) || 1, auditUserId: userId, auditCompanyId: companyId });
+  }
+
+  @Post(':id/reverse')
+  @Permissions({ module: 'approval', action: 'approve' }, { module: 'financial-receipts', action: 'create' })
+  reverse(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.posting.reverse(id, { userId: Number(userId) || 1, auditUserId: userId, auditCompanyId: companyId });
   }
 
   @Post() create(@Body() dto: Record<string, any>, @CurrentUser('id') userId: string) {

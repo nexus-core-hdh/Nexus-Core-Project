@@ -6,12 +6,28 @@
 // `prisma migrate deploy` (the legacy ERP baseline, every later migration, and
 // 20261009000000_add_packing_list_item_size). Re-running only applies what is pending.
 import { execFileSync } from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaClient } from '@prisma/client';
 import { TEST_DATABASE_NAME, TEST_DATABASE_URL, assertSafeTestDatabase } from './test-db';
 
 const BACKEND = path.resolve(__dirname, '../..');
 const PRISMA_CLI = require.resolve('prisma/build/index.js', { paths: [BACKEND] });
+
+/** One statement per entry (Prisma runs one at a time): splits on `;` at line end, outside $$ bodies. */
+function splitSql(sql: string): string[] {
+  const out: string[] = [];
+  let buf: string[] = [];
+  let inBody = false;
+  for (const line of sql.split(/\r?\n/)) {
+    if (!buf.length && (/^\s*--/.test(line) || !line.trim())) continue;
+    buf.push(line);
+    if ((line.match(/\$\$/g) ?? []).length % 2 === 1) inBody = !inBody;
+    if (!inBody && /;\s*$/.test(line)) { out.push(buf.join('\n')); buf = []; }
+  }
+  if (buf.join('').trim()) out.push(buf.join('\n'));
+  return out;
+}
 
 async function main() {
   assertSafeTestDatabase();
@@ -44,6 +60,16 @@ async function main() {
     // IM_PackagingList), which an installed database always has; a fresh one has no rows yet.
     await check.$executeRawUnsafe(`INSERT INTO "MD_Company" ("RecId") SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM "MD_Company" WHERE "RecId" = 1)`);
     await check.$executeRawUnsafe(`INSERT INTO "MD_Workplace" ("RecId") SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM "MD_Workplace" WHERE "RecId" = 1)`);
+    // Staged migrations (prisma/staged-migrations — not yet approved for the development database,
+    // so not in prisma/migrations): applied to THIS isolated test database only. Each is idempotent.
+    const staged = path.join(BACKEND, 'prisma', 'staged-migrations');
+    if (fs.existsSync(staged)) {
+      for (const dir of fs.readdirSync(staged).sort()) {
+        const file = path.join(staged, dir, 'migration.sql');
+        if (!fs.existsSync(file)) continue;
+        for (const statement of splitSql(fs.readFileSync(file, 'utf8'))) await check.$executeRawUnsafe(statement);
+      }
+    }
     console.log(`[packing-test-db] ready: ${db}`);
   } finally {
     await check.$disconnect();

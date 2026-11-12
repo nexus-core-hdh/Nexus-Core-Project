@@ -19,6 +19,8 @@ interface Props {
 export function TotalsTab({ accountId, mode }: Props) {
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  // Supplier/customer ledger (account-satellites.service.ts totals): "unavailable" until installed.
+  const [available, setAvailable] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -26,7 +28,10 @@ export function TotalsTab({ accountId, mode }: Props) {
       setLoading(true);
       try {
         const r: any = await legacyErpApi.accounts.totals(accountId);
-        if (!cancelled) setRows(Array.isArray(r) ? r : []);
+        if (!cancelled) {
+          setAvailable(r?.available !== false);
+          setRows(Array.isArray(r) ? r : Array.isArray(r?.rows) ? r.rows : []);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -41,8 +46,10 @@ export function TotalsTab({ accountId, mode }: Props) {
       <Empty className="py-10">
         <EmptyHeader>
           <EmptyMedia variant="icon"><BarChart3 /></EmptyMedia>
-          <EmptyTitle>No balance data yet</EmptyTitle>
-          <EmptyDescription>Balances are calculated automatically once transactions exist for this account.</EmptyDescription>
+          <EmptyTitle>{available ? "No posted transactions" : "Supplier/customer ledger not installed"}</EmptyTitle>
+          <EmptyDescription>{available
+            ? "Monthly totals come from posted invoice journal vouchers, posted Financial Receipts and posted manual voucher lines of this account (calendar months, base currency)."
+            : "The accounting subledger migration has not been applied to this database yet, so no totals can be shown."}</EmptyDescription>
         </EmptyHeader>
       </Empty>
     );

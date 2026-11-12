@@ -16,11 +16,21 @@ export interface GlReceiptRow {
   debit: number;
   credit: number;
   readOnlyReason: string | null;
+  postingStatus?: string;
 }
 
-/** "Approved" / "Locked" / "Closed" / "Cancelled" for a read-only receipt, else "Open". */
-export const glReceiptStatus = (r: { readOnlyReason?: string | null }) =>
-  r.readOnlyReason ? r.readOnlyReason[0].toUpperCase() + r.readOnlyReason.slice(1) : "Open";
+/** Lifecycle shown to users: "Draft" (editable, not in balances) / "Posted" (counted; corrected only by a
+ *  reversal) / "Cancelled" / "Closed" / "Approved — not posted" (legacy flag only). */
+export const glReceiptStatus = (r: { readOnlyReason?: string | null; postingStatus?: string | null }) => {
+  switch (r.postingStatus) {
+    case "posted": return "Posted";
+    case "cancelled": return "Cancelled";
+    case "closed": return "Closed";
+    case "approved-not-posted": return "Approved — not posted";
+    case "draft": return "Draft";
+    default: return r.readOnlyReason ? r.readOnlyReason[0].toUpperCase() + r.readOnlyReason.slice(1) : "Draft";
+  }
+};
 
 /** "6/16/2026" from "2026-06-16" — straight from the text, never through a time zone. */
 export const showDate = (d: string | null | undefined) => {

@@ -40,6 +40,7 @@ import { COSTING_FORM_SHEET_FIELD, COSTING_FORM_SOURCE_KEY, costingFormSections 
 import { PackingListReportService } from '../legacy-erp/packing-list-report.service';
 import { PACKING_LIST_FIELD, PACKING_LIST_SOURCE_KEY, packingListSections } from './packing-list.report';
 import { currentLegacyCompany } from '../legacy-erp/legacy-company-scope';
+import { accountingSchemaReady, ACCOUNTING_SCHEMA_MISSING } from '../legacy-erp/accounting-schema';
 import {
   OM_ENTRY_FIELDS, OM_ENTRY_SOURCE_KEY, OM_ENTRY_VIEW_SIZES, OM_ENTRY_VIEW_SUMMARY, OrderManufacturingContext, orderManufacturingEntrySections,
 } from './order-manufacturing-entry.report';
@@ -909,6 +910,12 @@ export class ReportBuilderService {
     // Company isolation: a Legacy ERP source runs as the request's legacy company (fails closed
     // when the company has no valid mapping) — set transaction-locally for its row conditions.
     const legacy = source.legacyCompanyScoped ? await currentLegacyCompany(this.prisma) : null;
+    // A report that reads the supplier/customer ledger (staged migration) on a database without it:
+    // refused with the reason, never run into a database error or shown as empty.
+    if ((source.from.includes('"FI_PartyLedgerEntry"') || fields.some((f) => (typeof f.sql === 'string' ? f.sql : f.sql?.sql ?? '').includes('"FI_PartyLedgerEntry"')))
+      && !(await accountingSchemaReady(this.prisma))) {
+      throw new BadRequestException(`This report uses the supplier/customer ledger. ${ACCOUNTING_SCHEMA_MISSING}`);
+    }
     // A time limit per query, so an expensive report cannot tie up the database.
     const records = await this.prisma.$transaction(async (tx) => {
       await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${SQL_STATEMENT_TIMEOUT_MS}`);

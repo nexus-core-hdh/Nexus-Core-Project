@@ -45,6 +45,11 @@ const status = (p: Promise<unknown>) => p.then(() => 200, (e: any) => e?.getStat
 const message = (p: Promise<unknown>) => p.then(() => '', (e: any) => String(e?.message ?? e));
 const SCREEN_KEYS = RECEIPT_TYPES.map((t) => screenKeyFor(t.receiptType));
 let savedConfigs: any[] = [];
+let savedVat: any[] = [];
+/** Company 1's VAT accounts in the test database (null clears one). */
+const setVat = (input: number | null, output: number | null) => prisma.$executeRaw(Prisma.sql`
+  INSERT INTO "GL_VatAccountSetting" ("companyId", "inputVatAccountId", "outputVatAccountId") VALUES (1, ${input}::int, ${output}::int)
+  ON CONFLICT ("companyId") DO UPDATE SET "inputVatAccountId" = EXCLUDED."inputVatAccountId", "outputVatAccountId" = EXCLUDED."outputVatAccountId"`);
 
 // GL accounts (company 1) and the two current accounts.
 const acc: Record<string, number> = {};
@@ -93,16 +98,23 @@ before(async () => {
 
   savedConfigs = await prisma.approvalConfiguration.findMany({ where: { screenKey: { in: SCREEN_KEYS } } });
   await prisma.approvalConfiguration.deleteMany({ where: { screenKey: { in: SCREEN_KEYS } } });
+  // Company 1's VAT setting (test database): saved, cleared for the suite, put back in after().
+  savedVat = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "inputVatAccountId" i, "outputVatAccountId" o FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+  await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+  acc.inputVat = await glAccount('1401-', 'Input VAT (test)');
+  acc.outputVat = await glAccount('2401-', 'Output VAT (test)');
 });
 after(async () => {
   await prisma.approvalConfiguration.deleteMany({ where: { screenKey: { in: SCREEN_KEYS } } });
   for (const c of savedConfigs) await prisma.approvalConfiguration.create({ data: c });
+  await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+  if (savedVat.length) await setVat(savedVat[0].i, savedVat[0].o);
   await prisma.$disconnect();
 });
 
 const prefix = (type: number) => RECEIPT_TYPES.find((t) => t.receiptType === type)!.numberPrefix;
-const item = () => one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('FAB-')}, 'L.S Fleece', 'FABRIC', 0) RETURNING "RecId" as id`);
-type LineSpec = { qty: number; price: number; account?: number | null; vatRate?: number; vatIncluded?: 0 | 1; gross?: number };
+const item = (name = 'L.S Fleece') => one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('FAB-')}, ${name}, 'FABRIC', 0) RETURNING "RecId" as id`);
+type LineSpec = { qty: number; price: number; account?: number | null; vatRate?: number; vatIncluded?: 0 | 1; gross?: number; name?: string };
 /** Receipt lines saved the way the receipt grid sends them (itemTotal / netItemTotal computed client-side). */
 async function receipt(type: number, lines: LineSpec[], currentAccountId = supplier) {
   const r: any = await receipts.create({ receiptDate: '2026-08-21', documentNo: 'DOC-1', currentAccountId, inWarehouseId: warehouse }, USER, type, prefix(type));
@@ -112,7 +124,7 @@ async function receipt(type: number, lines: LineSpec[], currentAccountId = suppl
     const rate = l.vatRate ?? 0;
     const netItemTotal = l.vatIncluded ? itemTotal : itemTotal + itemTotal * (rate / 100);
     await receipts.createItem(r.id, {
-      inventoryId: await item(), quantity: l.qty, grossQuantity: l.gross, unitPrice: l.price, vatRate: rate, vatIncluded: l.vatIncluded ?? 0,
+      inventoryId: await item(l.name), quantity: l.qty, grossQuantity: l.gross, unitPrice: l.price, vatRate: rate, vatIncluded: l.vatIncluded ?? 0,
       itemTotal, netItemTotal, ...(l.account !== undefined ? { glAccountId: l.account } : {}),
     }, USER, type);
   }
@@ -165,7 +177,7 @@ describe('JV entries per invoice type', () => {
     // Reopened invoice: JV created; the GL receipt shows its source invoice.
     assert.deepEqual([res.invoice.journalStatus, res.invoice.glReceiptId, res.invoice.glReceiptNo], ['created', res.glReceiptId, res.glReceiptNo]);
     const g: any = await gl.get(res.glReceiptId);
-    assert.deepEqual([g.readOnlyReason, g.resource?.resource, g.resource?.resourceNo, g.resource?.resourceType], ['locked', 'Invoice', inv.no, '2-Purchase Receipt']);
+    assert.deepEqual([g.readOnlyReason, g.resource?.resource, g.resource?.resourceNo, g.resource?.resourceType], ['posted', 'Invoice', inv.no, '2-Purchase Receipt']);
   });
 
   for (const [type, r] of Object.entries(INVOICE_JOURNAL_RULES)) {
@@ -212,12 +224,119 @@ describe('refusals: mappings, VAT, unsupported amounts, tampering — never a pa
     assert.equal(await glCountFor(inv2.no), 0);
   });
 
-  test('VAT (exclusive or inclusive) is refused while no VAT account mapping exists', async () => {
+  test('VAT (exclusive or inclusive) is refused while the company has no VAT account set; only the side the invoice needs counts', async () => {
     const ex = await approvedInvoice(2, [{ qty: 23, price: 51000, vatRate: 18, account: acc.inventory }]);
-    assert.match(await message(journals.createJournal(2, ex.id, actor)), /1 line\(s\) carry VAT, but Nexus Core has no input VAT account mapping/);
+    assert.match(await message(journals.createJournal(2, ex.id, actor)),
+      /1 line\(s\) carry VAT, but this company has no Input VAT Account set — an accountant must set it in Finance ERP › General Ledger › Chart of Accounts › VAT Accounts/);
     const inc = await approvedInvoice(120, [{ qty: 1, price: 118, vatRate: 18, vatIncluded: 1, account: acc.revenue }]);
-    assert.match(await message(journals.createJournal(120, inc.id, actor)), /no output VAT account mapping/);
+    assert.match(await message(journals.createJournal(120, inc.id, actor)), /no Output VAT Account set/);
+    // An Output VAT Account doesn't post a purchase's VAT (and vice versa).
+    await setVat(null, acc.outputVat);
+    assert.match(await message(journals.createJournal(2, ex.id, actor)), /no Input VAT Account set/);
+    await setVat(acc.inputVat, null);
+    assert.match(await message(journals.createJournal(120, inc.id, actor)), /no Output VAT Account set/);
+    // An inactive VAT account is refused like any other account.
+    await setVat(acc.closed, null);
+    assert.match(await message(journals.createJournal(2, ex.id, actor)), /Closed Account \(the Input VAT Account\) is inactive/);
+    await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
     assert.equal(await glCountFor(ex.no) + await glCountFor(inc.no), 0);
+  });
+
+  test('with the VAT accounts set: purchase Dr line base + Dr Input VAT, Cr supplier gross; sale Cr Output VAT; returns swap; inclusive VAT split; balanced', async () => {
+    await setVat(acc.inputVat, acc.outputVat);
+    try {
+      // Purchase, exclusive 18%: 23 × 51,000 = 1,173,000 + 211,140 VAT = 1,384,140.
+      const p = await approvedInvoice(2, [{ qty: 23, price: 51000, vatRate: 18, account: acc.inventory }, { qty: 2, price: 125, account: acc.expense }]);
+      const pj: any = await journals.createJournal(2, p.id, actor);
+      assert.deepEqual((await jvLines(pj.glReceiptId)).map((l) => [l.a, l.d, l.c]),
+        [[acc.inventory, 1173000, 0], [acc.expense, 250, 0], [acc.inputVat, 211140, 0], [acc.payable, 0, 1384390]]);
+      // Sale, VAT inclusive: 118 at 18% → 100 revenue + 18 Output VAT; customer 118.
+      const s = await approvedInvoice(120, [{ qty: 1, price: 118, vatRate: 18, vatIncluded: 1, account: acc.revenue }]);
+      const sj: any = await journals.createJournal(120, s.id, actor);
+      assert.deepEqual((await jvLines(sj.glReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.revenue, 0, 100], [acc.outputVat, 0, 18], [acc.receivable, 118, 0]]);
+      // Purchase return: every side swapped, VAT included.
+      const r = await approvedInvoice(122, [{ qty: 1, price: 100, vatRate: 10, account: acc.inventory }]);
+      const rj: any = await journals.createJournal(122, r.id, actor);
+      assert.deepEqual((await jvLines(rj.glReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.inventory, 0, 100], [acc.inputVat, 0, 10], [acc.payable, 110, 0]]);
+      for (const g of [pj, sj, rj]) {
+        const h = await row(Prisma.sql`SELECT "Debit"::float8 d, "Credit"::float8 c FROM "GL_Receipt" WHERE "RecId" = ${g.glReceiptId}`);
+        assert.equal(h.d, h.c, 'balanced');
+      }
+      // Reversal swaps the VAT line too.
+      const rev: any = await journals.reverseJournal(2, p.id, actor);
+      assert.deepEqual((await jvLines(rev.reversalGlReceiptId)).map((l) => [l.a, l.d, l.c]),
+        [[acc.inventory, 0, 1173000], [acc.expense, 0, 250], [acc.inputVat, 0, 211140], [acc.payable, 1384390, 0]]);
+      // Another company never uses company 1's setting (its own is not set).
+      assert.equal((await row(Prisma.sql`SELECT count(*)::int n FROM "GL_VatAccountSetting" WHERE "companyId" = ${B.legacyCompanyId}`)).n, 0);
+    } finally {
+      await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+    }
+  });
+
+  test('party account shared with a posted item / VAT line is refused (amounts would cancel); unconfirmed policies are not enforced', async () => {
+    const shared = /line 2 \(.*\) posts to GL account .*Trade Creditors, which is also CS-.*'s Supplier GL Account on this voucher — .*supplier balance \(payable\) wouldn't be recorded\. .*Accountant decision needed: a different account for that line, or a separate Supplier GL Account/;
+    // Purchase: an item line on the supplier's own payable account.
+    const a = await approvedInvoice(2, [{ qty: 1, price: 100, account: acc.inventory }, { qty: 2, price: 50, account: acc.payable }]);
+    const msgA = await message(journals.createJournal(2, a.id, actor));
+    assert.match(msgA, shared);
+    assert.doesNotMatch(msgA, /line 1 /, 'only the line that shares the account is named');
+    assert.equal(await glCountFor(a.no), 0);
+    assert.equal(await link(a.id), null);
+    // Sale: an item line on the customer's receivable account.
+    const s = await approvedInvoice(120, [{ qty: 1, price: 100, account: acc.receivable }]);
+    assert.match(await message(journals.createJournal(120, s.id, actor)), /also CS-.*'s Customer GL Account on this voucher — .*customer balance \(receivable\)/);
+    assert.equal(await glCountFor(s.no), 0);
+    // Purchase return and sales return: the same clash, sides swapped — refused the same way.
+    const pr = await approvedInvoice(122, [{ qty: 1, price: 100, account: acc.payable }]);
+    assert.match(await message(journals.createJournal(122, pr.id, actor)), /Supplier GL Account on this voucher — .*supplier balance \(payable\)/);
+    const sr = await approvedInvoice(3, [{ qty: 1, price: 100, account: acc.receivable }]);
+    assert.match(await message(journals.createJournal(3, sr.id, actor)), /Customer GL Account on this voucher — .*customer balance \(receivable\)/);
+    assert.equal(await glCountFor(pr.no) + await glCountFor(sr.no), 0);
+    await setVat(acc.payable, acc.outputVat);
+    try {
+      // The Input VAT Account set to the supplier's payable account.
+      const v = await approvedInvoice(2, [{ qty: 1, price: 100, vatRate: 18, account: acc.inventory }]);
+      assert.match(await message(journals.createJournal(2, v.id, actor)), /the Input VAT Account posts to GL account .*Trade Creditors, which is also .*Supplier GL Account on this voucher/);
+      assert.equal(await glCountFor(v.no), 0);
+      // ...but it isn't used (no VAT on the lines) → not a conflict; a zero-amount line isn't posted either.
+      const z = await approvedInvoice(2, [{ qty: 1, price: 100, account: acc.inventory }, { qty: 0, price: 0, account: acc.payable }]);
+      const zj: any = await journals.createJournal(2, z.id, actor);
+      assert.deepEqual((await jvLines(zj.glReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.inventory, 100, 0], [acc.payable, 0, 100]]);
+      // Not enforced (accounting policy not confirmed): one account for Input and Output VAT, and
+      // several item lines on one account.
+      await setVat(acc.inputVat, acc.inputVat);
+      const one2 = await approvedInvoice(2, [{ qty: 1, price: 100, vatRate: 10, account: acc.inventory }, { qty: 1, price: 50, account: acc.inventory }]);
+      const oj: any = await journals.createJournal(2, one2.id, actor);
+      assert.deepEqual((await jvLines(oj.glReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.inventory, 100, 0], [acc.inventory, 50, 0], [acc.inputVat, 10, 0], [acc.payable, 0, 160]]);
+    } finally {
+      await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+    }
+  });
+
+  test('a party that is both supplier and customer — even with ONE GL account for both roles — posts purchases, sales and both returns', async () => {
+    const control = await glAccount('2001-', 'Party control (test)');
+    const both = await one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "SupplierGLAccountId", "CustomerGLAccountId", "IsDeleted")
+      VALUES (1, ${uniq('CS-')}, 'buys and sells', ${control}, ${control}, 0) RETURNING "RecId" as id`);
+    const post = async (type: number, account: number) => {
+      const inv = await approvedInvoice(type, [{ qty: 2, price: 50, account }], both);
+      const j: any = await journals.createJournal(type, inv.id, actor);
+      assert.equal(j.created, true, `type ${type} posts`);
+      return (await jvLines(j.glReceiptId)).map((l) => [l.a, l.d, l.c]);
+    };
+    assert.deepEqual(await post(2, acc.inventory), [[acc.inventory, 100, 0], [control, 0, 100]], 'purchase: Dr inventory, Cr party');
+    assert.deepEqual(await post(120, acc.revenue), [[acc.revenue, 0, 100], [control, 100, 0]], 'sale: Cr revenue, Dr party');
+    assert.deepEqual(await post(122, acc.inventory), [[acc.inventory, 0, 100], [control, 100, 0]], 'purchase return: swapped');
+    assert.deepEqual(await post(3, acc.revenue), [[acc.revenue, 100, 0], [control, 0, 100]], 'sales return: swapped');
+    // Separate supplier / customer accounts: only THIS voucher's control account is compared — a
+    // sale line on the party's Supplier GL Account isn't a cancellation inside the sale voucher.
+    const split = await one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "SupplierGLAccountId", "CustomerGLAccountId", "IsDeleted")
+      VALUES (1, ${uniq('CS-')}, 'two accounts', ${acc.payable}, ${acc.receivable}, 0) RETURNING "RecId" as id`);
+    const cross = await approvedInvoice(120, [{ qty: 1, price: 10, account: acc.payable }], split);
+    assert.equal(((await journals.createJournal(120, cross.id, actor)) as any).created, true);
+    // ...while the party's own clash within one voucher is still refused for the dual-role party.
+    const clash = await approvedInvoice(2, [{ qty: 1, price: 10, account: control }], both);
+    assert.match(await message(journals.createJournal(2, clash.id, actor)), /Party control \(test\), which is also .*Supplier GL Account on this voucher.*One GL account for a party's Supplier and Customer roles is fine/);
+    assert.equal(await glCountFor(clash.no), 0);
   });
 
   test('discount, withholding, foreign currency and browser-tampered amounts are refused', async () => {
@@ -263,7 +382,7 @@ describe('idempotency, concurrency, rollback', () => {
   test('a failure after the GL receipt is written rolls everything back (no orphan voucher, no link)', async () => {
     const inv = await approvedInvoice(2, [{ qty: 1, price: 80, account: acc.inventory }]);
     class FailingGl extends GlReceiptService {
-      override async insertGenerated(...args: Parameters<GlReceiptService['insertGenerated']>): Promise<{ id: number; receiptNo: string }> {
+      override async insertGenerated(...args: Parameters<GlReceiptService['insertGenerated']>): Promise<{ id: number; receiptNo: string; lineIds: number[] }> {
         await super.insertGenerated(...args);
         throw new Error('simulated failure after insert');
       }
@@ -321,7 +440,7 @@ describe('reversal and audit history', () => {
     assert.equal(rev.reversedGlReceiptId, jv.glReceiptId);
     assert.deepEqual((await jvLines(rev.reversalGlReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.expense, 0, 100], [acc.payable, 100, 0]]);
     const [orig, reversal] = await Promise.all([gl.get(jv.glReceiptId), gl.get(rev.reversalGlReceiptId)]);
-    assert.deepEqual([orig.readOnlyReason, reversal.readOnlyReason], ['locked', 'locked']);
+    assert.deepEqual([orig.readOnlyReason, reversal.readOnlyReason], ['posted', 'posted']);
     assert.equal(reversal.explanation, `Reversal of JV ${jv.glReceiptNo} (Invoice ${inv.no})`);
     assert.deepEqual((await jvLines(jv.glReceiptId)).map((l) => [l.a, l.d, l.c]), [[acc.expense, 100, 0], [acc.payable, 0, 100]], 'original untouched');
     const balanceAfter = await gl.accountBalance(acc.expense);
@@ -484,6 +603,101 @@ describe('JV item columns: invoice line details as posted (GL_ReceiptItemSourceS
     assert.deepEqual(((await gl.listItems(r.id)) as any[]).map((x) => [x.sourceItemId, x.itemCode]), [[null, null]]);
     assert.equal((await gl.get(r.id)).hasInvoiceLines, false);
     await gl.remove(r.id, { userId: USER });
+  });
+});
+
+describe('long texts: GL line Explanation is varchar(100) (legacy UdtExpLong)', () => {
+  // The reported case: a 12-character code + an 88-character item name = 103 characters.
+  const LONG_NAME = 'Cotton Carded Yarn 20/1 CVC 60/40 Ring Spun for Knitting Fleece and Terry, Heather Grey 01'.slice(0, 88);
+  const descriptions = (glId: number) => prisma.$queryRaw<any[]>(Prisma.sql`
+    SELECT "Explanation" e, "Debit"::float8 d, "Credit"::float8 c FROM "GL_ReceiptItem" WHERE "GLReceiptId" = ${glId} AND "IsDeleted" = 0 ORDER BY "ItemOrderNo"`);
+
+  test('a long item name: the JV is created; the line text fits 100 characters (shortened with …); the full name stays in the line\'s Item Name column', async () => {
+    assert.equal(LONG_NAME.length, 88);
+    const inv = await approvedInvoice(2, [{ qty: 21, price: 97, account: acc.inventory, name: LONG_NAME }]);
+    const jv: any = await journals.createJournal(2, inv.id, actor);
+    assert.equal(jv.created, true);
+    const [itemLine, party] = await descriptions(jv.glReceiptId);
+    assert.ok(itemLine.e.length <= 100, `${itemLine.e.length} characters`);
+    assert.match(itemLine.e, /^FAB-\S+ - Cotton Carded Yarn .*…$/);
+    assert.deepEqual([itemLine.d, party.c], [2037, 2037], 'amounts unchanged and balanced');
+    const [shown]: any[] = await gl.listItems(jv.glReceiptId);
+    assert.equal(shown.itemName, LONG_NAME, 'full item name kept on the JV line (item columns)');
+  });
+
+  test('an invoice line explanation is kept whole; the item name gives way; a long supplier name fits too', async () => {
+    const longSupplier = await one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "SupplierGLAccountId", "IsDeleted")
+      VALUES (1, ${uniq('CS-')}, ${'Zain Industries (Private) Limited — Spinning, Weaving, Knitting, Dyeing and Finishing Division, Faisalabad'}, ${acc.payable}, 0) RETURNING "RecId" as id`);
+    const inv = await approvedInvoice(2, [{ qty: 1, price: 50, account: acc.inventory, name: LONG_NAME }], longSupplier);
+    const note = 'Rate as per contract SC-2026-118 dated 2026-08-01, freight included, payment 60 days from receipt';
+    const line = await row(Prisma.sql`SELECT i."RecId"::int as id FROM "IM_ReceiptItem" i WHERE i."InventoryReceiptId" = ${inv.receiptId}`);
+    await prisma.$executeRaw(Prisma.sql`UPDATE "IM_ReceiptItem" SET "Explanation" = ${note} WHERE "RecId" = ${line.id}`); // this test's own line
+    const jv: any = await journals.createJournal(2, inv.id, actor);
+    const [itemLine, party] = await descriptions(jv.glReceiptId);
+    assert.ok(itemLine.e.length <= 100 && itemLine.e.endsWith(note), `explanation kept whole: "${itemLine.e}"`);
+    assert.ok(party.e.length <= 100 && party.e.endsWith('…'), `supplier line: "${party.e}"`);
+    assert.equal(party.c, 50);
+  });
+
+  test('a value that still doesn\'t fit its column is refused by name (no partial JV), not as a database error', async () => {
+    await assert.rejects(
+      prisma.$transaction((tx) => gl.insertGenerated(tx, { receiptDate: '2026-08-21', documentNo: 'X'.repeat(51), explanation: null },
+        [{ accountId: acc.inventory, costCenterId: null, explanation: null, manufacturingOrderNo: null, documentNo: null, debit: '1', credit: '0' },
+          { accountId: acc.payable, costCenterId: null, explanation: 'Y'.repeat(101), manufacturingOrderNo: null, documentNo: null, debit: '0', credit: '1' }], USER)),
+      (e: any) => /Document No is 51 characters — at most 50/.test(e.message) && /Line 2 Explanation is 101 characters — at most 100/.test(e.message),
+    );
+  });
+});
+
+describe('supplier/customer subledger (FI_PartyLedgerEntry) written with the JV', () => {
+  const ledger = (glReceiptId: number) => prisma.$queryRaw<any[]>(Prisma.sql`
+    SELECT e."currentAccountId" as p, e."role", e."glAccountId" as a, e."debit"::float8 as d, e."credit"::float8 as c, e."sourceType" as s,
+      e."invoiceId"::int as inv, e."reversesEntryId" as r, i."ItemOrderNo" as n
+    FROM "FI_PartyLedgerEntry" e JOIN "GL_ReceiptItem" i ON i."RecId" = e."glReceiptItemId" WHERE e."glReceiptId" = ${glReceiptId} ORDER BY e."id"`);
+
+  test('purchase, purchase return, sale and sales return: one entry on the party (control) line, right side and role', async () => {
+    const cases: Array<[number, number, 'supplier' | 'customer', 'd' | 'c']> = [
+      [2, acc.inventory, 'supplier', 'c'], [122, acc.inventory, 'supplier', 'd'], [120, acc.revenue, 'customer', 'd'], [3, acc.revenue, 'customer', 'c'],
+    ];
+    for (const [type, lineAcc, role, side] of cases) {
+      const inv = await approvedInvoice(type, [{ qty: 2, price: 50, account: lineAcc }]);
+      const j: any = await journals.createJournal(type, inv.id, actor);
+      const e = await ledger(j.glReceiptId);
+      assert.equal(e.length, 1, `type ${type}: exactly one entry`);
+      assert.deepEqual([e[0].p, e[0].role, e[0].a, e[0][side], e[0].s, e[0].inv, e[0].n], [supplier, role, role === 'supplier' ? acc.payable : acc.receivable, 100, 'invoice', inv.id, 2],
+        `type ${type}`);
+    }
+  });
+
+  test('a dual-role party with ONE GL account: purchase and sale both recorded, nets in one party balance', async () => {
+    const control = await glAccount('2002-', 'Dual control (subledger)');
+    const both = await one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "SupplierGLAccountId", "CustomerGLAccountId", "IsDeleted")
+      VALUES (1, ${uniq('CS-')}, 'dual subledger', ${control}, ${control}, 0) RETURNING "RecId" as id`);
+    const p = await approvedInvoice(2, [{ qty: 1, price: 300, account: acc.inventory }], both);
+    const s = await approvedInvoice(120, [{ qty: 1, price: 100, account: acc.revenue }], both);
+    const pj: any = await journals.createJournal(2, p.id, actor);
+    const sj: any = await journals.createJournal(120, s.id, actor);
+    const [[pe], [se]] = [await ledger(pj.glReceiptId), await ledger(sj.glReceiptId)];
+    assert.deepEqual([pe.role, pe.c, se.role, se.d], ['supplier', 300, 'customer', 100]);
+    const [net] = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT (SUM("debit") - SUM("credit"))::float8 as n FROM "FI_PartyLedgerEntry" WHERE "currentAccountId" = ${both}`);
+    assert.equal(net.n, -200, 'we owe 300, they owe 100');
+  });
+
+  test('reversal mirrors the entry (linked), repeated / parallel JV requests write one entry', async () => {
+    const inv = await approvedInvoice(2, [{ qty: 1, price: 75, account: acc.inventory }]);
+    const results = await Promise.all(Array.from({ length: 4 }, () => journals.createJournal(2, inv.id, actor)));
+    const jvId = (results[0] as any).glReceiptId;
+    assert.equal((await ledger(jvId)).length, 1);
+    const rev: any = await journals.reverseJournal(2, inv.id, actor);
+    const [orig] = await ledger(jvId);
+    const mirror = await ledger(rev.reversalGlReceiptId);
+    assert.deepEqual(mirror.map((m) => [m.p, m.d, m.c, m.s]), [[supplier, 75, 0, 'invoice-reversal']]);
+    const [link] = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "reversesEntryId"::int as r FROM "FI_PartyLedgerEntry" WHERE "glReceiptId" = ${rev.reversalGlReceiptId}`);
+    const [origId] = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "id"::int as id FROM "FI_PartyLedgerEntry" WHERE "glReceiptId" = ${jvId}`);
+    assert.equal(link.r, origId.id);
+    assert.ok(orig);
+    const [rr] = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int as n FROM "GL_ReceiptReversal" WHERE "originalGlReceiptId" = ${jvId} AND "reversalGlReceiptId" = ${rev.reversalGlReceiptId}`);
+    assert.equal(rr.n, 1);
   });
 });
 

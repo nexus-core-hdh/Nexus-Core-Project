@@ -14,6 +14,7 @@
     "test:workspace-resilience": "node --test scripts/workspace-settings-resilience.test.mjs",
     "test:dev-api-proxy": "node --test scripts/dev-api-proxy.test.mjs",
     "test:screen-search": "node --test scripts/screen-search.test.mjs",
+    "test:finance-nav": "node --test scripts/finance-nav-legacy.test.mjs",
     "test:grid-columns": "node --test scripts/grid-columns.test.mjs",
     "test:bom-transfer": "node --test scripts/work-order-bom-lines.test.mjs",
     "test:inventory-card-display": "node --test scripts/inventory-card-display.test.mjs",

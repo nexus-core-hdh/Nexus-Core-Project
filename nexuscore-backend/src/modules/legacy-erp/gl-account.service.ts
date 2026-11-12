@@ -6,6 +6,7 @@ import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { sanitizeRawRow } from './raw-row.util';
 import { CreateGlAccountDto, UpdateGlAccountDto } from './dto/gl-account.dto';
 import { DeleteDependencyService } from './delete-dependency.service';
+import { GlBalanceService } from './gl-balance.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 
 // Chart of Accounts — the existing legacy GL_Account table (no new table, no migration). Backs the
@@ -39,6 +40,7 @@ export class GlAccountService {
     private readonly prisma: PrismaService,
     private readonly deleteGuard: DeleteDependencyService,
     private readonly audit: AuditService,
+    private readonly glBalances: GlBalanceService = new GlBalanceService(prisma),
   ) {}
 
   private async toDb() {
@@ -60,7 +62,17 @@ export class GlAccountService {
       WHERE "IsDeleted" = 0 AND "CompanyId" = ${cid} ${where}
       ORDER BY "AccountCode", "RecId"
     `);
-    return sanitizeRawRow(rows);
+    // Balances: POSTED vouchers only, from GlBalanceService (the one GL balance calculation); the
+    // unposted draft amounts come separately. Debit / Credit / Balance are exact decimal text.
+    const balances = new Map((await this.glBalances.balances()).map((b) => [b.accountId, b]));
+    return sanitizeRawRow(rows).map((r: any) => {
+      const b = balances.get(Number(r.id));
+      return {
+        ...r,
+        debit: b?.debit ?? '0', credit: b?.credit ?? '0', balance: b ? String(Math.abs(Number(b.closing))) : '0', net: b?.closing ?? '0',
+        side: b?.side ?? '', draftDebit: b?.draftDebit ?? '0', draftCredit: b?.draftCredit ?? '0', postedLines: b?.lines ?? 0,
+      };
+    });
   }
 
   async get(id: number) {

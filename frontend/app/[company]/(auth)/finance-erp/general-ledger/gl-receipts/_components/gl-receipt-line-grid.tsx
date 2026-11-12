@@ -125,13 +125,17 @@ interface Line {
   workOrderText: string;
   /** Source invoice line of a generated JV line (read-only); null on any other line. */
   source: Source | null;
+  /** Supplier / customer of the line (posted ledger entry, or chosen on a draft line). */
+  party: LineParty | null;
 }
+
+export interface LineParty { id: number; code: string | null; name: string | null; role: "supplier" | "customer" }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const blank = (): Line => ({
   clientId: uid(), id: null, accountId: null, accountCode: "", accountName: "", costCenterId: null, costCenterCode: "",
   costCenterName: "", explanation: "", manufacturingOrderNo: "", termDate: "", documentNo: "", debit: "", credit: "",
-  accountText: "", costCenterText: "", workOrderText: "", source: null,
+  accountText: "", costCenterText: "", workOrderText: "", source: null, party: null,
 });
 const isBlank = (l: Line) => l.id == null && !l.accountId && !l.explanation && !l.debit && !l.credit
   && !l.costCenterId && !l.manufacturingOrderNo && !l.termDate && !l.documentNo;
@@ -143,6 +147,7 @@ const fromApi = (r: any, clientId = uid()): Line => ({
   documentNo: r.documentNo ?? "", debit: amountText(r.debit), credit: amountText(r.credit),
   accountText: r.accountCode ?? "", costCenterText: r.costCenterCode ?? "", workOrderText: r.manufacturingOrderNo ?? "",
   source: sourceOf(r),
+  party: r.partyId ? { id: r.partyId, code: r.partyCode ?? null, name: r.partyName ?? null, role: r.partyRole } : null,
 });
 
 /** Type-ahead options from a Master Lookup key, re-queried (debounced) as the user types. */
@@ -173,6 +178,8 @@ export interface GlReceiptLineGridHandle {
   commitDrafts: (receiptId: number) => Promise<number>;
   /** Lines with something typed in that are not saved (no account yet, or a new receipt). */
   hasUnsaved: () => boolean;
+  /** Re-reads the saved lines (e.g. after a line's party changed). */
+  reload: () => Promise<void>;
 }
 
 interface Props {
@@ -182,7 +189,7 @@ interface Props {
   /** Live totals of the grid (every line, saved or not). */
   onTotalsChange?: (t: { debit: number; credit: number }) => void;
   /** The selected line's account, for the bottom Account Name / Balance panel. */
-  onSelectAccount?: (a: { id: number; name: string } | null) => void;
+  onSelectAccount?: (a: { id: number; name: string; lineId: number | null; party: LineParty | null } | null) => void;
   /** A line was written to the server (header totals changed). */
   onSaved?: () => void;
   /** The receipt was generated from an invoice (header hasInvoiceLines): offer the invoice item
@@ -239,8 +246,8 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
 
   const selectedLine = lines.find((l) => l.clientId === selected) ?? null;
   useEffect(() => {
-    onSelectAccount?.(selectedLine?.accountId ? { id: selectedLine.accountId, name: selectedLine.accountName } : null);
-  }, [selectedLine?.accountId, selectedLine?.accountName]); // eslint-disable-line react-hooks/exhaustive-deps
+    onSelectAccount?.(selectedLine?.accountId ? { id: selectedLine.accountId, name: selectedLine.accountName, lineId: selectedLine.id, party: selectedLine.party } : null);
+  }, [selectedLine?.accountId, selectedLine?.accountName, selectedLine?.id, selectedLine?.party?.id, selectedLine?.party?.role]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toDto = (l: Line) => ({
     accountId: l.accountId,
@@ -359,6 +366,7 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
   };
 
   useImperativeHandle(ref, () => ({
+    reload: async () => { if (receiptId) await load(receiptId); },
     commitDrafts: async (id: number) => {
       let failed = 0;
       for (const l of linesRef.current) {

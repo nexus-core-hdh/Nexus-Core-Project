@@ -228,8 +228,12 @@ describe('Chart of Accounts delete (soft delete, blocked while referenced)', () 
       WHERE k.contype = 'f' AND k.confrelid = '"GL_Account"'::regclass`;
     const covered = new Set(GL_ACCOUNT_REFERENCES.flatMap(([, t, cols]) => cols.map((c) => `${t}.${c}`)));
     covered.add('GL_AccountTotal.AccountId');
+    covered.add('IM_InvoiceLine.glAccountId'); // its own check (no IsDeleted column): invoice-lines.test.ts
+    covered.add('GL_VatAccountSetting.inputVatAccountId'); // its own check: invoice-journal.test.ts (VAT)
+    covered.add('GL_VatAccountSetting.outputVatAccountId');
+    covered.add('FI_PartyLedgerEntry.glAccountId'); // its own check (requiresTable): accounting-ledger.test.ts
     const missing = fks.map((r) => `${r.t}.${r.c}`).filter((k) => !covered.has(k));
-    assert.equal(fks.length, 31);
+    assert.equal(fks.length, 35);
     assert.deepEqual(missing, []);
   });
 

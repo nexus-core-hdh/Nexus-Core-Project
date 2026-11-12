@@ -7,6 +7,12 @@ import { AccountController } from './account.controller';
 import { AccountService } from './account.service';
 import { GlAccountController } from './gl-account.controller';
 import { GlAccountService } from './gl-account.service';
+import { GlVatAccountController, GlVatAccountService } from './gl-vat-account.service';
+import { GlBalanceService } from './gl-balance.service';
+import { PartyLedgerService } from './party-ledger.service';
+import { FiReceiptPostingService } from './fi-receipt-posting.service';
+import { AccountingReconciliationService } from './accounting-reconciliation.service';
+import { AccountingController } from './accounting.controller';
 import { GlReceiptController } from './gl-receipt.controller';
 import { GlReceiptService } from './gl-receipt.service';
 import { GlReceiptAttachmentsService } from './gl-receipt-attachments.service';
@@ -81,6 +87,7 @@ import { InvoiceController } from './invoice.controller';
 import { InvoiceService } from './invoice.service';
 import { InvoiceAttachmentsService } from './invoice-attachments.service';
 import { InvoiceJournalService } from './invoice-journal.service';
+import { InvoiceLineService } from './invoice-line.service';
 import { LegacyCompanyContextService } from './legacy-company-context.service';
 import { OrderManufacturingController } from './order-manufacturing.controller';
 import { OrderManufacturingService } from './order-manufacturing.service';
@@ -118,6 +125,8 @@ import { AuditModule } from '../audit/audit.module';
     WarehouseController,
     AccountController,
     GlAccountController,
+    GlVatAccountController,
+    AccountingController,
     GlReceiptController,
     TrimCardController,
     PackingListController,
@@ -161,6 +170,11 @@ import { AuditModule } from '../audit/audit.module';
     WarehouseService,
     AccountService,
     GlAccountService,
+    GlVatAccountService,
+    GlBalanceService,
+    PartyLedgerService,
+    FiReceiptPostingService,
+    AccountingReconciliationService,
     GlReceiptService,
     GlReceiptAttachmentsService,
     AccountSatellitesService,
@@ -203,6 +217,7 @@ import { AuditModule } from '../audit/audit.module';
     InvoiceService,
     InvoiceAttachmentsService,
     InvoiceJournalService,
+    InvoiceLineService,
     LegacyCompanyContextService,
     OrderManufacturingService,
     DeleteDependencyService,

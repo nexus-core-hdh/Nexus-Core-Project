@@ -19,6 +19,8 @@ import { CONTRACT_TYPES } from '../legacy-erp/contract-types.config';
 import { stockOnHandSumSql } from '../legacy-erp/inventory-card.service';
 /** The request's legacy company inside a report query (set per transaction by the report builder). */
 const LEGACY_COMPANY = "current_setting('nexus.legacy_company_id')::int";
+/** Supplier/customer ledger entries of live (not deleted / cancelled) vouchers only. */
+const LEDGER_LIVE = `JOIN "GL_Receipt" xh ON xh."RecId" = x."glReceiptId" AND COALESCE(xh."IsDeleted", 0) = 0 AND COALESCE(xh."IsCancelled", 0) = 0`;
 
 type Spec = [key: string, label: string, type: ReportFieldType, sql: string | Prisma.Sql];
 
@@ -508,9 +510,11 @@ const CURRENT_ACCOUNTS: SqlReportSource = {
       ['insertedAt', 'Created On', 'date', `a."InsertedAt"`],
     ]),
     ...fields('Activity', [
-      ['debit', 'Total Debit', 'number', `(SELECT COALESCE(sum(x."Debit"), 0) FROM "FI_ReceiptItem" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
-      ['credit', 'Total Credit', 'number', `(SELECT COALESCE(sum(x."Credit"), 0) FROM "FI_ReceiptItem" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
-      ['balance', 'Balance (Debit − Credit)', 'number', `(SELECT COALESCE(sum(x."Debit"), 0) - COALESCE(sum(x."Credit"), 0) FROM "FI_ReceiptItem" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
+      // Posted supplier/customer ledger (FI_PartyLedgerEntry — invoice JVs, posted Financial Receipts,
+      // posted manual party lines, reversals), the same source as the Current Accounts screen.
+      ['debit', 'Total Debit', 'number', `(SELECT COALESCE(sum(x."debit"), 0) FROM "FI_PartyLedgerEntry" x ${LEDGER_LIVE} WHERE x."currentAccountId" = a."RecId" AND x."companyId" = a."CompanyId")`],
+      ['credit', 'Total Credit', 'number', `(SELECT COALESCE(sum(x."credit"), 0) FROM "FI_PartyLedgerEntry" x ${LEDGER_LIVE} WHERE x."currentAccountId" = a."RecId" AND x."companyId" = a."CompanyId")`],
+      ['balance', 'Balance (Debit − Credit)', 'number', `(SELECT COALESCE(sum(x."debit"), 0) - COALESCE(sum(x."credit"), 0) FROM "FI_PartyLedgerEntry" x ${LEDGER_LIVE} WHERE x."currentAccountId" = a."RecId" AND x."companyId" = a."CompanyId")`],
       ['inventoryReceipts', 'Inventory Receipts', 'number', `(SELECT count(*) FROM "IM_Receipt" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
       ['orders', 'Orders', 'number', `(SELECT count(*) FROM "IM_OrderReceipt" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
       ['workOrders', 'Work Orders', 'number', `(SELECT count(*) FROM "MA_WorkOrder" x WHERE x."CurrentAccountId" = a."RecId" AND x."IsDeleted" = 0)`],
@@ -524,34 +528,36 @@ const ACCOUNT_TRANSACTIONS: SqlReportSource = {
   key: 'account-transactions',
   module: 'legacy-erp',
   label: 'Current Account Transactions',
-  description: 'One row per financial receipt line (debit / credit to a current account) with its receipt and currency.',
-  from: `"FI_ReceiptItem" fi
-    JOIN "FI_Receipt" f ON f."RecId" = fi."CurrentAccountReceiptId"
-    LEFT JOIN "FI_Account" a ON a."RecId" = fi."CurrentAccountId"
-    LEFT JOIN "MD_Forex" fx ON fx."RecId" = fi."ForexId"`,
-  where: `fi."IsDeleted" = 0 AND f."IsDeleted" = 0 AND f."CompanyId" = ${LEGACY_COMPANY}`,
+  description: 'One row per POSTED supplier/customer ledger entry (invoice JVs, posted Financial Receipts, posted manual party lines and their reversals) with its voucher. Draft documents are not included.',
+  from: `"FI_PartyLedgerEntry" fi
+    JOIN "GL_Receipt" f ON f."RecId" = fi."glReceiptId" AND COALESCE(f."IsDeleted", 0) = 0 AND COALESCE(f."IsCancelled", 0) = 0
+    LEFT JOIN "FI_Account" a ON a."RecId" = fi."currentAccountId"`,
+  where: `fi."companyId" = ${LEGACY_COMPANY}`,
   legacyCompanyScoped: true,
   defaultSort: { field: 'receiptDate', direction: 'desc' },
   menuSection: SECTION.finance,
   fields: [
     ...fields('Receipt', [
-      ['receiptNo', 'Receipt No', 'string', `f."ReceiptNo"`],
-      ['receiptDate', 'Receipt Date', 'date', `f."ReceiptDate"`],
-      ['receiptType', 'Receipt Type', 'number', `f."ReceiptType"`],
-      ['receiptExplanation', 'Receipt Explanation', 'string', `f."Explanation"`],
+      ['receiptNo', 'Voucher No', 'string', `f."ReceiptNo"`],
+      ['receiptDate', 'Date', 'date', `fi."entryDate"`],
+      ['receiptType', 'Source', 'string', `fi."sourceType"`],
+      ['receiptExplanation', 'Voucher Explanation', 'string', `f."Explanation"`],
     ]),
     ...fields('Transaction', [
-      ['documentNo', 'Document No', 'string', `fi."DocumentNo"`],
-      ['explanation', 'Explanation', 'string', `fi."Explanation"`],
-      ['termDate', 'Term (Due) Date', 'date', `fi."TermDate"`],
-      ['debit', 'Debit', 'number', `fi."Debit"`],
-      ['credit', 'Credit', 'number', `fi."Credit"`],
-      ['net', 'Net (Debit − Credit)', 'number', `(COALESCE(fi."Debit", 0) - COALESCE(fi."Credit", 0))`],
-      ['forex', 'Currency', 'string', `fx."ForexCode"`],
-      ['forexRate', 'Forex Rate', 'number', `fi."ForexRate"`],
-      ['forexDebit', 'Forex Debit', 'number', `fi."ForexDebit"`],
-      ['forexCredit', 'Forex Credit', 'number', `fi."ForexCredit"`],
-      ['paid', 'Paid', 'boolean', bool('fi."IsPaid"')],
+      ['documentNo', 'Document No', 'string', `fi."documentNo"`],
+      ['explanation', 'Explanation', 'string', `fi."explanation"`],
+      ['termDate', 'Term (Due) Date', 'date', `fi."dueDate"`],
+      ['role', 'Supplier / Customer', 'string', `fi."role"`],
+      ['debit', 'Debit', 'number', `fi."debit"`],
+      ['credit', 'Credit', 'number', `fi."credit"`],
+      ['net', 'Net (Debit − Credit)', 'number', `(fi."debit" - fi."credit")`],
+      // Only base-currency postings exist (foreign currency is refused when posting).
+      ['forex', 'Currency', 'string', `NULL::text`],
+      ['forexRate', 'Forex Rate', 'number', `NULL::numeric`],
+      ['forexDebit', 'Forex Debit', 'number', `NULL::numeric`],
+      ['forexCredit', 'Forex Credit', 'number', `NULL::numeric`],
+      // No payment-allocation model exists, so whether an entry is paid is unknown (never guessed).
+      ['paid', 'Paid (not tracked — no allocation model)', 'boolean', `NULL::boolean`],
     ]),
     ...fields('Account', account('account', 'a', 'Account')),
   ],

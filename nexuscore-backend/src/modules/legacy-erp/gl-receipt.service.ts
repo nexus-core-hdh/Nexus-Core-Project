@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { currentLegacyCompany } from './legacy-company-scope';
@@ -7,6 +7,10 @@ import { ListPaging, runLegacyList } from './list-paging.util';
 import { DeleteDependencyService } from './delete-dependency.service';
 import { getReceiptTypeConfig } from './receipt-types.config';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
+import { GlBalanceService } from './gl-balance.service';
+import { PartyLedgerService } from './party-ledger.service';
+import { assertAccountingSchema } from './accounting-schema';
+import { amountDecimals, localToday } from './amount-precision';
 
 // GL Receipt (journal voucher) — the existing legacy GL_Receipt / GL_ReceiptItem tables (no new
 // column on them). Backs Finance ERP › General Ledger › GL Receipts. A system-generated invoice JV's
@@ -122,6 +126,8 @@ export class GlReceiptService {
     private readonly prisma: PrismaService,
     private readonly deleteGuard: DeleteDependencyService,
     private readonly audit: AuditService,
+    private readonly glBalances: GlBalanceService = new GlBalanceService(prisma),
+    private readonly partyLedger: PartyLedgerService = new PartyLedgerService(prisma),
   ) {}
 
   private async cid() {
@@ -208,9 +214,19 @@ export class GlReceiptService {
   private readOnlyReason(h: { isApproved?: boolean; isLocked?: boolean; isClosed?: boolean; isCancelled?: boolean }): string | null {
     if (h.isCancelled) return 'cancelled';
     if (h.isClosed) return 'closed';
-    if (h.isLocked) return 'locked';
+    if (h.isLocked) return 'posted';
     if (h.isApproved) return 'approved';
     return null;
+  }
+
+  /** Lifecycle state shown to users (gl-balance.service.ts defines which states count in balances):
+   *  draft (editable, not in balances) → posted (locked; corrected only by a reversal). */
+  private postingStatus(h: { isApproved?: boolean; isLocked?: boolean; isClosed?: boolean; isCancelled?: boolean }) {
+    if (h.isCancelled) return 'cancelled';
+    if (h.isLocked) return 'posted';
+    if (h.isClosed) return 'closed';
+    if (h.isApproved) return 'approved-not-posted';
+    return 'draft';
   }
 
   // ── Header ──────────────────────────────────────────────────────────────────────────────
@@ -220,7 +236,13 @@ export class GlReceiptService {
 
   private shape(row: any) {
     const r = sanitizeRawRow(row);
-    return { ...r, receiptTypeLabel: GL_RECEIPT_TYPE_LABEL, readOnlyReason: this.readOnlyReason(r) };
+    return { ...r, receiptTypeLabel: GL_RECEIPT_TYPE_LABEL, readOnlyReason: this.readOnlyReason(r), postingStatus: this.postingStatus(r) };
+  }
+
+  /** Reversal links of a voucher (GL_ReceiptReversal), when the subledger schema is installed. */
+  private async reversalInfo(id: number) {
+    if (!(await this.partyLedger.ready())) return { reversedBy: null, reverses: null };
+    return { reversedBy: await this.partyLedger.reversalOf(this.prisma, id), reverses: await this.partyLedger.originalOf(this.prisma, id) };
   }
 
   async list(search?: string, paging: ListPaging | null = null) {
@@ -247,12 +269,12 @@ export class GlReceiptService {
 
   async get(id: number) {
     const header = await this.findOne(Prisma.sql`h."RecId" = ${id}`);
-    return { ...header, resource: await this.resolveResource(id), hasInvoiceLines: await this.hasInvoiceLines(id) };
+    return { ...header, resource: await this.resolveResource(id), hasInvoiceLines: await this.hasInvoiceLines(id), ...(await this.reversalInfo(id)) };
   }
 
   async getByReceiptNo(receiptNo: string) {
     const header = await this.findOne(Prisma.sql`h."ReceiptNo" = ${String(receiptNo).trim()}`);
-    return { ...header, resource: await this.resolveResource(header.id), hasInvoiceLines: await this.hasInvoiceLines(header.id) };
+    return { ...header, resource: await this.resolveResource(header.id), hasInvoiceLines: await this.hasInvoiceLines(header.id), ...(await this.reversalInfo(header.id)) };
   }
 
   /** True when a line of this receipt carries the posted item details of the invoice line it was
@@ -365,11 +387,26 @@ export class GlReceiptService {
        *  sourceReceiptItemId also goes to GL_ReceiptItem.SourceId); null on the party line. */
       snapshot?: ItemSourceSnapshot | null }>,
     userId: number,
-  ): Promise<{ id: number; receiptNo: string }> {
+  ): Promise<{ id: number; receiptNo: string; lineIds: number[] }> {
     const toCents = (s: string) => Math.round(Number(s) * 1e8);
     const debit = lines.reduce((s, l) => s + toCents(l.debit), 0);
     const credit = lines.reduce((s, l) => s + toCents(l.credit), 0);
     if (!lines.length || debit !== credit || debit === 0) throw new BadRequestException('A journal voucher must have lines whose debits equal their credits');
+    // Text columns are legacy varchar domains (UdtExpShort = 50, UdtExpLong = 100): a value that
+    // doesn't fit is refused here, naming the field, before anything is written — never cut silently,
+    // never left to surface as a bare database error.
+    const tooLong: string[] = [];
+    const fits = (where: string, value: string | null | undefined, max: number) => {
+      if (value != null && value.length > max) tooLong.push(`${where} is ${value.length} characters — at most ${max}`);
+    };
+    fits('Document No', header.documentNo, 50);
+    fits('Explanation', header.explanation, 100);
+    lines.forEach((l, i) => {
+      fits(`Line ${i + 1} Explanation`, l.explanation, 100);
+      fits(`Line ${i + 1} Document No`, l.documentNo, 50);
+      fits(`Line ${i + 1} Manufacturing Order No`, l.manufacturingOrderNo, 50);
+    });
+    if (tooLong.length) throw new BadRequestException(`The journal voucher can't be saved: ${tooLong.join('; ')}.`);
     const date = this.date(header.receiptDate, 'Receipt Date', true)!;
     const ctx = await currentLegacyCompany(this.prisma);
     await this.lockNumbering(tx, ctx.legacyCompanyId);
@@ -383,6 +420,7 @@ export class GlReceiptService {
         ${total}::numeric, ${total}::numeric, 1, now(), ${userId}, now(), ${userId}, 0, gen_random_uuid())
       RETURNING "RecId"::int as id`);
     let order = 0;
+    const lineIds: number[] = [];
     for (const l of lines) {
       const snap = l.snapshot ?? null;
       const [item] = await tx.$queryRaw<{ id: number }[]>(Prisma.sql`
@@ -391,6 +429,7 @@ export class GlReceiptService {
         VALUES (${h.id}, ${RECEIPT_TYPE}, ${date}::timestamp, ${++order}, ${l.accountId}, ${l.costCenterId}, ${l.explanation},
           ${l.manufacturingOrderNo}, ${l.documentNo}, ${l.debit}::numeric, ${l.credit}::numeric, ${snap?.sourceReceiptItemId ?? null}::bigint, now(), ${userId}, 0, gen_random_uuid())
         RETURNING "RecId"::int as id`);
+      lineIds.push(item.id);
       // The line's item details as posted — same transaction, so a JV never exists without them.
       if (snap) {
         await tx.$executeRaw(Prisma.sql`
@@ -405,7 +444,7 @@ export class GlReceiptService {
             ${snap.vatAmount}::numeric, ${snap.vatBaseAmount}::numeric, ${snap.netItemTotal}::numeric, ${userId})`);
       }
     }
-    return { id: h.id as number, receiptNo };
+    return { id: h.id as number, receiptNo, lineIds };
   }
 
   /** Live lines of a GL receipt of this company, for a reversal (invoice-journal.service.ts). */
@@ -495,7 +534,21 @@ export class GlReceiptService {
     await this.assertOwned(receiptId);
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT ${ITEM_SELECT} ${ITEM_FROM} WHERE i."GLReceiptId" = ${receiptId} AND i."IsDeleted" = 0 ORDER BY i."ItemOrderNo", i."RecId"`);
-    return sanitizeRawRow(rows);
+    return this.withParties(sanitizeRawRow(rows));
+  }
+
+  /** Adds each line's party (its posted subledger entry, else the party chosen on the draft line). */
+  private async withParties(rows: any[]) {
+    const parties = await this.partyLedger.partiesForLines(rows.map((r) => Number(r.id)));
+    return rows.map((r) => {
+      const p = parties.get(Number(r.id));
+      return { ...r, partyId: p?.currentAccountId ?? null, partyCode: p?.code ?? null, partyName: p?.name ?? null, partyRole: p?.role ?? null };
+    });
+  }
+
+  /** Drops a draft line's party choice (its account changed, or the line was deleted). */
+  private async clearItemParty(tx: Prisma.TransactionClient, itemId: number) {
+    if (await this.partyLedger.ready()) await tx.$executeRaw(Prisma.sql`DELETE FROM "GL_ReceiptItemParty" WHERE "glReceiptItemId" = ${itemId}`);
   }
 
   private async getItem(db: Prisma.TransactionClient | PrismaService, receiptId: number, itemId: number) {
@@ -572,6 +625,7 @@ export class GlReceiptService {
         UPDATE "GL_ReceiptItem" SET ${Prisma.join(cols.map((c) => Prisma.sql`${Prisma.raw(`"${c}"`)} = ${this.sqlValue(c, v[c])}`))},
           "UpdatedAt" = now(), "UpdatedBy" = ${actor.userId}
         WHERE "RecId" = ${itemId} AND "GLReceiptId" = ${receiptId}`);
+      if (v.AccountId !== undefined && Number(v.AccountId) !== Number(before.accountId)) await this.clearItemParty(tx, itemId);
       await this.recalcTotals(tx, receiptId, actor.userId);
     });
     const after = await this.getItem(this.prisma, receiptId, itemId);
@@ -588,6 +642,7 @@ export class GlReceiptService {
       await tx.$executeRaw(Prisma.sql`
         UPDATE "GL_ReceiptItem" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${actor.userId}
         WHERE "RecId" = ${itemId} AND "GLReceiptId" = ${receiptId}`);
+      await this.clearItemParty(tx, itemId);
       await this.recalcTotals(tx, receiptId, actor.userId);
     });
     this.record(actor, AUDIT_ACTIONS.DELETE, 'GLReceiptItem', itemId, undefined, before, undefined, receiptId);
@@ -595,29 +650,216 @@ export class GlReceiptService {
   }
 
   // ── Account balance (bottom panel) ──────────────────────────────────────────────────────
-  /**
-   * Running balance of one GL account: the sum of its live GL receipt lines in this company (every
-   * GL receipt type, cancelled receipts excluded). GL_AccountTotal (the legacy period totals) holds
-   * no rows, so the lines themselves are the ledger.
-   */
+  /** POSTED balance of one GL account plus its unposted draft amounts — GlBalanceService, the one
+   *  balance calculation (drafts never count in the balance; they are returned separately). */
   async accountBalance(accountId: number) {
+    return this.glBalances.accountSummary(accountId);
+  }
+
+  // ── Posting lifecycle (manual vouchers) ─────────────────────────────────────────────────
+  /** Source document whose generated voucher this is (it is reversed from that document, not here). */
+  private async sourceDocument(db: Prisma.TransactionClient, id: number): Promise<string | null> {
+    const rows = await db.$queryRaw<any[]>(Prisma.sql`
+      SELECT 'Invoice ' || "ReceiptNo" as label FROM "IM_Invoice" WHERE "GLReceiptId" = ${id} AND COALESCE("IsDeleted", 0) = 0
+      UNION ALL
+      SELECT 'Financial Receipt ' || "ReceiptNo" FROM "FI_Receipt" WHERE "GLReceiptId" = ${id} AND COALESCE("IsDeleted", 0) = 0
+      LIMIT 1`);
+    return rows[0]?.label ?? null;
+  }
+
+  /** Current accounts of the company whose Supplier or Customer GL Account is one of `accountIds`. */
+  private async controlParties(db: Prisma.TransactionClient, cid: number, accountIds: number[]) {
+    if (!accountIds.length) return [];
+    return db.$queryRaw<any[]>(Prisma.sql`
+      SELECT "RecId"::int as id, "CurrentAccountCode" as code, "CurrentAccountName" as name,
+        "SupplierGLAccountId"::int as sup, "CustomerGLAccountId"::int as cus
+      FROM "FI_Account" WHERE "CompanyId" = ${cid} AND COALESCE("IsDeleted", 0) = 0
+        AND ("SupplierGLAccountId" IN (${Prisma.join(accountIds)}) OR "CustomerGLAccountId" IN (${Prisma.join(accountIds)}))`);
+  }
+
+  /**
+   * POST a draft manual voucher. Validated as a whole (every problem listed at once, nothing written
+   * unless all pass):
+   *  - at least one debit and one credit line; every line has exactly one positive amount, with no
+   *    more decimals than the system's Amount precision;
+   *  - every account is an active, non-deleted GL account of this company;
+   *  - Σ debit = Σ credit exactly;
+   *  - a line on a GL account that is some Current Account's Supplier / Customer GL Account (an
+   *    existing, verified mapping) must name its party — the subledger entry is written from it — and
+   *    a named party must use that account for the chosen role.
+   * Then, in one transaction with the header row locked: IsLocked = 1 (posted — read-only from now on)
+   * and one subledger entry per party line. A second or concurrent request finds it posted (409).
+   */
+  async post(id: number, actor: GlReceiptActor) {
+    await assertAccountingSchema(this.prisma);
     const cid = await this.cid();
-    const acc = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT "RecId"::int as id, "AccountCode" as "accountCode", "AccountName" as "accountName"
-      FROM "GL_Account" WHERE "RecId" = ${accountId} AND "CompanyId" = ${cid}`);
-    if (!acc.length) throw new NotFoundException('Account not found');
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT COALESCE(SUM(COALESCE(i."Debit", 0)), 0)::text as debit, COALESCE(SUM(COALESCE(i."Credit", 0)), 0)::text as credit
-      FROM "GL_ReceiptItem" i JOIN "GL_Receipt" h ON h."RecId" = i."GLReceiptId"
-      WHERE i."AccountId" = ${accountId} AND i."IsDeleted" = 0 AND h."IsDeleted" = 0
-        AND h."CompanyId" = ${cid} AND COALESCE(h."IsCancelled", 0) = 0`);
-    const debit = Number(rows[0].debit);
-    const credit = Number(rows[0].credit);
-    const balance = Number((debit - credit).toFixed(6));
-    return {
-      ...sanitizeRawRow(acc[0]), debit, credit,
-      balance: Math.abs(balance), side: balance > 0 ? 'DB' : balance < 0 ? 'CR' : '',
-    };
+    const decimals = await amountDecimals(this.prisma);
+    const result = await this.prisma.$transaction(async (tx) => {
+      const [h] = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT h."RecId"::int as id, h."ReceiptNo" as "receiptNo", to_char(h."ReceiptDate", 'YYYY-MM-DD') as "receiptDate", h."DocumentNo" as "documentNo",
+          COALESCE(h."IsApproved", 0) = 1 as "isApproved", COALESCE(h."IsLocked", 0) = 1 as "isLocked",
+          COALESCE(h."IsClosed", 0) = 1 as "isClosed", COALESCE(h."IsCancelled", 0) = 1 as "isCancelled"
+        FROM "GL_Receipt" h WHERE h."RecId" = ${id} AND ${this.whereOwn(cid)} FOR UPDATE`);
+      if (!h) throw new NotFoundException('GL receipt not found');
+      if (h.isLocked) throw new ConflictException(`GL receipt ${h.receiptNo} is already posted.`);
+      const reason = this.readOnlyReason(h);
+      if (reason) throw new ConflictException(`GL receipt ${h.receiptNo} is ${reason} and cannot be posted.`);
+
+      const lines = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT i."RecId"::int as id, i."AccountId"::int as "accountId", a."AccountCode" as code, a."AccountName" as name,
+          (a."RecId" IS NOT NULL AND a."CompanyId" = ${cid} AND COALESCE(a."IsDeleted", 0) = 0) as "ownAccount", COALESCE(a."InUse", 0) = 1 as active,
+          COALESCE(i."Debit", 0)::text as debit, COALESCE(i."Credit", 0)::text as credit,
+          (COALESCE(i."Debit", 0) <> round(COALESCE(i."Debit", 0), ${decimals}::int) OR COALESCE(i."Credit", 0) <> round(COALESCE(i."Credit", 0), ${decimals}::int)) as "tooPrecise",
+          i."DocumentNo" as "documentNo", i."Explanation" as explanation, to_char(i."TermDate", 'YYYY-MM-DD') as "termDate",
+          p."currentAccountId"::int as "partyId", p."role" as "partyRole"
+        FROM "GL_ReceiptItem" i
+        LEFT JOIN "GL_Account" a ON a."RecId" = i."AccountId"
+        LEFT JOIN "GL_ReceiptItemParty" p ON p."glReceiptItemId" = i."RecId"
+        WHERE i."GLReceiptId" = ${id} AND COALESCE(i."IsDeleted", 0) = 0 ORDER BY i."ItemOrderNo", i."RecId"`);
+      const [tot] = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT COALESCE(SUM(COALESCE("Debit", 0)), 0)::text as debit, COALESCE(SUM(COALESCE("Credit", 0)), 0)::text as credit,
+          COALESCE(SUM(COALESCE("Debit", 0)), 0) = COALESCE(SUM(COALESCE("Credit", 0)), 0) as balanced
+        FROM "GL_ReceiptItem" WHERE "GLReceiptId" = ${id} AND COALESCE("IsDeleted", 0) = 0`);
+
+      const errors: string[] = [];
+      if (!lines.some((l) => Number(l.debit) > 0) || !lines.some((l) => Number(l.credit) > 0)) {
+        errors.push('A voucher needs at least one debit line and one credit line.');
+      }
+      lines.forEach((l, n) => {
+        const where = `Line ${n + 1}${l.code ? ` (${l.code})` : ''}`;
+        const d = Number(l.debit);
+        const c = Number(l.credit);
+        if (d === 0 && c === 0) errors.push(`${where} has no amount — enter a debit or a credit, or delete the line.`);
+        if (d > 0 && c > 0) errors.push(`${where} has both a debit and a credit.`);
+        if (l.tooPrecise) errors.push(`${where} has more than ${decimals} decimal places (the Amount precision).`);
+        if (!l.ownAccount) errors.push(`${where}: GL account #${l.accountId} doesn't exist in this company's Chart of Accounts.`);
+        else if (!l.active) errors.push(`${where}: GL account ${l.code} — ${l.name} is inactive.`);
+      });
+      if (!tot.balanced) errors.push(`Debits (${tot.debit}) and credits (${tot.credit}) are not equal.`);
+
+      // Party lines: an existing Supplier / Customer GL mapping makes the account a control account.
+      const accountIds = [...new Set(lines.map((l) => l.accountId).filter(Boolean))] as number[];
+      const controls = await this.controlParties(tx, cid, accountIds);
+      const partyIds = [...new Set(lines.map((l) => l.partyId).filter(Boolean))] as number[];
+      const named = partyIds.length
+        ? await tx.$queryRaw<any[]>(Prisma.sql`
+            SELECT "RecId"::int as id, "CurrentAccountCode" as code, "CurrentAccountName" as name, "SupplierGLAccountId"::int as sup, "CustomerGLAccountId"::int as cus
+            FROM "FI_Account" WHERE "RecId" IN (${Prisma.join(partyIds)}) AND "CompanyId" = ${cid} AND COALESCE("IsDeleted", 0) = 0`)
+        : [];
+      const partyById = new Map(named.map((p) => [p.id, p]));
+      lines.forEach((l, n) => {
+        const where = `Line ${n + 1}${l.code ? ` (${l.code})` : ''}`;
+        const usedBy = controls.filter((p) => p.sup === l.accountId || p.cus === l.accountId);
+        if (!l.partyId) {
+          if (usedBy.length) {
+            errors.push(`${where} posts to GL account ${l.code} — ${l.name}, the Supplier/Customer GL Account of ${usedBy.map((p) => p.code).join(', ')}: choose the party for this line so its balance is recorded.`);
+          }
+          return;
+        }
+        const p = partyById.get(l.partyId);
+        if (!p) { errors.push(`${where}: its party is not a current account of this company.`); return; }
+        const expected = l.partyRole === 'supplier' ? p.sup : p.cus;
+        if (expected !== l.accountId) {
+          errors.push(`${where}: GL account ${l.code} is not the ${l.partyRole === 'supplier' ? 'Supplier' : 'Customer'} GL Account of ${p.code} — ${p.name}.`);
+        }
+      });
+      if (errors.length) {
+        throw new UnprocessableEntityException({ message: `GL receipt ${h.receiptNo} can't be posted:\n- ${errors.join('\n- ')}`, errors });
+      }
+
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "GL_Receipt" SET "IsLocked" = 1, "LockedAt" = now(), "LockedBy" = ${actor.userId}, "UpdatedAt" = now(), "UpdatedBy" = ${actor.userId}
+        WHERE "RecId" = ${id}`);
+      await this.recalcTotals(tx, id, actor.userId);
+      let entries = 0;
+      for (const l of lines) {
+        if (!l.partyId) continue;
+        await this.partyLedger.insert(tx, {
+          companyId: cid, currentAccountId: l.partyId, role: l.partyRole, glReceiptId: id, glReceiptItemId: l.id, glAccountId: l.accountId,
+          entryDate: h.receiptDate, dueDate: l.termDate, debit: l.debit, credit: l.credit, sourceType: 'gl-voucher', sourceId: id,
+          documentNo: l.documentNo ?? h.documentNo ?? h.receiptNo, explanation: l.explanation, createdBy: actor.userId,
+        });
+        entries++;
+      }
+      return { receiptNo: h.receiptNo as string, debit: tot.debit, credit: tot.credit, entries };
+    });
+    this.record(actor, AUDIT_ACTIONS.POST, 'GLReceipt', id, result.receiptNo, undefined, { posted: true, debit: result.debit, credit: result.credit, partyEntries: result.entries });
+    return this.get(id);
+  }
+
+  /**
+   * REVERSE a posted manual voucher: a new posted voucher dated today with every line's debit and
+   * credit swapped (and its subledger entries mirrored), linked through GL_ReceiptReversal. The
+   * original is kept unchanged. Refused for a voucher generated by a source document (reverse it
+   * there), for a reversal itself, and for a voucher already reversed (also enforced by UNIQUE keys).
+   */
+  async reverse(id: number, actor: GlReceiptActor) {
+    await assertAccountingSchema(this.prisma);
+    const cid = await this.cid();
+    const result = await this.prisma.$transaction(async (tx) => {
+      const [h] = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT h."RecId"::int as id, h."ReceiptNo" as "receiptNo", h."DocumentNo" as "documentNo",
+          COALESCE(h."IsLocked", 0) = 1 as "isLocked", COALESCE(h."IsCancelled", 0) = 1 as "isCancelled"
+        FROM "GL_Receipt" h WHERE h."RecId" = ${id} AND ${this.whereOwn(cid)} FOR UPDATE`);
+      if (!h) throw new NotFoundException('GL receipt not found');
+      if (h.isCancelled || !h.isLocked) throw new ConflictException(`GL receipt ${h.receiptNo} is not posted — only a posted voucher can be reversed (a draft can still be edited or deleted).`);
+      const source = await this.sourceDocument(tx, id);
+      if (source) throw new ConflictException(`GL receipt ${h.receiptNo} was generated by ${source} — reverse it from that document.`);
+      const reversedBy = await this.partyLedger.reversalOf(tx, id);
+      if (reversedBy) throw new ConflictException(`GL receipt ${h.receiptNo} has already been reversed by ${reversedBy.receiptNo}.`);
+      const original = await this.partyLedger.originalOf(tx, id);
+      if (original) throw new ConflictException(`GL receipt ${h.receiptNo} is the reversal of ${original.receiptNo} and can't be reversed again.`);
+      const lines = await this.linesForReversal(tx, id);
+      if (!lines.length) throw new ConflictException(`GL receipt ${h.receiptNo} has no lines to reverse.`);
+      const date = localToday();
+      const rev = await this.insertGenerated(tx, {
+        receiptDate: date, documentNo: h.documentNo ?? h.receiptNo, explanation: `Reversal of GL receipt ${h.receiptNo}`,
+      }, lines.map((l: any) => ({ ...l, debit: String(l.credit), credit: String(l.debit) })), actor.userId);
+      await this.partyLedger.recordReversal(tx, cid, id, rev.id, 'gl-voucher', actor.userId);
+      const entries = await this.partyLedger.mirrorReversal(tx, {
+        companyId: cid, originalGlReceiptId: id, reversalGlReceiptId: rev.id, reversalLineIds: rev.lineIds, sourceType: 'gl-voucher-reversal', entryDate: date, userId: actor.userId,
+      });
+      return { receiptNo: h.receiptNo as string, reversal: { id: rev.id, receiptNo: rev.receiptNo }, entries };
+    });
+    this.record(actor, AUDIT_ACTIONS.CANCEL, 'GLReceipt', id, result.receiptNo, undefined, { reversedBy: result.reversal.receiptNo, partyEntries: result.entries });
+    this.record(actor, AUDIT_ACTIONS.POST, 'GLReceipt', result.reversal.id, result.reversal.receiptNo, undefined, { reverses: result.receiptNo });
+    return { reversal: result.reversal, voucher: await this.get(id) };
+  }
+
+  /**
+   * Party of a DRAFT line (copied to the subledger when the voucher is posted). The line's GL account
+   * must be that party's Supplier GL Account (role supplier) or Customer GL Account (role customer);
+   * when it is both, the role must be given. `currentAccountId: null` clears it.
+   */
+  async setItemParty(receiptId: number, itemId: number, dto: { currentAccountId?: unknown; role?: unknown }, actor: GlReceiptActor) {
+    await assertAccountingSchema(this.prisma);
+    const cid = await this.cid();
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockEditable(tx, receiptId);
+      const item = await this.getItem(tx, receiptId, itemId);
+      const partyId = this.id(dto?.currentAccountId);
+      if (partyId == null) { await this.clearItemParty(tx, itemId); return; }
+      const [p] = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT "RecId"::int as id, "CurrentAccountCode" as code, "CurrentAccountName" as name, "SupplierGLAccountId"::int as sup, "CustomerGLAccountId"::int as cus
+        FROM "FI_Account" WHERE "RecId" = ${partyId} AND "CompanyId" = ${cid} AND COALESCE("IsDeleted", 0) = 0`);
+      if (!p) throw new BadRequestException('Current account not found');
+      const acc = Number(item.accountId);
+      const fits: string[] = [...(p.sup === acc ? ['supplier'] : []), ...(p.cus === acc ? ['customer'] : [])];
+      const asked = dto?.role == null || dto.role === '' ? null : String(dto.role);
+      if (asked !== null && asked !== 'supplier' && asked !== 'customer') throw new BadRequestException('Role must be supplier or customer');
+      if (!fits.length) throw new BadRequestException(`GL account ${item.accountCode} is neither the Supplier nor the Customer GL Account of ${p.code} — ${p.name}.`);
+      const role = asked ?? (fits.length === 1 ? fits[0] : null);
+      if (!role) throw new BadRequestException(`GL account ${item.accountCode} is both the Supplier and the Customer GL Account of ${p.code}: choose supplier or customer.`);
+      if (!fits.includes(role)) throw new BadRequestException(`GL account ${item.accountCode} is not the ${role === 'supplier' ? 'Supplier' : 'Customer'} GL Account of ${p.code}.`);
+      await tx.$executeRaw(Prisma.sql`
+        INSERT INTO "GL_ReceiptItemParty" ("glReceiptItemId", "companyId", "currentAccountId", "role", "createdBy", "updatedBy")
+        VALUES (${itemId}::bigint, ${cid}, ${partyId}, ${role}, ${actor.userId}, ${actor.userId})
+        ON CONFLICT ("glReceiptItemId") DO UPDATE SET "currentAccountId" = EXCLUDED."currentAccountId", "role" = EXCLUDED."role",
+          "updatedAt" = CURRENT_TIMESTAMP, "updatedBy" = EXCLUDED."updatedBy"`);
+    });
+    const [after] = await this.withParties([await this.getItem(this.prisma, receiptId, itemId)]);
+    this.record(actor, AUDIT_ACTIONS.UPDATE, 'GLReceiptItem', itemId, undefined, undefined, { party: after.partyCode, role: after.partyRole }, receiptId);
+    return after;
   }
 
   // ── Audit ───────────────────────────────────────────────────────────────────────────────

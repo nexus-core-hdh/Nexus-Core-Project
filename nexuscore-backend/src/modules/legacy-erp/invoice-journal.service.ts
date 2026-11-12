@@ -5,7 +5,10 @@ import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { getReceiptTypeConfig } from './receipt-types.config';
 import { GlReceiptService, type ItemSourceSnapshot } from './gl-receipt.service';
-import { InvoiceService, invoiceScreenKey } from './invoice.service';
+import { InvoiceService, effectiveLine, invoiceLineJoin, invoiceScreenKey } from './invoice.service';
+import { amountDecimals, localToday } from './amount-precision';
+import { PartyLedgerService } from './party-ledger.service';
+import { assertAccountingSchema } from './accounting-schema';
 
 // Invoice Journal Voucher (JV): the double-entry accounting record of an APPROVED Receipt Invoice,
 // created by an explicit server action (never on save, never as a side effect of approval) into the
@@ -25,11 +28,12 @@ import { InvoiceService, invoiceScreenKey } from './invoice.service';
 //    grid) — the inventory / expense account on a purchase, the revenue account on a sale.
 //  - party (control) account: the invoice Current Account's FI_Account.SupplierGLAccountId
 //    (purchase side) or CustomerGLAccountId (sales side), set on the Current Account card.
-//  - VAT: NO VAT account mapping exists anywhere (FI_TaxIA / GL_Integration are empty and their
-//    TypeNo / ModuleNo codes are undocumented; IM_ReceiptItem.TaxId is never written). An invoice
-//    with any VAT is therefore refused with an explicit message until an accountant-approved VAT
-//    account source is added — the VAT amounts are still computed (computeInvoiceLine) so that only
-//    the account lookup is missing.
+//  - VAT: the company's Input VAT Account (purchase side) or Output VAT Account (sales side) from
+//    GL_VatAccountSetting (gl-vat-account.service.ts), set by an accountant on the Chart of Accounts
+//    screen ("VAT Accounts"). The legacy FI_Tax / FI_TaxIA / GL_Integration tables are empty and
+//    their type codes undocumented, so they are not used. Σ VAT of the lines (computeInvoiceLine)
+//    posts as ONE line on the same side as the item lines (purchase: Dr Input VAT; sale: Cr Output
+//    VAT; a return swaps it), so Σ base + VAT = the party's gross. Not set → the JV is refused.
 //  - Discount / expense / withholding / excise amounts, and foreign-currency lines, are never
 //    calculated by this system's receipt lines; a line carrying any of them is refused (unsupported),
 //    never posted at a guessed value.
@@ -65,14 +69,7 @@ export const INVOICE_JOURNAL_RULES: Readonly<Record<number, InvoiceJournalRule>>
 export const lineSide = (rule: InvoiceJournalRule): 'debit' | 'credit' =>
   (rule.party === 'supplier') !== rule.isReturn ? 'debit' : 'credit';
 
-const DEFAULT_AMOUNT_DECIMALS = 4; // the system's own default Amount precision (Decimal Parameters)
-
-/** Amount precision for posting: General Settings › Decimal Parameters "amount" when configured, else 4. */
-export async function amountDecimals(prisma: PrismaService): Promise<number> {
-  const row = await prisma.screenParameter.findFirst({ where: { screenKey: 'system:decimal-parameters', paramKey: 'amount' } });
-  const n = Number(row?.value);
-  return row && Number.isInteger(n) && n >= 0 && n <= 6 ? n : DEFAULT_AMOUNT_DECIMALS;
-}
+export { amountDecimals };
 
 export interface InvoiceLineInput {
   quantity: unknown; grossQuantity: unknown; unitPrice: unknown; vatRate: unknown; vatIncluded: unknown;
@@ -121,9 +118,32 @@ interface JournalLine {
   accountId: number; costCenterId: number | null; explanation: string | null; manufacturingOrderNo: string | null; documentNo: string | null; debit: string; credit: string;
   /** The item line's source invoice line as posted (GL_ReceiptItemSourceSnapshot; its id also on GL_ReceiptItem.SourceId) — display only; null on the party line. */
   snapshot: ItemSourceSnapshot | null;
+  /** Set on the party (control) line only: the subledger entry written with it. */
+  party?: { currentAccountId: number; role: 'supplier' | 'customer'; dueDate: string | null } | null;
 }
 
 const textOrNull = (v: unknown) => (v === null || v === undefined ? null : String(v));
+
+/** GL_ReceiptItem.Explanation is the legacy UdtExpLong = varchar(100). */
+const LINE_TEXT_MAX = 100;
+/** Shortened visibly ("…" at the end), never cut silently. */
+const shorten = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`);
+/**
+ * An item line's text, "CODE - Item name · line explanation", fitted to the column: the line's own
+ * explanation is kept whole (it is at most 100 characters itself — IM_ReceiptItem / IM_InvoiceLine);
+ * the item part gives way (shortened with "…", or left out when there is no room). The full item
+ * code and name are kept on the JV line's item columns (GL_ReceiptItemSourceSnapshot), so nothing
+ * is lost.
+ */
+export function journalLineText(code: string | null, name: string | null, explanation: string | null): string | null {
+  const item = code && name ? `${code} - ${name}` : code ?? name ?? '';
+  const note = explanation ?? '';
+  if (!note) return item ? shorten(item, LINE_TEXT_MAX) : null;
+  if (!item) return shorten(note, LINE_TEXT_MAX);
+  if (item.length + 3 + note.length <= LINE_TEXT_MAX) return `${item} · ${note}`;
+  const room = LINE_TEXT_MAX - 3 - note.length;
+  return room >= 8 ? `${shorten(item, room)} · ${note}` : shorten(note, LINE_TEXT_MAX);
+}
 /** A receipt line (as read by buildLines, inside the JV transaction) → its posted item details. */
 const snapshotOf = (l: any): ItemSourceSnapshot => ({
   sourceReceiptItemId: Number(l.id), sourceReceiptNo: textOrNull(l.receiptNo),
@@ -135,10 +155,7 @@ const snapshotOf = (l: any): ItemSourceSnapshot => ({
   vatAmount: textOrNull(l.vatAmount), vatBaseAmount: textOrNull(l.vatBaseAmount), netItemTotal: textOrNull(l.netItemTotal),
 });
 
-const today = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
+const today = localToday;
 
 @Injectable()
 export class InvoiceJournalService {
@@ -147,6 +164,7 @@ export class InvoiceJournalService {
     private readonly invoices: InvoiceService,
     private readonly glReceipts: GlReceiptService,
     private readonly audit: AuditService,
+    private readonly partyLedger: PartyLedgerService = new PartyLedgerService(prisma),
   ) {}
 
   private rule(receiptType: number): InvoiceJournalRule {
@@ -168,7 +186,7 @@ export class InvoiceJournalService {
   private async buildLines(tx: Prisma.TransactionClient, invoiceId: number, receiptType: number, rule: InvoiceJournalRule, cid: number) {
     const decimals = await amountDecimals(this.prisma);
     const [inv] = await tx.$queryRaw<any[]>(Prisma.sql`
-      SELECT v."ReceiptNo" as "receiptNo", v."ReceiptDate" as "receiptDateRaw", v."GrandTotal"::text as "grandTotal",
+      SELECT v."ReceiptNo" as "receiptNo", v."ReceiptDate" as "receiptDateRaw", v."GrandTotal"::text as "grandTotal", to_char(v."TermDate", 'YYYY-MM-DD') as "termDate",
         v."CurrentAccountId" as "currentAccountId", a."CurrentAccountCode" as "accountCode", a."CurrentAccountName" as "accountName",
         a."CompanyId" as "accountCompanyId", COALESCE(a."IsDeleted", 0) as "accountDeleted",
         a."SupplierGLAccountId" as "supplierGl", a."CustomerGLAccountId" as "customerGl"
@@ -176,10 +194,12 @@ export class InvoiceJournalService {
       WHERE v."RecId" = ${invoiceId}`);
     const lines = await tx.$queryRaw<any[]>(Prisma.sql`
       SELECT x."ReceiptNo" as "receiptNo", i."RecId"::int as id, i."ItemOrderNo" as "itemOrderNo",
-        i."Quantity"::text as quantity, i."GrossQuantity"::text as "grossQuantity", i."UnitPrice"::text as "unitPrice",
-        i."VatRate"::text as "vatRate", i."VatIncluded" as "vatIncluded", i."ItemTotal"::text as "itemTotal", i."NetItemTotal"::text as "netItemTotal",
-        i."GLAccountId" as "glAccountId", i."CostCenterId" as "costCenterId", i."ManufacturingOrderNo" as "manufacturingOrderNo",
-        i."Explanation" as explanation, i."ForexId" as "forexId", i."WithholdingTypeId" as "withholdingTypeId",
+        -- The invoice's effective line values: its own (IM_InvoiceLine, edited on the invoice) where it
+        -- has them, else the receipt line's (invoice.service.ts effectiveLine).
+        ${effectiveLine('Quantity')}::text as quantity, ${effectiveLine('GrossQuantity')}::text as "grossQuantity", ${effectiveLine('UnitPrice')}::text as "unitPrice",
+        ${effectiveLine('VatRate')}::text as "vatRate", ${effectiveLine('VatIncluded')} as "vatIncluded", ${effectiveLine('ItemTotal')}::text as "itemTotal", ${effectiveLine('NetItemTotal')}::text as "netItemTotal",
+        ${effectiveLine('GLAccountId')} as "glAccountId", i."CostCenterId" as "costCenterId", i."ManufacturingOrderNo" as "manufacturingOrderNo",
+        ${effectiveLine('Explanation')} as explanation, i."ForexId" as "forexId", i."WithholdingTypeId" as "withholdingTypeId",
         (COALESCE(i."DiscountAmount", 0) <> 0 OR COALESCE(i."DiscountsTotal", 0) <> 0 OR COALESCE(i."DistributedDiscount", 0) <> 0) as "hasDiscount",
         (COALESCE(i."ExpenseAmount", 0) <> 0) as "hasExpense",
         (COALESCE(i."WithholdingAmount1", 0) <> 0 OR COALESCE(i."WithholdingAmount2", 0) <> 0) as "hasWithholding",
@@ -195,13 +215,15 @@ export class InvoiceJournalService {
                      JOIN "IM_VariantItem" vi ON vi."RecId" = iv."Variant1Id"
                    WHERE sv."InventoryReceiptItemId" = i."RecId" AND COALESCE(sv."IsDeleted", 0) = 0 LIMIT 1) END as "variant1Name",
         i."DiscountRate"::text as "discountRate", i."DiscountAmount"::text as "discountAmount",
-        i."VatAmount"::text as "vatAmount", i."VatBaseAmount"::text as "vatBaseAmount"
+        -- Stored VAT amount / base are the receipt line's; a line with the invoice's own values has none.
+        CASE WHEN il."id" IS NULL THEN i."VatAmount"::text END as "vatAmount", CASE WHEN il."id" IS NULL THEN i."VatBaseAmount"::text END as "vatBaseAmount"
       FROM "IM_Invoice" v
       JOIN "IM_Receipt" x ON COALESCE(x."IsDeleted", 0) = 0 AND (x."InvoiceId" = v."RecId" OR x."RecId" = v."InventoryReceiptId")
       JOIN "IM_ReceiptItem" i ON i."InventoryReceiptId" = x."RecId" AND COALESCE(i."IsDeleted", 0) = 0
+      ${invoiceLineJoin(Prisma.sql`v."RecId"`)}
       LEFT JOIN "IM_Item" it ON it."RecId" = i."InventoryId"
-      LEFT JOIN "MD_UnitSetItem" su ON su."RecId" = i."UnitId"
-      LEFT JOIN "ColorCard" sc ON sc."id" = i."ColorCardId"
+      LEFT JOIN "MD_UnitSetItem" su ON su."RecId" = ${effectiveLine('UnitId')}
+      LEFT JOIN "ColorCard" sc ON sc."id" = ${effectiveLine('ColorCardId')}
       WHERE v."RecId" = ${invoiceId}
       ORDER BY (x."RecId" = v."InventoryReceiptId") DESC, x."RecId", i."ItemOrderNo", i."RecId"`);
 
@@ -231,7 +253,7 @@ export class InvoiceJournalService {
     const computed = lines.map((l) => ({ l, a: computeInvoiceLine(l, decimals) }));
     let vatLines = 0;
     for (const { l, a } of computed) {
-      if (!l.glAccountId) errors.push(`${where(l)} has no GL Account. Set it on the receipt line.`);
+      if (!l.glAccountId) errors.push(`${where(l)} has no GL Account. Set its Account Code on the invoice (or the receipt line).`);
       if (l.forexId != null) errors.push(`${where(l)} is in a foreign currency — foreign-currency invoices can't be posted (no conversion rule is defined).`);
       if (l.hasDiscount) errors.push(`${where(l)} carries a discount — discounts aren't calculated by Nexus Core, so they can't be posted.`);
       if (l.hasExpense) errors.push(`${where(l)} carries an expense amount — not supported for posting.`);
@@ -245,8 +267,17 @@ export class InvoiceJournalService {
       }
       if (a.vat !== 0) vatLines++;
     }
+    // VAT account: the company's Input (purchase side) / Output (sales side) VAT Account — never guessed.
+    const vatLabel = rule.party === 'supplier' ? 'Input VAT Account' : 'Output VAT Account';
+    const vatUnits = computed.reduce((s, c) => s + c.a.vat, 0);
+    let vatAccountId: number | null = null;
     if (vatLines) {
-      errors.push(`${vatLines} line(s) carry VAT, but Nexus Core has no ${rule.party === 'supplier' ? 'input' : 'output'} VAT account mapping yet — VAT invoices can't be posted until an accountant-approved VAT account is configured.`);
+      const [setting] = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT "inputVatAccountId", "outputVatAccountId" FROM "GL_VatAccountSetting" WHERE "companyId" = ${cid}`);
+      vatAccountId = Number(rule.party === 'supplier' ? setting?.inputVatAccountId : setting?.outputVatAccountId) || null;
+      if (!vatAccountId) {
+        errors.push(`${vatLines} line(s) carry VAT, but this company has no ${vatLabel} set — an accountant must set it in Finance ERP › General Ledger › Chart of Accounts › VAT Accounts.`);
+      }
     }
     const grossUnits = computed.reduce((s, c) => s + c.a.gross, 0);
     // The invoice's stored Grand Total (Σ NetItemTotal at approval) must still match the lines.
@@ -257,17 +288,40 @@ export class InvoiceJournalService {
     if (lines.length && grossUnits === 0) errors.push('The invoice total is zero — there is nothing to post.');
 
     // Every account: an ACTIVE, non-deleted GL_Account of this company.
-    const accountIds = [...new Set([partyAccountId, ...lines.map((l) => Number(l.glAccountId) || null)].filter((x): x is number => !!x))];
+    const accountIds = [...new Set([partyAccountId, vatAccountId, ...lines.map((l) => Number(l.glAccountId) || null)].filter((x): x is number => !!x))];
+    let byId = new Map<number, any>();
     if (accountIds.length) {
       const found = await tx.$queryRaw<any[]>(Prisma.sql`
         SELECT "RecId"::int as id, "AccountCode" as code, "AccountName" as name, COALESCE("InUse", 0) = 1 as active
         FROM "GL_Account" WHERE "RecId" IN (${Prisma.join(accountIds)}) AND "CompanyId" = ${cid} AND COALESCE("IsDeleted", 0) = 0`);
-      const byId = new Map(found.map((r) => [Number(r.id), r]));
+      byId = new Map(found.map((r) => [Number(r.id), r]));
       for (const id of accountIds) {
         const acc = byId.get(id);
-        const role = id === partyAccountId ? `the ${partyLabel}` : 'a line GL Account';
+        const role = id === partyAccountId ? `the ${partyLabel}` : id === vatAccountId ? `the ${vatLabel}` : 'a line GL Account';
         if (!acc) errors.push(`GL account #${id} (${role}) doesn't exist in this company's Chart of Accounts.`);
         else if (!acc.active) errors.push(`GL account ${acc.code} — ${acc.name} (${role}) is inactive. Activate it in the Chart of Accounts or choose another account.`);
+      }
+    }
+    // The party (control) line carries the amount owed by / to the party: Σ base + VAT on the side
+    // opposite the item and VAT lines. If any other POSTED line of this voucher uses the same account,
+    // those amounts cancel inside it and the party balance is wrong (purely arithmetic — no account
+    // type, code or name is interpreted). GL_ReceiptItem has no party / sub-ledger column, so the GL
+    // account's balance is the only place the payable / receivable is kept — it can't be preserved any
+    // other way. Only THIS voucher's side is compared (Supplier GL on purchases and their returns,
+    // Customer GL on sales and their returns): a party that is both supplier and customer, even with
+    // one GL account for both roles, is never refused for that. Which account is right is an
+    // accountant's decision.
+    if (partyAccountId) {
+      const sharing = computed.filter(({ l, a }) => a.base !== 0 && Number(l.glAccountId) === partyAccountId).map(({ l }) => where(l));
+      if (vatUnits !== 0 && vatAccountId === partyAccountId) sharing.push(`the ${vatLabel}`);
+      if (sharing.length) {
+        const acc = byId.get(partyAccountId);
+        const name = acc ? `${acc.code} — ${acc.name}` : `#${partyAccountId}`;
+        const balance = rule.party === 'supplier' ? 'supplier balance (payable)' : 'customer balance (receivable)';
+        errors.push(`${sharing.join(', ')} post${sharing.length === 1 ? 's' : ''} to GL account ${name}, which is also ${inv.accountCode}'s ${partyLabel} on this voucher — `
+          + `the amounts would cancel inside that one account, so the ${balance} wouldn't be recorded. `
+          + `(One GL account for a party's Supplier and Customer roles is fine; the clash is within this voucher.) `
+          + `Accountant decision needed: a different account for ${sharing.length === 1 ? 'that line' : 'those lines'}, or a separate ${partyLabel} on the Current Account card.`);
       }
     }
     // Cost centers carried over from the receipt lines: the company's, not deleted, active.
@@ -293,16 +347,26 @@ export class InvoiceJournalService {
       const amount = text(a.base);
       out.push({
         accountId: Number(l.glAccountId), costCenterId: Number(l.costCenterId) || null,
-        explanation: [l.itemCode && l.itemName ? `${l.itemCode} - ${l.itemName}` : l.itemCode ?? l.itemName, l.explanation].filter(Boolean).join(' · ') || null,
+        explanation: journalLineText(textOrNull(l.itemCode), textOrNull(l.itemName), textOrNull(l.explanation)),
         manufacturingOrderNo: l.manufacturingOrderNo ?? null, documentNo: l.receiptNo, snapshot: snapshotOf(l),
         debit: side === 'debit' ? amount : zero, credit: side === 'credit' ? amount : zero,
       });
     }
+    // One VAT line: Σ VAT on the item lines' side (Dr Input VAT on a purchase, Cr Output VAT on a sale).
+    if (vatUnits !== 0) {
+      const vat = text(vatUnits);
+      out.push({
+        accountId: vatAccountId!, costCenterId: null, explanation: `${rule.party === 'supplier' ? 'Input VAT' : 'Output VAT'} - ${inv.receiptNo}`,
+        manufacturingOrderNo: null, documentNo: inv.receiptNo, snapshot: null,
+        debit: side === 'debit' ? vat : zero, credit: side === 'credit' ? vat : zero,
+      });
+    }
     const party = text(grossUnits);
     out.push({
-      accountId: partyAccountId!, costCenterId: null, explanation: `${inv.accountCode} - ${inv.accountName}`,
+      accountId: partyAccountId!, costCenterId: null, explanation: journalLineText(textOrNull(inv.accountCode), textOrNull(inv.accountName), null),
       manufacturingOrderNo: null, documentNo: inv.receiptNo, snapshot: null,
       debit: side === 'credit' ? party : zero, credit: side === 'debit' ? party : zero,
+      party: { currentAccountId: Number(inv.currentAccountId), role: rule.party, dueDate: inv.termDate ?? null },
     });
     return { lines: out, receiptNo: inv.receiptNo as string, receiptDate: inv.receiptDate as string, total: party };
   }
@@ -316,6 +380,8 @@ export class InvoiceJournalService {
   async createJournal(receiptType: number, invoiceId: number, actor: JournalActor) {
     const rule = this.rule(receiptType);
     const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId;
+    // The party's balance is recorded with the JV (supplier/customer subledger): no JV without it.
+    await assertAccountingSchema(this.prisma);
     const result = await this.prisma.$transaction(async (tx) => {
       const inv = await this.invoices.lockInvoice(tx, invoiceId, receiptType);
       if (inv.glReceiptId) return { created: false as const, glReceiptId: inv.glReceiptId, glReceiptNo: inv.glReceiptNo };
@@ -326,6 +392,15 @@ export class InvoiceJournalService {
         receiptDate: built.receiptDate, documentNo: built.receiptNo,
         explanation: `JV of Invoice [${cfg.receiptType}-${cfg.label}] ${built.receiptNo}`,
       }, built.lines, actor.userId);
+      // Subledger: one entry for the party (control) line, same transaction as the JV.
+      for (const [i, l] of built.lines.entries()) {
+        if (!l.party) continue;
+        await this.partyLedger.insert(tx, {
+          companyId: cid, currentAccountId: l.party.currentAccountId, role: l.party.role, glReceiptId: jv.id, glReceiptItemId: jv.lineIds[i],
+          glAccountId: l.accountId, entryDate: built.receiptDate, dueDate: l.party.dueDate, debit: l.debit, credit: l.credit,
+          sourceType: 'invoice', sourceId: invoiceId, invoiceId, documentNo: built.receiptNo, explanation: `Invoice ${built.receiptNo}`, createdBy: actor.userId,
+        });
+      }
       await tx.$executeRaw(Prisma.sql`UPDATE "IM_Invoice" SET "GLReceiptId" = ${jv.id} WHERE "RecId" = ${invoiceId}`);
       return { created: true as const, glReceiptId: jv.id, glReceiptNo: jv.receiptNo, lines: built.lines, total: built.total, invoiceNo: built.receiptNo };
     }, { timeout: 20000 });
@@ -347,9 +422,13 @@ export class InvoiceJournalService {
    */
   async reverseJournal(receiptType: number, invoiceId: number, actor: JournalActor) {
     this.rule(receiptType);
+    await assertAccountingSchema(this.prisma);
+    const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId;
     const result = await this.prisma.$transaction(async (tx) => {
       const inv = await this.invoices.lockInvoice(tx, invoiceId, receiptType);
       if (!inv.glReceiptId) throw new ConflictException(`Invoice ${inv.receiptNo} has no journal voucher to reverse.`);
+      const already = await this.partyLedger.reversalOf(tx, inv.glReceiptId);
+      if (already) throw new ConflictException(`Journal voucher ${inv.glReceiptNo} has already been reversed by ${already.receiptNo}.`);
       const original = await this.glReceipts.linesForReversal(tx, inv.glReceiptId);
       if (!original.length) throw new ConflictException(`Journal voucher ${inv.glReceiptNo} has no lines to reverse.`);
       const lines: JournalLine[] = original.map((l: any) => ({
@@ -357,10 +436,17 @@ export class InvoiceJournalService {
         manufacturingOrderNo: l.manufacturingOrderNo ?? null, documentNo: l.documentNo ?? null, snapshot: l.snapshot ?? null,
         debit: String(l.credit), credit: String(l.debit),
       }));
+      const date = today();
       const reversal = await this.glReceipts.insertGenerated(tx, {
-        receiptDate: today(), documentNo: inv.receiptNo,
+        receiptDate: date, documentNo: inv.receiptNo,
         explanation: `Reversal of JV ${inv.glReceiptNo} (Invoice ${inv.receiptNo})`,
       }, lines, actor.userId);
+      // Link + mirrored subledger entries (a JV posted before the subledger existed has none to mirror).
+      await this.partyLedger.recordReversal(tx, cid, inv.glReceiptId, reversal.id, 'invoice', actor.userId);
+      await this.partyLedger.mirrorReversal(tx, {
+        companyId: cid, originalGlReceiptId: inv.glReceiptId, reversalGlReceiptId: reversal.id, reversalLineIds: reversal.lineIds,
+        sourceType: 'invoice-reversal', entryDate: date, userId: actor.userId,
+      });
       await tx.$executeRaw(Prisma.sql`UPDATE "IM_Invoice" SET "GLReceiptId" = NULL WHERE "RecId" = ${invoiceId}`);
       return { invoiceNo: inv.receiptNo, reversed: { id: inv.glReceiptId, receiptNo: inv.glReceiptNo }, reversal };
     }, { timeout: 20000 });

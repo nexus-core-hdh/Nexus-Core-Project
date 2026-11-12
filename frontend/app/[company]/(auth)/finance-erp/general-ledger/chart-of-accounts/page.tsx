@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, Pencil, Power, Trash2, Search, FolderTree, MousePointerClick, XCircle, TriangleAlert, RefreshCw, Eye, Filter, Play } from "lucide-react";
+import { Plus, Pencil, Power, Trash2, Search, FolderTree, MousePointerClick, XCircle, TriangleAlert, RefreshCw, Eye, Filter, Play, Percent } from "lucide-react";
 import { RowContextMenu, type RowAction } from "@/components/legacy-erp/row-actions";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -16,6 +16,7 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
 } from "@/components/ui/dialog";
 import { StatusBadge } from "@/components/finance-erp/status-badge";
+import { VatAccountsDialog } from "@/components/finance-erp/vat-accounts-dialog";
 import { FormTextField, FormSelectField } from "@/components/forms/form-field";
 import { cn } from "@/lib/utils";
 import { legacyErpApi } from "@/lib/nexuscore-api";
@@ -44,7 +45,19 @@ interface GlAccount {
   specialCode: string | null;
   accessCode: string | null;
   inUse: boolean;
+  /** Posted vouchers only (gl-balance.service.ts) — exact decimal text; drafts come separately. */
+  debit?: string;
+  credit?: string;
+  balance?: string;
+  side?: "DB" | "CR" | "";
+  draftDebit?: string;
+  draftCredit?: string;
 }
+
+const money = (v: string | undefined) => {
+  const n = Number(v ?? 0);
+  return n === 0 ? "" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+};
 
 type AccountForm = {
   accountCode: string; accountName: string; explanation: string; accountType: string; cdType: string;
@@ -112,6 +125,7 @@ export default function ChartOfAccountsPage() {
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<GlAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [vatOpen, setVatOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -305,6 +319,11 @@ export default function ChartOfAccountsPage() {
         <Button variant="outline" size="sm" className={cn(toolbarButton, "text-destructive hover:text-destructive")} disabled={!selected} onClick={() => selected && setDeleteTarget(selected)}>
           <Trash2 className="h-3.5 w-3.5 mr-1" />Delete
         </Button>
+        {mode !== "lookup" && (
+          <Button variant="outline" size="sm" className={toolbarButton} onClick={() => setVatOpen(true)} title="Input / Output VAT accounts for invoice journal vouchers">
+            <Percent className="h-3.5 w-3.5 mr-1" />VAT Accounts
+          </Button>
+        )}
         <Button variant="ghost" size="sm" className={toolbarButton} onClick={load} disabled={loading} title="Refresh"><RefreshCw className="h-3.5 w-3.5" /></Button>
         {mode === "lookup" && <span className="ml-2 text-xs text-muted-foreground">Double-click an active account, or press Select, to choose it</span>}
       </div>
@@ -429,9 +448,13 @@ export default function ChartOfAccountsPage() {
                               {!acc.inUse && <StatusBadge status="Inactive" className="h-4 px-1 text-[10px]" />}
                             </div>
                           </td>
-                          <td className="border-b border-r px-2 py-[3px]" />
-                          <td className="border-b border-r px-2 py-[3px]" />
-                          <td className="border-b border-r px-2 py-[3px]" />
+                          <td className="border-b border-r px-2 py-[3px] text-right tabular-nums" data-testid="coa-debit">{money(acc.debit)}</td>
+                          <td className="border-b border-r px-2 py-[3px] text-right tabular-nums" data-testid="coa-credit">{money(acc.credit)}</td>
+                          <td className="border-b border-r px-2 py-[3px] text-right tabular-nums" data-testid="coa-balance"
+                            title={Number(acc.draftDebit ?? 0) || Number(acc.draftCredit ?? 0) ? `Unposted drafts (not included): debit ${money(acc.draftDebit) || "0"}, credit ${money(acc.draftCredit) || "0"}` : undefined}>
+                            {money(acc.balance)}{acc.side ? <span className="ml-1 text-[10px] text-muted-foreground">{acc.side}</span> : null}
+                            {(Number(acc.draftDebit ?? 0) || Number(acc.draftCredit ?? 0)) ? <span className="ml-1 text-[10px] text-amber-700 dark:text-amber-400">*</span> : null}
+                          </td>
                           <td className="border-b px-2 py-[3px]" />
                         </tr>
                       </RowContextMenu>
@@ -444,7 +467,7 @@ export default function ChartOfAccountsPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
             <span>{loading ? "Loading…" : `${filtered.length} of ${accounts.length} accounts`}</span>
-            <span>Debit, Credit, Balance and BT are blank: no account balance source is connected to this screen yet.</span>
+            <span data-testid="coa-balance-note">Debit, Credit and Balance: posted vouchers only (Dr/Cr side shown). * = unposted drafts exist (hover for amounts; not included). BT has no defined meaning and stays blank.</span>
           </div>
         </div>
 
@@ -557,6 +580,8 @@ export default function ChartOfAccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <VatAccountsDialog open={vatOpen} onOpenChange={setVatOpen} accounts={accounts} />
     </div>
   );
 }

@@ -57,6 +57,10 @@ const INVOICE_COLUMN_LAYOUT: { storageKey: string; order: ColKey[] } = {
   order: ["type", "code", "name", "explanation", "manufacturingOrderNo", "accountCode", "grossQuantity", "quantity", "unit", "rate", "price", "forex", "forexPrice", "vatIE", "vatPct", "itemAmount", "itemNetTotal"],
 };
 
+// The line values an invoice can change itself (invoice-line.service.ts EDITABLE): the receipt line
+// is never written. Item, Variant1, Work Order and the rest stay the receipt's.
+const INVOICE_EDITABLE_COLUMNS: ColKey[] = ["quantity", "grossQuantity", "unit", "price", "vatIE", "vatPct", "color", "accountCode", "explanation"];
+const INVOICE_LOCKED_COLUMN = "Only Quantity, Gross Quantity, Unit, Price, VAT, Color, Account Code and Explanation can be changed on the invoice — the item and its other details are the receipt's.";
 const emptyForm: Record<string, any> = {
   receiptNo: "", receiptDate: new Date().toISOString().slice(0, 10), documentNo: "",
   currentAccountId: "", currentAccountCode: "", currentAccountName: "",
@@ -136,8 +140,25 @@ export default function InvoicePage() {
   const gridUdfDirty = lineReceipts.some(({ id }) => udfDirtyBy[id]);
   const grids = () => lineReceipts.map(({ id }) => [id, gridRefs.current[id]] as const).filter(([, g]) => !!g) as [number, InventoryReceiptLineGridHandle][];
   const receiptLocked = !!Number(form.receiptApproved);
-  // Lines are the receipt's: locked by an approved invoice or an approved receipt (backend too).
-  const linesReadOnly = readOnly || receiptLocked;
+  // Lines: an unapproved, saved invoice edits its OWN line values (invoice-line.service.ts) — never
+  // the receipt's lines, so the receipt being approved doesn't matter. Locked when the invoice is
+  // approved / has a JV, and until a new invoice is saved (its own values need the invoice).
+  const linesReadOnly = readOnly || !invoiceId;
+  // Shown when a locked line cell is clicked (the grid otherwise gives no feedback).
+  const linesLockedReason = form.glReceiptId
+    ? `Invoice ${form.receiptNo} has journal voucher ${form.glReceiptNo} — reverse the JV and unapprove the invoice to change its lines.`
+    : readOnly ? `Invoice ${form.receiptNo} is approved — unapprove it to change its lines.`
+      : !invoiceId ? "Save the invoice first — then its lines can be changed here." : undefined;
+  // The grid reads / writes the invoice's own line values: lines(...) lays them over the receipt
+  // lines, updateLine(...) stores an edit on the invoice. No add / delete / variant writes.
+  const invoiceLinesApi = useMemo(() => (invoiceId ? {
+    ...receipts,
+    listItems: (receiptId: number) => invoices.lines(invoiceId, receiptId),
+    updateItem: (_receiptId: number, itemId: number, d: any) => invoices.updateLine(invoiceId, itemId, d),
+    createItem: () => Promise.reject(new Error("Lines are added on the receipt.")),
+    removeItem: () => Promise.reject(new Error("Lines are removed on the receipt.")),
+    createItemVariant: undefined, updateItemVariant: undefined, removeItemVariant: undefined,
+  } : receipts), [invoiceId, receipts, invoices]);
   const set = (k: string, v: any) => setForm((p) => ({ ...p, [k]: v }));
   const changed = (keys: readonly string[]) => keys.some((k) => str(form[k]) !== str(lastSavedRef.current[k]));
   const isDirty = !readOnly && (changed([...INVOICE_KEYS, "orderId"]) || gridUdfDirty);
@@ -421,9 +442,10 @@ export default function InvoicePage() {
           To correct it, <span className="font-medium text-foreground">Reverse JV</span> first — a reversing voucher is created and both stay in the ledger.
         </p>
       )}
-      {!isApproved && receiptLocked && (
-        <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground">
-          Receipt {form.inventoryReceiptNo} is approved, so its lines and Order are locked. Unapprove it on the Inventory Receipt screen to change them.
+      {invoiceId && !isApproved && (
+        <p className="rounded-sm border bg-muted/40 px-3 py-1 text-[11.5px] text-muted-foreground" data-testid="invoice-lines-note">
+          Line changes are saved on this invoice only — receipt <span className="font-medium text-foreground">{form.inventoryReceiptNo}</span> keeps its own values.
+          {receiptLocked && <> The receipt is approved, so its Order stays locked.</>}
         </p>
       )}
 
@@ -572,7 +594,8 @@ export default function InvoicePage() {
               {totalsByReceipt[id] && <span data-testid="receipt-lines-summary" className="text-muted-foreground">{totalsByReceipt[id].items} line{totalsByReceipt[id].items === 1 ? "" : "s"} · {fmt(totalsByReceipt[id].grandTotal, "amount")}</span>}
             </div>
           )}
-          <InventoryReceiptLineGrid key={id} ref={(g) => { gridRefs.current[id] = g; }} inventoryReceiptId={id} readOnly={linesReadOnly} api={receipts}
+          <InventoryReceiptLineGrid key={`${invoiceId ?? "new"}-${id}`} ref={(g) => { gridRefs.current[id] = g; }} inventoryReceiptId={id} readOnly={linesReadOnly} readOnlyReason={linesLockedReason} api={invoiceLinesApi as any}
+            editableColumns={invoiceId ? INVOICE_EDITABLE_COLUMNS : undefined} lockedColumnReason={INVOICE_LOCKED_COLUMN}
             onUdfDirtyChange={(d) => setUdfDirtyBy((p) => (p[id] === d ? p : { ...p, [id]: d }))} hideFooter columnLayout={INVOICE_COLUMN_LAYOUT}
             onTotalsChange={(t, sel) => { setTotalsByReceipt((p) => ({ ...p, [id]: t })); setSelectedStock(sel); }} />
         </div>

@@ -6,6 +6,7 @@ import { sanitizeRawRow } from './raw-row.util';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { LegacyMasterLookupService } from './legacy-master-lookup.service';
+import { accountingSchemaReady } from './accounting-schema';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges, enrichDisplayRefs, FkResolver } from '../audit/audit.service';
 
 const TABLE = 'FI_Account';
@@ -160,36 +161,41 @@ export class AccountService {
   }
 
   async list(search?: string, paging: ListPaging | null = null) {
-    // Also returns Debit/Credit/Balance summed from the existing FI_AccountTotal (no new
-    // table) for the account list screen's grid. "Balance Trial (BT)" has no documented
-    // definition anywhere in the migrated schema/procedures (same situation as
-    // CurrentAccountType earlier) — shown as the same Debit-minus-Credit balance until a real
-    // definition is supplied.
+    // Debit / Credit / Balance: the supplier/customer subledger (FI_PartyLedgerEntry, see
+    // party-ledger.service.ts) — posted invoice JVs, posted Financial Receipts and posted party lines
+    // of manual vouchers, reversals included. NOT the legacy FI_AccountTotal (nothing writes it).
+    // A party with no posted entries — or a database without the subledger — returns null amounts
+    // and ledgerStatus 'none' / 'unavailable', which the screen shows as such, never as 0.00.
+    // "BT" has no documented definition anywhere: returned null.
     const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId; // company isolation
     const where = search
       ? Prisma.sql`WHERE a."IsDeleted" = 0 AND a."CompanyId" = ${cid} AND (a."CurrentAccountCode" ILIKE ${`%${search}%`} OR a."CurrentAccountName" ILIKE ${`%${search}%`})`
       : Prisma.sql`WHERE a."IsDeleted" = 0 AND a."CompanyId" = ${cid}`;
-    const debit = Prisma.sql`COALESCE(SUM(t."Debit01"+t."Debit02"+t."Debit03"+t."Debit04"+t."Debit05"+t."Debit06"+t."Debit07"+t."Debit08"+t."Debit09"+t."Debit10"+t."Debit11"+t."Debit12"), 0)::float`;
-    const credit = Prisma.sql`COALESCE(SUM(t."Credit01"+t."Credit02"+t."Credit03"+t."Credit04"+t."Credit05"+t."Credit06"+t."Credit07"+t."Credit08"+t."Credit09"+t."Credit10"+t."Credit11"+t."Credit12"), 0)::float`;
+    const ready = await accountingSchemaReady(this.prisma);
+    const ledgerJoin = ready
+      ? Prisma.sql`LEFT JOIN (
+          SELECT e."currentAccountId", SUM(e."debit") as d, SUM(e."credit") as c, count(*)::int as n
+          FROM "FI_PartyLedgerEntry" e JOIN "GL_Receipt" h ON h."RecId" = e."glReceiptId" AND COALESCE(h."IsDeleted", 0) = 0 AND COALESCE(h."IsCancelled", 0) = 0
+          WHERE e."companyId" = ${cid} GROUP BY e."currentAccountId") pl ON pl."currentAccountId" = a."RecId"`
+      : Prisma.empty;
+    const debit = ready ? Prisma.sql`pl.d` : Prisma.sql`NULL::numeric`;
+    const credit = ready ? Prisma.sql`pl.c` : Prisma.sql`NULL::numeric`;
     return runLegacyList(this.prisma, {
       select: Prisma.sql`a."RecId" as id, a."CurrentAccountCode" as "code", a."CurrentAccountName" as "name",
             a."SpecialCode" as "specialCode",
-            ${debit} as "debit",
-            ${credit} as "credit"`,
-      from: Prisma.sql`FROM "FI_Account" a
-          LEFT JOIN "FI_AccountTotal" t ON t."CurrentAccountId" = a."RecId"
-          ${where}
-          GROUP BY a."RecId", a."CurrentAccountCode", a."CurrentAccountName", a."SpecialCode"`,
+            ${debit}::float8 as "debit", ${credit}::float8 as "credit", (${debit} - ${credit})::float8 as "balance",
+            ${ready ? Prisma.sql`COALESCE(pl.n, 0)` : Prisma.sql`0`}::int as "ledgerEntries"`,
+      from: Prisma.sql`FROM "FI_Account" a ${ledgerJoin} ${where}`,
       countFrom: Prisma.sql`FROM "FI_Account" a ${where}`,
       sortable: {
         code: Prisma.sql`a."CurrentAccountCode"`, name: Prisma.sql`a."CurrentAccountName"`, specialCode: Prisma.sql`a."SpecialCode"`,
-        debit, credit, balance: Prisma.sql`(${debit} - ${credit})`, balanceTrial: Prisma.sql`(${debit} - ${credit})`,
+        debit, credit, balance: Prisma.sql`(${debit} - ${credit})`,
       },
       defaultSortBy: 'code', defaultSortDir: 'asc', tiebreak: Prisma.sql`a."RecId"`, legacyLimit: 100,
     }, paging, (rows) => sanitizeRawRow(rows).map((r: any) => ({
       ...r,
-      balance: r.debit - r.credit,
-      balanceTrial: r.debit - r.credit,
+      balanceTrial: null,
+      ledgerStatus: !ready ? 'unavailable' : r.ledgerEntries > 0 ? 'posted' : 'none',
     })));
   }
 
@@ -301,6 +307,15 @@ export class AccountService {
 
   async remove(id: number, userId: number, currentUserId?: string, companyId?: string) {
     const before = await this.get(id);
+    // Posted subledger history (or a party chosen on a draft voucher line) keeps the account.
+    if (await accountingSchemaReady(this.prisma)) {
+      const [x] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT EXISTS (SELECT 1 FROM "FI_PartyLedgerEntry" WHERE "currentAccountId" = ${id}) as posted,
+               EXISTS (SELECT 1 FROM "GL_ReceiptItemParty" WHERE "currentAccountId" = ${id}) as draft`);
+      if (x.posted || x.draft) {
+        throw new ConflictException(`Current account ${before.currentAccountCode} has ${x.posted ? 'posted supplier/customer ledger entries' : 'draft GL voucher lines'} and cannot be deleted.`);
+      }
+    }
     await this.prisma.$executeRaw`
       UPDATE "FI_Account" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${id}
         AND "CompanyId" = ${(await currentLegacyCompany(this.prisma)).legacyCompanyId}
