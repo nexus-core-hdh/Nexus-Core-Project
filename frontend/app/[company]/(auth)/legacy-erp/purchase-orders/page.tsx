@@ -108,6 +108,15 @@ export default function PurchaseOrderPage() {
 
   const lastSavedRef = useRef<Record<string, any>>(emptyForm);
   const lineGridRef = useRef<PurchaseOrderLineGridHandle>(null);
+  // Company default VAT (VAT Accounts dialog) for new manually entered order lines; none = today's behaviour.
+  const [vatDefaults, setVatDefaults] = useState<{ rate: string | null; mode: 0 | 1 | null } | null>(null);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve().then(() => legacyErpApi.glVatAccounts.get())
+      .then((v: any) => live && setVatDefaults(v?.defaultsAvailable ? { rate: v.defaultVatRate ?? null, mode: v.defaultVatMode ?? null } : null))
+      .catch(() => live && setVatDefaults(null));
+    return () => { live = false; };
+  }, []);
   // User Defined Fields — screen-level (Customized Fields tab, entity "PurchaseOrder") and the
   // line grid's own (logical grid "OrderLine"), both stored by this screen's Save below.
   const udfRef = useRef<CustomizedFieldsHandle>(null);
@@ -528,7 +537,7 @@ export default function PurchaseOrderPage() {
                 {/* Totals now render inside the grid's own footer (thin top border) — no
                     second card wrapping it here, and no separate totals box duplicating the
                     same three numbers below it. */}
-                <PurchaseOrderLineGrid ref={lineGridRef} orderReceiptId={poId} readOnly={readOnly} initialLines={incomingPrefillLines ?? undefined} onUdfDirtyChange={setGridUdfDirty} />
+                <PurchaseOrderLineGrid ref={lineGridRef} orderReceiptId={poId} readOnly={readOnly} initialLines={incomingPrefillLines ?? undefined} onUdfDirtyChange={setGridUdfDirty} vatDefaults={vatDefaults} />
               </div>
             </TabsContent>
 

@@ -4109,6 +4109,10 @@ model GL_VatAccountSetting {
   companyId          Int      @unique
   inputVatAccountId  Int?
   outputVatAccountId Int?
+  // Company default VAT for new manually entered lines (migration 20261115000000_vat_defaults);
+  // null = no default. CHECKs in SQL: rate 0..100, mode 0 = Exclusive / 1 = Inclusive.
+  defaultVatRate     Decimal? @db.Decimal(11, 8)
+  defaultVatMode     Int?     @db.SmallInt
   createdAt          DateTime @default(now())
   createdBy          Int?
   updatedAt          DateTime @default(now())

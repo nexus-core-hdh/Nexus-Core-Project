@@ -14,7 +14,7 @@ import { PrismaService } from '../../src/prisma/prisma.service';
 import { AuditService } from '../../src/modules/audit/audit.service';
 import { LegacyMasterLookupService } from '../../src/modules/legacy-erp/legacy-master-lookup.service';
 import { DeleteDependencyService } from '../../src/modules/legacy-erp/delete-dependency.service';
-import { GlVatAccountController, GlVatAccountService } from '../../src/modules/legacy-erp/gl-vat-account.service';
+import { GlVatAccountController, GlVatAccountService, resetVatDefaultsCache } from '../../src/modules/legacy-erp/gl-vat-account.service';
 import { resolveRequiredPermissions } from '../../src/common/decorators/permissions.decorator';
 import { LegacyCompanyContext } from '../../src/modules/legacy-erp/legacy-company-context.service';
 import { runAsLegacyCompany } from '../../src/modules/legacy-erp/legacy-company-scope';
@@ -98,6 +98,50 @@ describe('VAT accounts setting', () => {
     assert.match(await message(guard.assertDeletable('GL_Account', a)), /VAT account setting/);
     await vat.update({ outputVatAccountId: null }, actor);
     assert.equal(await message(guard.assertDeletable('GL_Account', a)), '');
+  });
+
+  test('company default VAT %: null by default (today\'s behaviour); set / partial / clear; validated; accounts untouched', async () => {
+    resetVatDefaultsCache();
+    const start = await vat.get();
+    assert.equal(start.defaultsAvailable, true, 'staged migration 20261115000000 applied to the test database');
+    const accounts = { i: start.inputVatAccountId, o: start.outputVatAccountId };
+    await vat.update({ defaultVatRate: null, defaultVatMode: null }, actor);
+    assert.deepEqual([(await vat.get()).defaultVatRate, (await vat.get()).defaultVatMode], [null, null], 'nothing imposed');
+    const r = await vat.update({ defaultVatRate: '18', defaultVatMode: 1 }, actor);
+    assert.deepEqual([r.defaultVatRate, r.defaultVatMode, r.inputVatAccountId, r.outputVatAccountId], ['18', 1, accounts.i, accounts.o], 'account mapping unchanged');
+    assert.deepEqual([(await vat.update({ defaultVatMode: 0 }, actor)).defaultVatRate, (await vat.get()).defaultVatMode], ['18', 0], 'only the keys sent change');
+    assert.equal((await vat.update({ defaultVatRate: '5.125' }, actor)).defaultVatRate, '5.125');
+    for (const bad of ['-1', '101', 'abc', '1.123456789', '12%']) {
+      assert.match(await message(vat.update({ defaultVatRate: bad }, actor)), /Default VAT % must be a number from 0 to 100/, bad);
+    }
+    assert.match(await message(vat.update({ defaultVatMode: 2 }, actor)), /Exclusive \(0\) or Inclusive \(1\)/);
+    assert.equal((await vat.get()).defaultVatRate, '5.125', 'refusals change nothing');
+    // Setting an account keeps the defaults, and vice versa.
+    const acc = await glAccount('Input VAT (defaults test)');
+    assert.equal((await vat.update({ inputVatAccountId: acc }, actor)).defaultVatRate, '5.125');
+    assert.equal((await vat.update({ defaultVatRate: null }, actor)).inputVatAccountId, acc);
+    assert.equal((await vat.get()).defaultVatRate, null);
+  });
+
+  test('company default VAT: company B has its own; neither sees or changes the other\'s', async () => {
+    await vat.update({ defaultVatRate: '17', defaultVatMode: 0 }, actor);
+    await runAsLegacyCompany(B, async () => {
+      assert.deepEqual([(await vat.get()).defaultVatRate, (await vat.get()).defaultVatMode], [null, null]);
+      await vat.update({ defaultVatRate: '5', defaultVatMode: 1 }, actor);
+      assert.equal((await vat.get()).defaultVatRate, '5');
+    });
+    assert.deepEqual([(await vat.get()).defaultVatRate, (await vat.get()).defaultVatMode], ['17', 0], 'company 1 unchanged');
+  });
+
+  test('without the staged columns the defaults read as unavailable (no error) and the accounts still work', async () => {
+    resetVatDefaultsCache();
+    const missingColumns = {
+      $queryRaw: (q: any) => (String(q?.sql ?? q?.strings?.join('?') ?? '').includes('information_schema') ? Promise.resolve([{ n: 0 }]) : prisma.$queryRaw(q)),
+    } as any;
+    const r = await vat.get(missingColumns);
+    assert.deepEqual([r.defaultsAvailable, r.defaultVatRate, r.defaultVatMode], [false, null, null]);
+    assert.ok('inputVatAccountId' in r);
+    resetVatDefaultsCache();
   });
 
   test('permissions: reading needs sign-in; changing needs master-data:update (same as the Chart of Accounts)', () => {

@@ -96,6 +96,10 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
         // GL Receipts (journal vouchers) — the real GL_Receipt tables; replaced the former
         // frontend-only "Journal Entries" mock screens.
         { title: "GL Receipts", href: `${BASE}/general-ledger/gl-receipts-list`, icon: BookText },
+        // Bank Receipts — the real FI_BankReceipt tables (all receipt types in one list).
+        { title: "Bank Receipts", href: `${BASE}/general-ledger/bank-receipts-list`, icon: Landmark },
+        // Current Account Receipts — the real FI_Receipt tables (all configured receipt types in one list).
+        { title: "Current Account Receipts", href: `${BASE}/general-ledger/current-account-receipts-list`, icon: Wallet },
         { title: "Ledger / Trial Balance", href: `${BASE}/general-ledger/ledger-trial-balance`, icon: Scale },
         { title: "Bank Reconciliation", href: `${BASE}/general-ledger/bank-reconciliation`, icon: Waves },
         { title: "Cost Centers", href: `${BASE}/general-ledger/cost-centers`, icon: GitBranch },

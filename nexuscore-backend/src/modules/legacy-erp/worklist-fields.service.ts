@@ -15,11 +15,14 @@ import { INVENTORY_CARD_COLUMNS } from './inventory-card.service';
 import { HEADER_COLUMNS as WORK_ORDER_COLUMNS } from './work-order.service';
 import { HEADER_COLUMNS as PACKING_LIST_COLUMNS } from './packing-list.service';
 import { INVOICE_WORKLIST_COLUMNS } from './invoice.service';
+import { BANK_RECEIPT_WORKLIST_COLUMNS } from './bank-receipt.service';
+import { CURRENT_ACCOUNT_RECEIPT_WORKLIST_COLUMNS } from './current-account-receipt.service';
 
 export type WorklistSourceKey =
   | 'purchase-receipt' | 'purchase-receipt-item' | 'yarn-card' | 'fabric-card' | 'current-account' | 'warehouse' | 'financial-receipt'
   | 'trim-card' | 'trim-inventory-card' | 'purchase-order' | 'contract' | 'size-set' | 'unit-set' | 'inventory-card'
-  | 'work-order' | 'subcontract-type' | 'subcontract-receipt' | 'script' | 'packing-list' | 'invoice';
+  | 'work-order' | 'subcontract-type' | 'subcontract-receipt' | 'script' | 'packing-list' | 'invoice'
+  | 'bank-receipt' | 'current-account-receipt';
 
 // Subcontract Type / Subcontract Receipt — the two real columns on MD_SubcontractType/
 // MD_SubcontractReceipt (see legacy-master-lookup.service.ts's TABLES config for the master CRUD
@@ -74,6 +77,10 @@ const SOURCES: WorklistSourceFields[] = [
   // Invoices (all 18 invoice-type lists) — IM_Invoice header columns (invoice.service.ts); list() rows
   // carry every one, so a custom worklist is a client-side projection like Packing List above.
   { source: 'invoice', label: 'Invoice List', fields: INVOICE_WORKLIST_COLUMNS },
+  // Finance › General Ledger › Bank Receipts / Current Account Receipts — header columns their list()
+  // rows carry, so a custom worklist is a client-side projection (like Invoices above).
+  { source: 'bank-receipt', label: 'Bank Receipt List', fields: BANK_RECEIPT_WORKLIST_COLUMNS },
+  { source: 'current-account-receipt', label: 'Current Account Receipt List', fields: CURRENT_ACCOUNT_RECEIPT_WORKLIST_COLUMNS },
   // Joined targets ONLY (see worklist-rows.service.ts's RELATIONSHIPS['purchase-receipt']) — a
   // worklist field with one of these sources resolves the real Name via a LEFT JOIN off the raw
   // SubcontractTypeId/SubcontractReceiptId columns already on IM_Receipt (Standard's own "Add
@@ -114,6 +121,8 @@ const ALLOWED_SOURCES_BY_PRIMARY: Partial<Record<string, WorklistSourceKey[]>> =
   'work-order-list': ['work-order'],
   'packing-list-list': ['packing-list'],
   'receipt-invoice-list': ['invoice'],
+  'bank-receipt-list': ['bank-receipt'],
+  'current-account-receipt-list': ['current-account-receipt'],
   // Purchase Return's "Import Related Receipt" dialog — not itself a *-list screen (it's a
   // selection dialog, not a page with a table-key), so it gets its own explicit primary key
   // rather than reusing "purchase-receipt-list" (which doesn't exist — Purchase Receipt has no
@@ -123,7 +132,7 @@ const ALLOWED_SOURCES_BY_PRIMARY: Partial<Record<string, WorklistSourceKey[]>> =
 };
 
 /** Sources offered only to the screens that name them in ALLOWED_SOURCES_BY_PRIMARY. */
-const SCOPED_ONLY = new Set<WorklistSourceKey>(['invoice']);
+const SCOPED_ONLY = new Set<WorklistSourceKey>(['invoice', 'bank-receipt', 'current-account-receipt']);
 
 @Injectable()
 export class WorklistFieldsService {

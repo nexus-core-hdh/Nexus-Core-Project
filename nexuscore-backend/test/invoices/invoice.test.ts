@@ -23,6 +23,7 @@ import { InvoiceAttachmentsService } from '../../src/modules/legacy-erp/invoice-
 import { RECEIPT_TYPES } from '../../src/modules/legacy-erp/receipt-types.config';
 import { resolveRequiredPermissions } from '../../src/common/decorators/permissions.decorator';
 import { receiptTotals } from '../../../frontend/lib/legacy-erp/receipt-totals';
+import { documentVatTotals } from '../../src/modules/legacy-erp/vat-calc';
 
 let prisma: PrismaService;
 let receipts: InventoryReceiptService;
@@ -167,9 +168,16 @@ describe('linking rules', () => {
     assert.equal((await attachments.content(inv.id, up.id)).buffer.toString(), '%PDF');
   });
 
-  test('the totals shown on screen use the same rule as the stored header totals', () => {
-    const t = receiptTotals([{ quantity: 23, grossQuantity: null, itemTotal: 1173000, netItemTotal: 1384140 }, { quantity: 2, grossQuantity: '', itemTotal: 200, netItemTotal: 200 }]);
-    assert.deepEqual(t, { items: 2, totalQuantity: 25, totalGrossQuantity: 0, subTotal: 1173200, vatTotal: 211140, grandTotal: 1384340 });
+  test('the totals shown on screen use the same rule as the stored header totals (incl. an Inclusive line)', () => {
+    const lines = [
+      { quantity: 23, grossQuantity: null, price: 51000, vatRate: 18, vatIncluded: 0 },
+      { quantity: 2, grossQuantity: '', price: 100, vatRate: '', vatIncluded: 1 },
+      { quantity: 1, grossQuantity: null, price: 118, vatRate: 18, vatIncluded: 1 },
+    ];
+    const t = receiptTotals(lines, 4);
+    assert.deepEqual(t, { items: 3, totalQuantity: 26, totalGrossQuantity: 0, subTotal: 1173300, vatTotal: 211158, grandTotal: 1384458 });
+    const server = documentVatTotals(lines.map((l) => ({ ...l, unitPrice: l.price })), 4);
+    assert.deepEqual([t.subTotal, t.vatTotal, t.grandTotal], [server.subTotal, server.vatAmount, server.grandTotal], 'browser = server');
   });
 
   test('permissions: writes need invoices:*, Approve / Unapprove need approval:approve', () => {

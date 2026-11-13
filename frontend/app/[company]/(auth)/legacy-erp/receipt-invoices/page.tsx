@@ -54,7 +54,7 @@ const TABS = ["General", "Detail", "Export", "Totals", "Attachments"] as const;
 // other receipt-line column stays available through Manage Columns.
 const INVOICE_COLUMN_LAYOUT: { storageKey: string; order: ColKey[] } = {
   storageKey: "invoiceLineGrid",
-  order: ["type", "code", "name", "explanation", "manufacturingOrderNo", "accountCode", "grossQuantity", "quantity", "unit", "rate", "price", "forex", "forexPrice", "vatIE", "vatPct", "itemAmount", "itemNetTotal"],
+  order: ["type", "code", "name", "explanation", "manufacturingOrderNo", "accountCode", "grossQuantity", "quantity", "unit", "rate", "price", "forex", "forexPrice", "vatIE", "vatPct", "vatAmount", "itemAmount", "itemNetTotal"],
 };
 
 // The line values an invoice can change itself (invoice-line.service.ts EDITABLE): the receipt line

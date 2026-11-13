@@ -32,7 +32,9 @@ export type DeleteEntityType =
   | 'GL_Account'
   | 'GL_Receipt'
   | 'GL_ReceiptItem'
-  | 'FI_CostCenter';
+  | 'FI_CostCenter'
+  | 'FI_BankReceipt'
+  | 'FI_BankReceiptItem';
 
 export interface DeleteDependencyCheck {
   label: string;
@@ -70,6 +72,8 @@ const ENTITY_LABELS: Record<DeleteEntityType, string> = {
   GL_Receipt: 'GL Receipt',
   GL_ReceiptItem: 'GL Receipt line',
   FI_CostCenter: 'Cost Center',
+  FI_BankReceipt: 'Bank Receipt',
+  FI_BankReceiptItem: 'Bank Receipt line',
 };
 
 // FI_CostCenter (Cost Centers) — every column with a live FK into FI_CostCenter.RecId, read from
@@ -141,6 +145,17 @@ const costCenterChecks: CheckSpec[] = [
 // these tables carry IsDeleted). A source document (invoice, receipt, voucher, ...) still pointing
 // at the GL receipt blocks deleting it. GL_ReceiptAttachment / GL_ReceiptItem are its own children
 // and are not listed: the GL receipt's remove() soft-deletes its lines with it.
+// FI_BankReceipt (Bank Receipts) — tables with a live FK "BankReceiptId" -> FI_BankReceipt.RecId that
+// carry IsDeleted (pg_constraint); FI_BankTransfer (no IsDeleted) is checked separately in CHECKS.
+export const BANK_RECEIPT_REFERENCES: Array<[label: string, table: string]> = [
+  ['Bank Credit', 'FI_BankCredit'],
+  ['Cheque Receipt', 'FI_ChequeReceipt'],
+  ['Cheque Receipt line', 'FI_ChequeReceiptItem'],
+  ['Debit Payment Plan line', 'FI_DebitPaymentPlanItem'],
+  ['Exim Credit', 'FI_EximCredit'],
+  ['Invoice', 'IM_Invoice'],
+];
+
 export const GL_RECEIPT_REFERENCES: Array<[label: string, table: string]> = [
   ['Bank Credit', 'FI_BankCredit'],
   ['Bank Receipt', 'FI_BankReceipt'],
@@ -404,6 +419,19 @@ const CHECKS: Record<DeleteEntityType, CheckSpec[]> = {
     { label: 'GL Receipt line invoice detail', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "GL_ReceiptItemInv" WHERE "GLReceiptItemId" = ${id} AND "IsDeleted" = 0)` },
   ],
   FI_CostCenter: costCenterChecks,
+  // Every live FK into FI_BankReceipt.RecId (pg_constraint), except its own lines/attachments, which
+  // are deleted with it. FI_BankTransfer has no IsDeleted column, so any row of it blocks.
+  FI_BankReceipt: [
+    ...BANK_RECEIPT_REFERENCES.map(([label, table]): CheckSpec => ({
+      label,
+      existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "BankReceiptId" = ${id} AND "IsDeleted" = 0)`,
+    })),
+    { label: 'Bank Transfer', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_BankTransfer" WHERE "BankReceiptId" = ${id})` },
+  ],
+  // FI_BankReceiptItem's only FK in: FI_BankIntegration.BankReceiptItemId.
+  FI_BankReceiptItem: [
+    { label: 'Bank Integration', existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_BankIntegration" WHERE "BankReceiptItemId" = ${id} AND "IsDeleted" = 0)` },
+  ],
 };
 
 // Lets a generic, config-driven delete path (legacy-master-lookup.service.ts's remove()) find out

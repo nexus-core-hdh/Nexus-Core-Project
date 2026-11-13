@@ -163,6 +163,10 @@ const SOURCE_TABLE: Record<WorklistSourceKey, { table: string; filter?: Prisma.S
   // (like 'inventory-card' / 'inventory-card-list', so no LIST_SCREEN_TABLES entry); listed here
   // only for this Record's completeness.
   'work-order': { table: 'MA_WorkOrder' },
+  // Bank Receipts / Current Account Receipts list field sources — resolved client-side from those screens'
+  // own company-scoped list() rows (no LIST_SCREEN_TABLES entry); listed for this Record's completeness.
+  'bank-receipt': { table: 'FI_BankReceipt' },
+  'current-account-receipt': { table: 'FI_Receipt' },
   'packing-list': { table: 'IM_PackagingList' },
   // Invoice lists' self-source — projected client-side from list() rows (never resolved here).
   invoice: { table: 'IM_Invoice' },

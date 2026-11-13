@@ -32,6 +32,8 @@ import { useMasterLookupField } from "@/hooks/use-master-lookup-field";
 import { RowContextMenu, type RowAction } from "@/components/legacy-erp/row-actions";
 import { GenerateSerialCardsDialog } from "@/components/legacy-erp/generate-serial-cards-dialog";
 import { receiptTotals, type ReceiptTotals } from "@/lib/legacy-erp/receipt-totals";
+import { vatLine, POSTING_DEFAULT_DECIMALS } from "@/lib/legacy-erp/vat";
+import { useDecimalParametersStore } from "@/lib/store/decimal-parameters-store";
 
 // Inventory Receipt detail grid — same click-to-edit spreadsheet interaction model as
 // purchase-order-line-grid.tsx (flush editors, one active cell at a time, no inline "always
@@ -578,6 +580,11 @@ interface Props {
    *  and default order; columns not listed start hidden (still available in Manage Columns).
    *  Omitted (the Inventory Receipt screen), the grid's own layout and "irLineGrid" key are used. */
   columnLayout?: { storageKey: string; order: ColKey[] };
+  /** Company default VAT (GL_VatAccountSetting, VAT Accounts dialog) for NEW MANUALLY ENTERED lines
+   *  only — the blank row(s) the user types into. Never applied to imported / copied / Planning lines
+   *  (they start from emptyLine()) or to saved lines. Passed only by screens whose receipt type takes
+   *  defaults; omitted / null = today's behaviour (Exclusive, no rate). */
+  vatDefaults?: { rate: string | null; mode: 0 | 1 | null } | null;
 }
 
 // A Work Order header (MA_WorkOrder) -> the link a receipt line stores: its CURRENT live line
@@ -644,9 +651,20 @@ export interface InventoryReceiptLineGridHandle {
 }
 
 export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandle, Props>(function InventoryReceiptLineGrid(
-  { inventoryReceiptId, readOnly = false, readOnlyReason, editableColumns, lockedColumnReason, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout },
+  { inventoryReceiptId, readOnly = false, readOnlyReason, editableColumns, lockedColumnReason, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout, vatDefaults },
   ref,
 ) {
+  // A new MANUALLY entered line: the empty line plus the company default VAT, when one is set (see
+  // the vatDefaults prop). Imports keep spreading emptyLine() so they never pick up the default.
+  const vatDefaultsRef = useRef(vatDefaults ?? null);
+  vatDefaultsRef.current = vatDefaults ?? null;
+  const manualLine = useCallback((): LineRow => {
+    const d = vatDefaultsRef.current;
+    const line = emptyLine();
+    return d && (d.rate != null || d.mode != null) ? { ...line, vatIncluded: d.mode === 1 ? 1 : 0, vatRate: d.rate ?? "" } : line;
+  }, []);
+  // Posting precision for the calculated VAT (Decimal Parameters "amount", else 4 — the server's).
+  const amountDecimals = useDecimalParametersStore((s) => s.config.decimals.amount) ?? POSTING_DEFAULT_DECIMALS;
   const router = useRouter();
   const [loading, setLoading] = useState(false);
   const udf = useGridUdf({ grid: "InventoryReceiptLine", parentId: inventoryReceiptId });
@@ -667,7 +685,14 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
   // entry instead of the usual single blank one; ignored once `inventoryReceiptId` is set (an
   // existing receipt's own load effect below replaces `rows` with its real persisted lines
   // regardless).
-  const [rows, setRows] = useState<LineRow[]>(() => (initialLines?.length ? initialLines.map(lineFromPrefill) : [emptyLine()]));
+  const [rows, setRows] = useState<LineRow[]>(() => (initialLines?.length ? initialLines.map(lineFromPrefill) : [manualLine()]));
+  // The company default can load after the starter row exists: give it to blank, unsaved rows whose
+  // VAT nobody has touched yet (never to a saved, imported or already-typed line).
+  useEffect(() => {
+    if (!vatDefaults || (vatDefaults.rate == null && vatDefaults.mode == null) || readOnly || editableColumns) return;
+    setRows((prev) => prev.map((r) => (r.__rowId == null && isBlankLine(r) && r.vatRate === "" && r.vatIncluded === 0 && !r.orderReceiptItemId && !r.purchaseReceiptItemId
+      ? { ...r, vatIncluded: vatDefaults.mode === 1 ? 1 : 0, vatRate: vatDefaults.rate ?? "" } : r)));
+  }, [vatDefaults?.rate, vatDefaults?.mode]); // eslint-disable-line react-hooks/exhaustive-deps
   // Safety net for `initialLines` arriving a render or two AFTER this component's own first mount
   // — see purchase-order-line-grid.tsx's own identical effect for why. Only fires while `rows` is
   // STILL exactly the untouched single blank starter row, and only for a genuinely new/unsaved
@@ -987,7 +1012,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
       // Don't stomp a Planning-row prefill that the lazy useState initializer (or the safety-net
       // effect above) already seeded — this effect always runs once on mount too, and would
       // otherwise immediately reset those real rows back to a blank line.
-      if (!initialLines?.length) setRows([emptyLine()]);
+      if (!initialLines?.length) setRows([manualLine()]);
       return;
     }
     setLoading(true);
@@ -1000,7 +1025,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
       const withColors = await hydrateColors(withUnits);
       const withVariants = await hydrateVariants(withColors);
       if (seq !== loadSeqRef.current) return;
-      setRows(withVariants.length ? withVariants : [emptyLine()]);
+      setRows(withVariants.length ? withVariants : [manualLine()]);
       // Prefetch each distinct item's own valid units so the Unit cell's dropdown is ready the
       // moment a saved line is opened for edit — same prefetch purchase-order-line-grid.tsx's
       // own load() already does.
@@ -1009,7 +1034,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     } catch (e: any) {
       if (seq !== loadSeqRef.current) return;
       toast.error(e.message || "Failed to load purchase receipt lines");
-      setRows([emptyLine()]);
+      setRows([manualLine()]);
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -1155,7 +1180,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
         ...(link ?? {}),
       });
     });
-    setRows((prev) => [...prev.filter((r) => !isBlankLine(r)), ...newRows, emptyLine()]);
+    setRows((prev) => [...prev.filter((r) => !isBlankLine(r)), ...newRows, manualLine()]);
     if (inventoryReceiptId) {
       newRows.forEach((row) => persistRow(row.clientId, row));
     }
@@ -1196,7 +1221,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
         colorCardId: l.colorCardId,
       });
     });
-    setRows((prev) => [...prev.filter((r) => !isBlankLine(r)), ...newRows, emptyLine()]);
+    setRows((prev) => [...prev.filter((r) => !isBlankLine(r)), ...newRows, manualLine()]);
     if (inventoryReceiptId) {
       newRows.forEach((row) => persistRow(row.clientId, row));
     }
@@ -1243,7 +1268,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
       const next = prev
         .filter((r) => !dropIds.has(r.clientId))
         .map((r) => (detachIds.has(r.clientId) ? { ...r, purchaseReceiptItemId: null, sourceReceiptNo: "" } : r));
-      return next.length ? next : [emptyLine()];
+      return next.length ? next : [manualLine()];
     });
     return { removedDrafts: toDrop.length, detachedLines: toDetach.length };
   };
@@ -1256,7 +1281,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     saveUdf: (id: number) => udf.save(id, savedRowIds()),
   }), [rows, inventoryReceiptId, api, udf]);
 
-  const addRow = () => setRows((prev) => [...prev, emptyLine()]);
+  const addRow = () => setRows((prev) => [...prev, manualLine()]);
 
   const removeRow = async (clientId: string) => {
     const row = rows.find((r) => r.clientId === clientId);
@@ -1485,15 +1510,16 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     return {
       totalRecords: realRows.length,
       totalQuantity: realRows.reduce((s, r) => s + num(r.quantity), 0),
-      totalAmount: realRows.reduce((s, r) => s + num(r.netItemTotal ?? 0), 0),
+      // Grand total by the shared VAT rule (per-line rounded), the same figure the invoice stores.
+      totalAmount: receiptTotals(realRows, amountDecimals).grandTotal,
     };
-  }, [rows]);
+  }, [rows, amountDecimals]);
   const stockRow = cursor ? rows.find((r) => r.clientId === cursor.clientId) : undefined;
   const showStock = !!stockRow && stockRow.inventoryId != null;
   // Receipt Invoice screens only (optional prop): totals for their own bottom totals area.
   useEffect(() => {
-    if (onTotalsChange) onTotalsChange(receiptTotals(rows.filter((r) => !isBlankLine(r))), showStock ? { stockOnHand: stockRow!.stockOnHand, unit: stockRow!.unit } : null);
-  }, [rows, stockRow, showStock]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (onTotalsChange) onTotalsChange(receiptTotals(rows.filter((r) => !isBlankLine(r)), amountDecimals), showStock ? { stockOnHand: stockRow!.stockOnHand, unit: stockRow!.unit } : null);
+  }, [rows, stockRow, showStock, amountDecimals]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (loading) return <Skeleton className="h-48 w-full rounded-lg" />;
 
@@ -2072,6 +2098,18 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
                       return (
                         <TableCell key={col.key} className={cellCls(r.clientId, "itemNetTotal", firstBorder)}>
                           <div {...staticCellProps(r, "itemNetTotal", fmt2(r.netItemTotal), "right")} />
+                        </TableCell>
+                      );
+                    }
+
+                    // VAT Amount / VAT Base: calculated, read-only — the line's amount, VAT % and I/E by
+                    // the shared rule (lib/legacy-erp/vat.ts), the same split the server stores and posts.
+                    if (col.key === "vatAmount" || col.key === "vatBase") {
+                      const split = isBlankLine(r) ? null : vatLine({ quantity: r.quantity, grossQuantity: r.grossQuantity, unitPrice: r.price, vatRate: r.vatRate, vatIncluded: r.vatIncluded }, amountDecimals);
+                      const shown = split ? fmtNum(col.key === "vatAmount" ? split.vat : split.base) : "—";
+                      return (
+                        <TableCell key={col.key} className={cellCls(r.clientId, col.key, firstBorder)}>
+                          <div {...staticCellProps(r, col.key, shown, "right", shown === "—")} data-testid={col.key === "vatAmount" ? "line-vat-amount" : undefined} />
                         </TableCell>
                       );
                     }

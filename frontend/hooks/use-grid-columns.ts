@@ -126,6 +126,9 @@ export interface ManageColumnsState<K extends string> {
   dragOverKey: K | null;
   getRowDragProps: (key: K) => HeaderDragProps;
   toggleHidden: (key: K, visible: boolean) => void;
+  /** Moves one column up (-1) or down (+1) in the draft order — the keyboard/button alternative to
+   *  drag-and-drop (Manage Columns' optional Up / Down buttons). */
+  moveColumn: (key: K, delta: -1 | 1) => void;
   resetToDefault: () => void;
   /** Applies the draft immediately to the live grid and writes sessionStorage. */
   saveForSession: () => void;
@@ -409,6 +412,17 @@ export function useGridColumns<K extends string>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requiredColumns.join("|")]);
 
+  const moveColumn = useCallback((key: K, delta: -1 | 1) => {
+    setModalOrder((prev) => {
+      const i = prev.indexOf(key);
+      const j = i + delta;
+      if (i < 0 || j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
+  }, []);
+
   const resetToDefault = useCallback(() => {
     setModalOrder(reorderableDefault);
     setModalHidden(new Set(defaultHidden));
@@ -495,6 +509,7 @@ export function useGridColumns<K extends string>({
       dragOverKey: modalDragOver,
       getRowDragProps,
       toggleHidden,
+      moveColumn,
       resetToDefault,
       saveForSession,
       savePermanently,

@@ -7,6 +7,7 @@ import { getReceiptTypeConfig } from './receipt-types.config';
 import { GlReceiptService, type ItemSourceSnapshot } from './gl-receipt.service';
 import { InvoiceService, effectiveLine, invoiceLineJoin, invoiceScreenKey } from './invoice.service';
 import { amountDecimals, localToday } from './amount-precision';
+import { computeInvoiceLine, num, unitsToText } from './vat-calc';
 import { PartyLedgerService } from './party-ledger.service';
 import { assertAccountingSchema } from './accounting-schema';
 
@@ -71,42 +72,10 @@ export const lineSide = (rule: InvoiceJournalRule): 'debit' | 'credit' =>
 
 export { amountDecimals };
 
-export interface InvoiceLineInput {
-  quantity: unknown; grossQuantity: unknown; unitPrice: unknown; vatRate: unknown; vatIncluded: unknown;
-}
-export interface InvoiceLineAmounts {
-  /** As the receipt grid computes them (inventory-receipt-line-grid.tsx recalc): compared with the stored ItemTotal / NetItemTotal. */
-  itemTotal: number; netItemTotal: number;
-  /** Posting amounts in units of 10^-decimals (integers): base (net of VAT) + vat = gross, exactly. */
-  base: number; vat: number; gross: number;
-}
-const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-const toUnits = (v: number, decimals: number) => Math.round((v + Math.sign(v) * Number.EPSILON) * 10 ** decimals);
-export const unitsToText = (u: number, decimals: number) => (u / 10 ** decimals).toFixed(decimals);
-
-/**
- * Server-side line amounts. Quantity basis = Gross Quantity when > 0, else Quantity (the receipt
- * grid's own rule); item total = quantity × unit price. VAT Exclusive: VAT = item total × rate%,
- * gross = item total + VAT. VAT Inclusive: the price already contains VAT — gross = item total,
- * base = gross × 100 / (100 + rate), VAT = gross − base (the receipt grid stores no VAT for an
- * inclusive line; for posting it is split out). Rounded per line to `decimals` (standard rounding),
- * VAT taken as gross − base on inclusive lines so base + VAT always equals gross.
- */
-export function computeInvoiceLine(l: InvoiceLineInput, decimals: number): InvoiceLineAmounts {
-  const qty = num(l.grossQuantity) > 0 ? num(l.grossQuantity) : num(l.quantity);
-  const itemTotal = qty * num(l.unitPrice);
-  const rate = num(l.vatRate);
-  const inclusive = Number(l.vatIncluded) === 1;
-  const netItemTotal = inclusive ? itemTotal : itemTotal + itemTotal * (rate / 100);
-  if (inclusive) {
-    const gross = toUnits(itemTotal, decimals);
-    const base = rate ? toUnits((itemTotal * 100) / (100 + rate), decimals) : gross;
-    return { itemTotal, netItemTotal, base, vat: gross - base, gross };
-  }
-  const base = toUnits(itemTotal, decimals);
-  const vat = toUnits(itemTotal * (rate / 100), decimals);
-  return { itemTotal, netItemTotal, base, vat, gross: base + vat };
-}
+// The VAT line calculation lives in vat-calc.ts (shared with the invoice header totals and mirrored
+// by the browser in frontend/lib/legacy-erp/vat.ts); re-exported here for existing importers.
+export { computeInvoiceLine, unitsToText } from './vat-calc';
+export type { InvoiceLineInput, InvoiceLineAmounts } from './vat-calc';
 
 /** Stored (browser-computed) vs server-recomputed amount: equal within rounding noise. */
 const sameAmount = (stored: unknown, computed: number, decimals: number) =>

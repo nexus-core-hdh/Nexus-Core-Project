@@ -1198,7 +1198,7 @@ export const legacyErpApi = {
   // GL account that invoice JVs post VAT to. { inputVatAccountId, inputVatAccountCode/Name, output… }.
   glVatAccounts: {
     get: () => api.get(`/legacy-erp/gl-vat-accounts`),
-    update: (d: { inputVatAccountId?: number | null; outputVatAccountId?: number | null }) => api.put(`/legacy-erp/gl-vat-accounts`, d),
+    update: (d: { inputVatAccountId?: number | null; outputVatAccountId?: number | null; defaultVatRate?: string | null; defaultVatMode?: 0 | 1 | null }) => api.put(`/legacy-erp/gl-vat-accounts`, d),
   },
   // GL Receipts — the legacy GL_Receipt / GL_ReceiptItem / GL_ReceiptAttachment tables
   // (gl-receipt.controller.ts). Header Debit/Credit are kept = the sum of the lines by the server.
@@ -1226,6 +1226,72 @@ export const legacyErpApi = {
     uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/gl-receipts/${id}/attachments`, d),
     removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/gl-receipts/${id}/attachments/${attId}`),
     attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/gl-receipts/${id}/attachments/${attId}/content`,
+  },
+  // Bank Receipts (bank-receipt.controller.ts — legacy FI_BankReceipt / FI_BankReceiptItem /
+  // FI_BankReceiptAttachment). No post / approve / reverse.
+  bankReceipts: {
+    list: (search?: string, filters: { receiptType?: number | null; dateFrom?: string; dateTo?: string } = {}, paging?: PageRequest) => {
+      const q = new URLSearchParams();
+      if (search) q.set('search', search);
+      if (filters.receiptType) q.set('receiptType', String(filters.receiptType));
+      if (filters.dateFrom) q.set('dateFrom', filters.dateFrom);
+      if (filters.dateTo) q.set('dateTo', filters.dateTo);
+      const qs = q.toString();
+      return api.get(withPaging(`/legacy-erp/bank-receipts${qs ? `?${qs}` : ''}`, paging));
+    },
+    types: () => api.get(`/legacy-erp/bank-receipts/types`),
+    get: (id: number) => api.get(`/legacy-erp/bank-receipts/${id}`),
+    getByReceiptNo: (receiptType: number, receiptNo: string) => api.get(`/legacy-erp/bank-receipts/by-receipt-no/${receiptType}/${encodeURIComponent(receiptNo)}`),
+    previewNextReceiptNo: (receiptType: number) => api.get(`/legacy-erp/bank-receipts/next-receipt-no?receiptType=${receiptType}`),
+    bankAccounts: (search?: string, id?: number) => {
+      const q = new URLSearchParams();
+      if (search) q.set('search', search);
+      if (id) q.set('id', String(id));
+      const qs = q.toString();
+      return api.get(`/legacy-erp/bank-receipts/bank-accounts${qs ? `?${qs}` : ''}`);
+    },
+    create: (d: Record<string, any>) => api.post('/legacy-erp/bank-receipts', d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-receipts/${id}`, d),
+    delete: (id: number) => api.delete(`/legacy-erp/bank-receipts/${id}`),
+    listItems: (id: number) => api.get(`/legacy-erp/bank-receipts/${id}/items`),
+    createItem: (id: number, d: Record<string, any>) => api.post(`/legacy-erp/bank-receipts/${id}/items`, d),
+    updateItem: (id: number, itemId: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-receipts/${id}/items/${itemId}`, d),
+    removeItem: (id: number, itemId: number) => api.delete(`/legacy-erp/bank-receipts/${id}/items/${itemId}`),
+    listAttachments: (id: number, kind: "document" | "picture") => api.get(`/legacy-erp/bank-receipts/${id}/attachments?kind=${kind}`),
+    uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/bank-receipts/${id}/attachments`, d),
+    removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/bank-receipts/${id}/attachments/${attId}`),
+    attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/bank-receipts/${id}/attachments/${attId}/content`,
+  },
+  // Current Account Receipts (current-account-receipt.controller.ts — legacy FI_Receipt / FI_ReceiptItem /
+  // FI_ReceiptAttachment, every configured receipt type). No post / approve / reverse.
+  currentAccountReceipts: {
+    list: (search?: string, filters: { receiptType?: number | null; dateFrom?: string; dateTo?: string } = {}, paging?: PageRequest) => {
+      const q = new URLSearchParams();
+      if (search) q.set('search', search);
+      if (filters.receiptType) q.set('receiptType', String(filters.receiptType));
+      if (filters.dateFrom) q.set('dateFrom', filters.dateFrom);
+      if (filters.dateTo) q.set('dateTo', filters.dateTo);
+      const qs = q.toString();
+      return api.get(withPaging(`/legacy-erp/current-account-receipts${qs ? `?${qs}` : ''}`, paging));
+    },
+    types: () => api.get(`/legacy-erp/current-account-receipts/types`),
+    get: (id: number) => api.get(`/legacy-erp/current-account-receipts/${id}`),
+    getByReceiptNo: (receiptType: number, receiptNo: string) => api.get(`/legacy-erp/current-account-receipts/by-receipt-no/${receiptType}/${encodeURIComponent(receiptNo)}`),
+    previewNextReceiptNo: (receiptType: number) => api.get(`/legacy-erp/current-account-receipts/next-receipt-no?receiptType=${receiptType}`),
+    paymentCards: () => api.get(`/legacy-erp/current-account-receipts/payment-cards`),
+    /** Posted subledger balance of a current account; { available: false } until the subledger is installed. */
+    accountBalance: (currentAccountId: number) => api.get(`/legacy-erp/current-account-receipts/account-balance/${currentAccountId}`),
+    create: (d: Record<string, any>) => api.post('/legacy-erp/current-account-receipts', d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/current-account-receipts/${id}`, d),
+    delete: (id: number) => api.delete(`/legacy-erp/current-account-receipts/${id}`),
+    listItems: (id: number) => api.get(`/legacy-erp/current-account-receipts/${id}/items`),
+    createItem: (id: number, d: Record<string, any>) => api.post(`/legacy-erp/current-account-receipts/${id}/items`, d),
+    updateItem: (id: number, itemId: number, d: Record<string, any>) => api.put(`/legacy-erp/current-account-receipts/${id}/items/${itemId}`, d),
+    removeItem: (id: number, itemId: number) => api.delete(`/legacy-erp/current-account-receipts/${id}/items/${itemId}`),
+    listAttachments: (id: number, kind: "document" | "picture") => api.get(`/legacy-erp/current-account-receipts/${id}/attachments?kind=${kind}`),
+    uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/current-account-receipts/${id}/attachments`, d),
+    removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/current-account-receipts/${id}/attachments/${attId}`),
+    attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/current-account-receipts/${id}/attachments/${attId}/content`,
   },
   // Read-only accounting views (accounting.controller.ts): GL balances from POSTED vouchers only
   // (gl-balance.service.ts), the supplier/customer ledger (party-ledger.service.ts), reconciliation.

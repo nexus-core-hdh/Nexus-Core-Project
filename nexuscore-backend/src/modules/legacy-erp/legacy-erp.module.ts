@@ -16,6 +16,11 @@ import { AccountingController } from './accounting.controller';
 import { GlReceiptController } from './gl-receipt.controller';
 import { GlReceiptService } from './gl-receipt.service';
 import { GlReceiptAttachmentsService } from './gl-receipt-attachments.service';
+import { BankReceiptController } from './bank-receipt.controller';
+import { BankReceiptService } from './bank-receipt.service';
+import { BankReceiptAttachmentsService } from './bank-receipt-attachments.service';
+import { CurrentAccountReceiptController } from './current-account-receipt.controller';
+import { CurrentAccountReceiptService } from './current-account-receipt.service';
 import { AccountSatellitesService } from './account-satellites.service';
 import { AccountAttachmentsService } from './account-attachments.service';
 import { TrimCardController } from './trim-card.controller';
@@ -128,6 +133,8 @@ import { AuditModule } from '../audit/audit.module';
     GlVatAccountController,
     AccountingController,
     GlReceiptController,
+    BankReceiptController,
+    CurrentAccountReceiptController,
     TrimCardController,
     PackingListController,
     InvoiceController,
@@ -177,6 +184,9 @@ import { AuditModule } from '../audit/audit.module';
     AccountingReconciliationService,
     GlReceiptService,
     GlReceiptAttachmentsService,
+    BankReceiptService,
+    BankReceiptAttachmentsService,
+    CurrentAccountReceiptService,
     AccountSatellitesService,
     AccountAttachmentsService,
     TrimCardService,

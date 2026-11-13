@@ -24,6 +24,9 @@ import { InvoiceController } from '../../src/modules/legacy-erp/invoice.controll
 import { GlReceiptService } from '../../src/modules/legacy-erp/gl-receipt.service';
 import { computeInvoiceLine, INVOICE_JOURNAL_RULES, InvoiceJournalService } from '../../src/modules/legacy-erp/invoice-journal.service';
 import { RECEIPT_TYPES } from '../../src/modules/legacy-erp/receipt-types.config';
+import { documentVatTotals } from '../../src/modules/legacy-erp/vat-calc';
+import { vatLine as browserVatLine } from '../../../frontend/lib/legacy-erp/vat';
+import { InvoiceLineService } from '../../src/modules/legacy-erp/invoice-line.service';
 import { resolveRequiredPermissions } from '../../src/common/decorators/permissions.decorator';
 import { LegacyCompanyContext } from '../../src/modules/legacy-erp/legacy-company-context.service';
 import { runAsLegacyCompany } from '../../src/modules/legacy-erp/legacy-company-scope';
@@ -646,6 +649,95 @@ describe('long texts: GL line Explanation is varchar(100) (legacy UdtExpLong)', 
           { accountId: acc.payable, costCenterId: null, explanation: 'Y'.repeat(101), manufacturingOrderNo: null, documentNo: null, debit: '0', credit: '1' }], USER)),
       (e: any) => /Document No is 51 characters — at most 50/.test(e.message) && /Line 2 Explanation is 101 characters — at most 100/.test(e.message),
     );
+  });
+});
+
+describe('VAT calculation (vat-calc.ts) and invoice header totals', () => {
+  const line = (q: number, p: number, rate: number | null, inclusive: 0 | 1, gross: number | null = null) =>
+    computeInvoiceLine({ quantity: q, grossQuantity: gross, unitPrice: p, vatRate: rate, vatIncluded: inclusive }, 4);
+  const amounts = (a: { base: number; vat: number; gross: number }) => [a.base / 1e4, a.vat / 1e4, a.gross / 1e4];
+
+  test('Exclusive and Inclusive at 18% and 5%; zero and blank rate; gross quantity; base + VAT = gross', () => {
+    assert.deepEqual(amounts(line(10, 100, 18, 0)), [1000, 180, 1180], 'exclusive 18%');
+    assert.deepEqual(amounts(line(10, 100, 5, 0)), [1000, 50, 1050], 'exclusive 5%');
+    assert.deepEqual(amounts(line(1, 1180, 18, 1)), [1000, 180, 1180], 'inclusive 18%: VAT = gross × 18/118');
+    assert.deepEqual(amounts(line(1, 105, 5, 1)), [100, 5, 105], 'inclusive 5%');
+    assert.deepEqual(amounts(line(3, 33.33, 0, 0)), [99.99, 0, 99.99], 'zero rate');
+    assert.deepEqual(amounts(line(3, 33.33, null, 1)), [99.99, 0, 99.99], 'blank rate, inclusive: no VAT');
+    assert.deepEqual(amounts(line(2, 10, 18, 0, 3)), [30, 5.4, 35.4], 'gross quantity drives the amount');
+    // Rounding: per line, half-up at the Amount precision; inclusive VAT rounded first, base = gross − VAT.
+    const r = line(1, 99.99, 18, 1); // 99.99 × 18 / 118 = 15.25271…
+    assert.deepEqual(amounts(r), [84.7373, 15.2527, 99.99]);
+    assert.equal(r.base + r.vat, r.gross);
+    const t = computeInvoiceLine({ quantity: 1, grossQuantity: null, unitPrice: 0.01, vatRate: 18, vatIncluded: 0 }, 2);
+    assert.deepEqual([t.base, t.vat, t.gross], [1, 0, 1], '2 decimals: 0.0018 VAT rounds to 0.00');
+  });
+
+  test('exact-halfway rounding: half-up per line; Inclusive rounds VAT first; server = browser (lib/legacy-erp/vat.ts)', () => {
+    const cases: Array<[number, number, 0 | 1, number, [number, number, number]]> = [
+      [0.75, 100, 1, 2, [0.37, 0.38, 0.75]], // VAT 0.375 → 0.38
+      [3, 100, 1, 0, [1, 2, 3]],               // VAT 1.5 → 2
+      [0.5, 25, 0, 2, [0.5, 0.13, 0.63]],      // VAT 0.125 → 0.13
+    ];
+    for (const [amount, rate, inclusive, decimals, expected] of cases) {
+      const s = computeInvoiceLine({ quantity: 1, grossQuantity: null, unitPrice: amount, vatRate: rate, vatIncluded: inclusive }, decimals);
+      const f = 10 ** decimals;
+      assert.deepEqual([s.base / f, s.vat / f, s.gross / f], expected, `server ${amount} @ ${rate}% ${inclusive ? 'I' : 'E'} / ${decimals}dp`);
+      const b = browserVatLine({ quantity: 1, grossQuantity: null, unitPrice: amount, vatRate: rate, vatIncluded: inclusive }, decimals);
+      assert.deepEqual([b.base, b.vat, b.gross], expected, 'browser gives the same');
+    }
+  });
+
+  test('document totals = Σ per-line rounded base / VAT / gross over mixed rates and modes (never Grand − Subtotal)', () => {
+    const d = documentVatTotals([
+      { quantity: 1, grossQuantity: null, unitPrice: 118, vatRate: 18, vatIncluded: 1 },
+      { quantity: 2, grossQuantity: null, unitPrice: 100, vatRate: 5, vatIncluded: 0 },
+      { quantity: 1, grossQuantity: null, unitPrice: 50, vatRate: 0, vatIncluded: 0 },
+    ], 4);
+    assert.deepEqual([d.subTotal, d.vatAmount, d.grandTotal], [350, 28, 378]);
+  });
+
+  test('an Inclusive invoice\'s stored header splits base and VAT and agrees with its JV; mixed rates too', async () => {
+    await setVat(acc.inputVat, acc.outputVat);
+    try {
+      const inv = await approvedInvoice(2, [
+        { qty: 1, price: 118, vatRate: 18, vatIncluded: 1, account: acc.inventory },
+        { qty: 2, price: 100, vatRate: 5, account: acc.expense },
+      ]);
+      const h = await row(Prisma.sql`SELECT "SubTotal"::float8 s, "VatAmount"::float8 v, "GrandTotal"::float8 g FROM "IM_Invoice" WHERE "RecId" = ${inv.id}`);
+      assert.deepEqual([h.s, h.v, h.g], [300, 28, 328], 'not VAT 10 / Subtotal 318 as before');
+      const j: any = await journals.createJournal(2, inv.id, actor);
+      const lines = await jvLines(j.glReceiptId);
+      assert.equal(lines.find((l) => l.a === acc.inputVat).d, 28, 'JV VAT = header VAT');
+      assert.equal(lines.find((l) => l.a === acc.payable).c, 328, 'JV party = header grand total');
+    } finally {
+      await prisma.$executeRaw(Prisma.sql`DELETE FROM "GL_VatAccountSetting" WHERE "companyId" = 1`);
+    }
+  });
+
+  test('invoice line override (rate / mode) recomputes the line and the header; inheritance from the receipt line otherwise', async () => {
+    const lineSvc = new InvoiceLineService(prisma, invoices, receipts, new LegacyMasterLookupService(prisma, new DeleteDependencyService(prisma)), new AuditService(prisma));
+    const rid = await receipt(2, [{ qty: 10, price: 100, vatRate: 18, account: acc.inventory }]);
+    const created: any = await invoices.create(2, { inventoryReceiptId: rid, receiptDate: '2026-08-21' }, USER, user);
+    const inv = Number(created.id);
+    const lineId = (await row(Prisma.sql`SELECT "RecId"::int as id FROM "IM_ReceiptItem" WHERE "InventoryReceiptId" = ${rid}`)).id;
+    let h = await row(Prisma.sql`SELECT "SubTotal"::float8 s, "VatAmount"::float8 v, "GrandTotal"::float8 g FROM "IM_Invoice" WHERE "RecId" = ${inv}`);
+    assert.deepEqual([h.s, h.v, h.g], [1000, 180, 1180], 'inherited from the receipt line');
+    await lineSvc.updateLine(2, inv, lineId, { vatRate: 5, vatIncluded: 1 }, actor);
+    h = await row(Prisma.sql`SELECT "SubTotal"::float8 s, "VatAmount"::float8 v, "GrandTotal"::float8 g FROM "IM_Invoice" WHERE "RecId" = ${inv}`);
+    assert.deepEqual([h.s, h.v, h.g], [952.381, 47.619, 1000], 'override: inclusive 5% on 1000');
+    const rl = await row(Prisma.sql`SELECT "VatRate"::float8 r, "VatIncluded"::int i FROM "IM_ReceiptItem" WHERE "RecId" = ${lineId}`);
+    assert.deepEqual([rl.r, rl.i], [18, 0], 'the receipt line keeps its own VAT');
+  });
+
+  test('a saved / approved invoice\'s stored totals are never rewritten by reading it', async () => {
+    const inv = await approvedInvoice(2, [{ qty: 1, price: 118, vatRate: 18, vatIncluded: 1, account: acc.inventory }]);
+    // Simulate a historical invoice stored under the old rule (VAT 0, Subtotal 118).
+    await prisma.$executeRaw(Prisma.sql`UPDATE "IM_Invoice" SET "SubTotal" = 118, "VatAmount" = 0 WHERE "RecId" = ${inv.id}`);
+    const got: any = await invoices.get(inv.id, 2);
+    assert.deepEqual([Number(got.subTotal), Number(got.vatAmount), Number(got.grandTotal)], [118, 0, 118]);
+    const stored = await row(Prisma.sql`SELECT "SubTotal"::float8 s, "VatAmount"::float8 v FROM "IM_Invoice" WHERE "RecId" = ${inv.id}`);
+    assert.deepEqual([stored.s, stored.v], [118, 0], 'unchanged in the database');
   });
 });
 

@@ -37,6 +37,8 @@
     "test:receipt-line-gl-browser": "node --test scripts/receipt-line-gl.browser.test.mjs",
     "test:packing-lists-list-browser": "node --test scripts/packing-lists-list.browser.test.mjs",
     "test:gl-receipt-browser": "node --test scripts/gl-receipt.browser.test.mjs",
+    "test:bank-receipt-browser": "node --test scripts/bank-receipt.browser.test.mjs",
+    "test:ca-receipt-browser": "node --test scripts/ca-receipt.browser.test.mjs",
     "test:cost-centers-browser": "node --test scripts/cost-centers.browser.test.mjs",
     "test:invoice-browser":"node --test scripts/invoice.browser.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
@@ -44,7 +46,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "workspace:registry": "node scripts/generate-workspace-registry.mjs"
+    "workspace:registry": "node scripts/generate-workspace-registry.mjs",
+    "test:receipt-vat-defaults-browser": "node --test scripts/receipt-vat-defaults.browser.test.mjs",
+    "test:po-vat-browser": "node --test scripts/po-vat.browser.test.mjs",
+    "test:vat-rules": "node --test scripts/vat-rules.test.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

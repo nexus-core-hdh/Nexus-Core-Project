@@ -7,7 +7,7 @@
 // Column Manager modal (the most complete existing UX in the app) so every grid gets
 // the identical dialog instead of re-implementing it per screen.
 
-import { GripVertical, Lock, Search } from "lucide-react";
+import { ChevronDown, ChevronUp, GripVertical, Lock, Search } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -31,6 +31,8 @@ export interface ManageColumnsModalProps<K extends string> {
   requiredColumns?: K[];
   title?: string;
   description?: string;
+  /** Adds Up / Down buttons to each reorderable row (as well as drag-and-drop). Off by default. */
+  showMoveButtons?: boolean;
 }
 
 export function ManageColumnsModal<K extends string>({
@@ -40,6 +42,7 @@ export function ManageColumnsModal<K extends string>({
   requiredColumns = [],
   title = "Column Manager",
   description = "Show, hide and reorder columns.",
+  showMoveButtons = false,
 }: ManageColumnsModalProps<K>) {
   const columnByKey = new Map(columns.map((c) => [c.key, c]));
 
@@ -119,6 +122,18 @@ export function ManageColumnsModal<K extends string>({
                   <GripVertical className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
                 </span>
                 <span className="flex-1 text-[13px] font-medium">{col.label}</span>
+                {showMoveButtons && !state.search.trim() && (
+                  <span className="flex shrink-0 items-center gap-0.5">
+                    <Button type="button" variant="ghost" size="icon" className="h-6 w-6" aria-label={`Move ${col.label} up`}
+                      disabled={state.orderFiltered.indexOf(key) === 0} onClick={() => state.moveColumn(key, -1)}>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button type="button" variant="ghost" size="icon" className="h-6 w-6" aria-label={`Move ${col.label} down`}
+                      disabled={state.orderFiltered.indexOf(key) === state.orderFiltered.length - 1} onClick={() => state.moveColumn(key, 1)}>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </Button>
+                  </span>
+                )}
                 {required && (
                   <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                     Required

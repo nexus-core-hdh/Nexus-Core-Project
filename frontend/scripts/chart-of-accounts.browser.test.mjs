@@ -54,13 +54,16 @@ const STUBS = {
       },
       // VAT accounts (gl-vat-account.service.ts): window.__vatFail refuses a save with that message.
       glVatAccounts: {
-        get: () => { log(["vat.get"]); return out(db().vat || { inputVatAccountId: null, outputVatAccountId: null }); },
+        // window.__vatDefaultsAvailable mimics a database with the default-VAT columns (staged migration).
+        get: () => { log(["vat.get"]); return out({ ...(db().vat || { inputVatAccountId: null, outputVatAccountId: null, defaultVatRate: null, defaultVatMode: null }), defaultsAvailable: !!window.__vatDefaultsAvailable }); },
         update: (d) => {
           log(["vat.update", d]);
           if (window.__vatFail) return Promise.reject(new Error(window.__vatFail));
           const a = (id) => db().accounts.find((x) => x.id === id);
+          const prev = db().vat || {};
           db().vat = { inputVatAccountId: d.inputVatAccountId, inputVatAccountCode: a(d.inputVatAccountId)?.accountCode ?? null, inputVatAccountName: a(d.inputVatAccountId)?.accountName ?? null,
-            outputVatAccountId: d.outputVatAccountId, outputVatAccountCode: a(d.outputVatAccountId)?.accountCode ?? null, outputVatAccountName: a(d.outputVatAccountId)?.accountName ?? null };
+            outputVatAccountId: d.outputVatAccountId, outputVatAccountCode: a(d.outputVatAccountId)?.accountCode ?? null, outputVatAccountName: a(d.outputVatAccountId)?.accountName ?? null,
+            defaultVatRate: "defaultVatRate" in d ? d.defaultVatRate : prev.defaultVatRate ?? null, defaultVatMode: "defaultVatMode" in d ? d.defaultVatMode : prev.defaultVatMode ?? null };
           return out(db().vat);
         },
       },
@@ -282,6 +285,49 @@ describe("Chart of Accounts in a real browser", { skip: browser ? false : "no Ch
     await page.evaluate(`window.__vatFail = null`);
     await reset({ mode: "lookup", requestId: "req-v" });
     assert.equal(await page.evaluate(`!!(${toolbar("VAT Accounts")})`), false, "not in selection mode");
+  });
+
+  it("VAT Accounts: default VAT % and mode — shown, saved (accounts kept), cleared to blank (null); unavailable without the columns", async () => {
+    const dlg = `[data-testid=vat-accounts-dialog]`;
+    const set = (sel, value, tag) => page.evaluate(`(() => { const e = document.querySelector('${dlg} ${sel}'); const s = Object.getOwnPropertyDescriptor(${tag}.prototype, 'value').set; s.call(e, '${value}'); e.dispatchEvent(new Event('${tag === "HTMLInputElement" ? "input" : "change"}', { bubbles: true })); })()`);
+    const save = async () => {
+      await page.evaluate(`window.__calls = []`);
+      await page.click(`[...document.querySelectorAll('${dlg} button')].find((b) => b.textContent.trim() === 'Save')`);
+      await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'vat.update') && !document.querySelector('${dlg}')`, { label: "saved and closed" })
+        .catch(async (e) => { throw new Error(`${e.message} — calls ${JSON.stringify(await page.evaluate(`window.__calls`))}, toasts ${JSON.stringify(await page.evaluate(`window.__toasts`))}, open ${await page.evaluate(`!!document.querySelector('${dlg}')`)}`); });
+      return (await page.evaluate(`window.__calls`)).find((c) => c[0] === "vat.update")[1];
+    };
+    // Without the columns: a notice, no default fields, nothing default-related sent.
+    await reset();
+    await page.evaluate(`window.__vatDefaultsAvailable = false; window.__db.vat = { inputVatAccountId: 6, outputVatAccountId: 8 }; window.__vatFail = null`);
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`!!document.querySelector('${dlg} [data-testid=default-vat-unavailable]') && document.querySelector('${dlg} select[aria-label="Input VAT Account"]:not([disabled])')?.value === '6'`, { label: "unavailable notice, loaded" });
+    assert.equal(await page.evaluate(`!!document.querySelector('${dlg} [data-testid=default-vat-rate]:disabled')`), true, "field visible but disabled");
+    assert.deepEqual(await save(), { inputVatAccountId: 6, outputVatAccountId: 8 });
+    // With the columns: set 18 / Inclusive — accounts unchanged; reopen shows them; blank both → null.
+    await page.evaluate(`window.__vatDefaultsAvailable = true`);
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`!!document.querySelector('${dlg} [data-testid=default-vat-rate]:not([disabled])')`, { label: "default fields" });
+    assert.deepEqual(await page.evaluate(`[document.querySelector('${dlg} [data-testid=default-vat-rate]').value, document.querySelector('${dlg} [data-testid=default-vat-mode]').value]`), ["", ""], "blank = no default");
+    await set("[data-testid=default-vat-rate]", "18", "HTMLInputElement");
+    await set("[data-testid=default-vat-mode]", "1", "HTMLSelectElement");
+    assert.deepEqual(await save(), { inputVatAccountId: 6, outputVatAccountId: 8, defaultVatRate: "18", defaultVatMode: 1 });
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`document.querySelector('${dlg} [data-testid=default-vat-rate]')?.value === '18' && document.querySelector('${dlg} [data-testid=default-vat-mode]')?.value === '1'`, { label: "saved defaults shown" });
+    // An invalid rate is refused in the dialog (nothing sent).
+    await set("[data-testid=default-vat-rate]", "120", "HTMLInputElement");
+    await page.evaluate(`window.__calls = []; window.__toasts = []`);
+    await page.click(`[...document.querySelectorAll('${dlg} button')].find((b) => b.textContent.trim() === 'Save')`);
+    await page.waitFor(`(window.__toasts || []).some((t) => t[0] === 'error')`, { label: "invalid refused" });
+    assert.deepEqual(await page.evaluate(`(window.__calls || []).filter((c) => c[0] === 'vat.update')`), []);
+    // Clear default VAT empties both fields; Save stores null for both (accounts kept).
+    await page.click(`document.querySelector('${dlg} [data-testid=default-vat-clear]')`);
+    await page.waitFor(`document.querySelector('${dlg} [data-testid=default-vat-rate]').value === '' && document.querySelector('${dlg} [data-testid=default-vat-mode]').value === ''`, { label: "cleared" });
+    assert.deepEqual(await save(), { inputVatAccountId: 6, outputVatAccountId: 8, defaultVatRate: null, defaultVatMode: null });
+    await page.click(toolbar("VAT Accounts"));
+    await page.waitFor(`!!document.querySelector('${dlg} [data-testid=default-vat-clear]:disabled')`, { label: "reloaded blank: nothing to clear" });
+    await page.click(`[...document.querySelectorAll('${dlg} button')].find((b) => b.textContent.trim() === 'Cancel')`);
+    await page.evaluate(`window.__vatDefaultsAvailable = false; window.__db.vat = null`);
   });
 
   it("optional screenshot", { skip: process.env.COA_SCREENSHOT ? false : "set COA_SCREENSHOT to save one" }, async () => {

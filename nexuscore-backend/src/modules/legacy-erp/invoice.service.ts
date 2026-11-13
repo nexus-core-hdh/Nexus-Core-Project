@@ -8,6 +8,8 @@ import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { nextLegacySeqCode, previewLegacySeqCode } from './legacy-code-sequence.util';
 import { getReceiptTypeConfig, invoiceSourceReceiptTypes } from './receipt-types.config';
 import { assertSameCompany, currentLegacyCompany } from './legacy-company-scope';
+import { documentVatTotals } from './vat-calc';
+import { amountDecimals } from './amount-precision';
 
 // Invoice — the legacy IM_Invoice table (168 columns, already in the migrated schema, 0 rows and no
 // previous reader/writer: this is its first). The legacy design, verified against the live schema:
@@ -176,7 +178,14 @@ export class InvoiceService {
         FROM "IM_ReceiptItem" i ${invoiceLineJoin(invoiceId)} WHERE i."InventoryReceiptId" = x."RecId" AND COALESCE(i."IsDeleted", 0) = 0) li
       WHERE v."RecId" = ${invoiceId}
       ORDER BY (x."RecId" = v."InventoryReceiptId") DESC, x."RecId"`);
-    return rows.map(sanitizeRawRow);
+    // Per-receipt Subtotal / VAT / Grand Total by the same per-line rule as the invoice header.
+    const ids = rows.map((r) => Number(r.id));
+    const lines = ids.length ? await this.effectiveVatLines(ids, client, invoiceId) : [];
+    const decimals = await amountDecimals(this.prisma);
+    return rows.map((r) => {
+      const t = documentVatTotals(lines.filter((l) => l.receiptId === Number(r.id)), decimals);
+      return { ...sanitizeRawRow(r), subTotal: t.subTotal, vatTotal: t.vatAmount, grandTotal: t.grandTotal };
+    });
   }
 
   previewNextCode(receiptType: number) {
@@ -344,11 +353,22 @@ export class InvoiceService {
    *  line values where it has them, IM_InvoiceLine). No invoiceId (a new invoice): the receipts'. */
   async totalsFor(receiptIds: number[], client: Prisma.TransactionClient | PrismaService = this.prisma, invoiceId: number | null = null) {
     if (!receiptIds.length) return { subTotal: 0, vatAmount: 0, grandTotal: 0, lines: 0 };
-    const [t] = await client.$queryRaw<any[]>(Prisma.sql`
-      SELECT COALESCE(SUM(${effectiveLine('ItemTotal')}), 0)::float AS sub, COALESCE(SUM(${effectiveLine('NetItemTotal')}), 0)::float AS grand, count(*)::int AS lines
+    // Subtotal = Σ line base, VAT = Σ line VAT, Grand Total = Σ line gross — each line split and
+    // rounded by the shared rule (vat-calc.ts, the one the Journal Voucher posts with). VAT is never
+    // inferred as Grand − Subtotal: for an Inclusive line ItemTotal already contains the VAT.
+    // Called only when an UNAPPROVED invoice is created / saved / approved or its line edited, so an
+    // approved or journalled invoice's stored totals are never rewritten.
+    const lines = await this.effectiveVatLines(receiptIds, client, invoiceId);
+    return documentVatTotals(lines, await amountDecimals(this.prisma));
+  }
+
+  /** Each live line of the receipts, as `invoiceId` sees it (its own values where it has them). */
+  private effectiveVatLines(receiptIds: number[], client: Prisma.TransactionClient | PrismaService, invoiceId: number | null) {
+    return client.$queryRaw<any[]>(Prisma.sql`
+      SELECT i."InventoryReceiptId"::int as "receiptId", ${effectiveLine('Quantity')}::text as quantity, ${effectiveLine('GrossQuantity')}::text as "grossQuantity",
+        ${effectiveLine('UnitPrice')}::text as "unitPrice", ${effectiveLine('VatRate')}::text as "vatRate", ${effectiveLine('VatIncluded')}::int as "vatIncluded"
       FROM "IM_ReceiptItem" i ${invoiceLineJoin(invoiceId)}
       WHERE i."InventoryReceiptId" IN (${Prisma.join(receiptIds)}) AND COALESCE(i."IsDeleted", 0) = 0`);
-    return { subTotal: t.sub, vatAmount: t.grand - t.sub, grandTotal: t.grand, lines: t.lines };
   }
 
   private assertEditable(inv: { isApproved?: unknown; receiptNo?: string; glReceiptId?: unknown; glReceiptNo?: string | null }) {

@@ -11,6 +11,8 @@ import { useGridUdf, isUdfColumnKey, type UdfColumnKey } from "@/hooks/use-grid-
 import { UdfGridCell } from "@/components/custom-fields/udf-grid-cell";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import type { DecimalFieldKey } from "@/lib/legacy-erp/decimal-parameters";
+import { vatLine, vatTotals, POSTING_DEFAULT_DECIMALS } from "@/lib/legacy-erp/vat";
+import { useDecimalParametersStore } from "@/lib/store/decimal-parameters-store";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -278,11 +280,12 @@ const fmtCell = (v: string) => (v === "" || v == null ? "—" : num(v).toLocaleS
 // effectiveQuantity = GrossQuantity > 0 ? GrossQuantity : Quantity — GrossQuantity is normally
 // blank/0 on this screen, in which case this is just Quantity, unchanged from before. VAT
 // Exclusive adds VatRate% on top of Price; VAT Inclusive means Price already includes it.
-function recalc(row: LineRow): LineRow {
+// Line Amount (saved as NetItemTotal) = the line's gross by the shared VAT rule, rounded per line at
+// the posting precision (lib/legacy-erp/vat.ts) — the same figure the header totals sum.
+function recalc(row: LineRow, decimals: number = POSTING_DEFAULT_DECIMALS): LineRow {
   const effectiveQuantity = num(row.grossQuantity) > 0 ? num(row.grossQuantity) : num(row.quantity);
   const price = effectiveQuantity * num(row.rate);
-  const vatAmount = price * (num(row.vatRate) / 100);
-  const lineAmount = row.vatIncluded ? price : price + vatAmount;
+  const lineAmount = vatLine({ quantity: row.quantity, grossQuantity: row.grossQuantity, unitPrice: row.rate, vatRate: row.vatRate, vatIncluded: row.vatIncluded }, decimals).gross;
   const currencyPrice = row.forexRate ? num(row.rate) * num(row.forexRate) : num(row.currencyPrice) || null;
   return { ...row, price, lineAmount, currencyPrice: currencyPrice != null ? String(currencyPrice) : row.currencyPrice };
 }
@@ -314,6 +317,9 @@ interface Props {
   initialLines?: PlanningPrefillLine[];
   /** Whether any grid UDF value has been edited and not saved yet (feeds the screen's dirty state). */
   onUdfDirtyChange?: (dirty: boolean) => void;
+  /** Company default VAT (VAT Accounts dialog) for NEW MANUALLY ENTERED lines only — never for
+   *  Planning-prefilled or saved lines. Omitted / null = today's behaviour (Exclusive, no rate). */
+  vatDefaults?: { rate: string | null; mode: 0 | 1 | null } | null;
 }
 
 // Imperative handle so the parent transaction screen can trigger the "commit draft lines"
@@ -329,7 +335,7 @@ export interface PurchaseOrderLineGridHandle {
 }
 
 export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Props>(function PurchaseOrderLineGrid(
-  { orderReceiptId, readOnly = false, api = legacyErpApi.purchaseOrders, initialLines, onUdfDirtyChange },
+  { orderReceiptId, readOnly = false, api = legacyErpApi.purchaseOrders, initialLines, onUdfDirtyChange, vatDefaults },
   ref,
 ) {
   const [loading, setLoading] = useState(false);
@@ -339,7 +345,21 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
   // Planning row context, see its own Props comment) seeds one real row per entry instead of the
   // usual single blank one; ignored once `orderReceiptId` is set (an existing order's own load
   // effect below replaces `rows` with its real persisted lines regardless).
-  const [rows, setRows] = useState<LineRow[]>(() => (initialLines?.length ? initialLines.map(lineFromPrefill) : [emptyLine()]));
+  // A new MANUALLY entered line: the empty line plus the company default VAT when one is set.
+  const vatDefaultsRef = useRef(vatDefaults ?? null);
+  vatDefaultsRef.current = vatDefaults ?? null;
+  const manualLine = useCallback((): LineRow => {
+    const d = vatDefaultsRef.current;
+    const line = emptyLine();
+    return d && (d.rate != null || d.mode != null) ? recalc({ ...line, vatIncluded: d.mode === 1 ? 1 : 0, vatRate: d.rate ?? "" }) : line;
+  }, []);
+  const [rows, setRows] = useState<LineRow[]>(() => (initialLines?.length ? initialLines.map(lineFromPrefill) : [manualLine()]));
+  // Defaults that load after the starter row exists: only blank, unsaved rows nobody's VAT was touched on.
+  useEffect(() => {
+    if (!vatDefaults || (vatDefaults.rate == null && vatDefaults.mode == null) || readOnly) return;
+    setRows((prev) => prev.map((r) => (r.__rowId == null && isBlankLine(r) && r.vatRate === "" && r.vatIncluded === 0
+      ? recalc({ ...r, vatIncluded: vatDefaults.mode === 1 ? 1 : 0, vatRate: vatDefaults.rate ?? "" }) : r)));
+  }, [vatDefaults?.rate, vatDefaults?.mode]); // eslint-disable-line react-hooks/exhaustive-deps
   // Safety net for `initialLines` arriving a render or two AFTER this component's own first
   // mount (confirmed live: the parent page's own searchParams can take a couple of early renders
   // to settle before it resolves the real `?prefillHandoff=` value) — the lazy initializer above
@@ -355,6 +375,13 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
   // Decimal Parameters (Settings -> Screen Parameters -> Decimal) — round-on-blur for
   // Quantity/Unit Price/Forex Unit Price cells below, via the shared decimalKey mechanism.
   const { round, ensureLoaded: ensureDecimalParamsLoaded } = useDecimalParameters();
+  // Posting precision for the header VAT split (Decimal Parameters "amount", else 4 — the server's).
+  const amountDecimals = useDecimalParametersStore((s) => s.config.decimals.amount) ?? POSTING_DEFAULT_DECIMALS;
+  // Header totals are written back ONLY after the user changed the lines in this session (an
+  // edit, a delete, an undone edit, or saving a new order's draft lines) — never because the grid
+  // mounted, loaded or recalculated, so opening / viewing a saved order never rewrites its totals.
+  const totalsEditedRef = useRef(false);
+  const lastOrderIdRef = useRef<number | null>(orderReceiptId);
   useEffect(() => { ensureDecimalParamsLoaded(); }, [ensureDecimalParamsLoaded]);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   // Local, UI-only display filter — narrows which rows are rendered, never touches the
@@ -527,7 +554,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
       // Don't stomp a Planning-row prefill that the lazy useState initializer (or the safety-net
       // effect above) already seeded — this effect always runs once on mount too, and would
       // otherwise immediately reset those real rows back to a blank line.
-      if (!initialLines?.length) setRows([emptyLine()]);
+      if (!initialLines?.length) setRows([manualLine()]);
       return;
     }
     setLoading(true);
@@ -539,7 +566,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
       const withUnits = await hydrateUnits(withServices);
       const withColors = await hydrateColors(withUnits);
       const withMOs = await hydrateManufacturingOrders(withColors);
-      const recalculated = withMOs.map(recalc);
+      const recalculated = withMOs.map((row) => recalc(row, amountDecimals));
       // Prefetch each distinct item's own valid units so the Unit cell's dropdown is ready
       // the moment an existing line is opened for edit, not just newly-picked lines.
       new Set(recalculated.map((row) => row.inventoryId).filter((id): id is number => id != null))
@@ -548,16 +575,20 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
       // (see addRow below). A newly-loaded order with existing lines shows exactly those
       // lines; a brand-new order with none yet still gets the one starting blank row so
       // there's somewhere to click before Add Row has ever been pressed.
-      setRows(recalculated.length ? recalculated : [emptyLine()]);
+      setRows(recalculated.length ? recalculated : [manualLine()]);
     } catch (e: any) {
       toast.error(e.message || "Failed to load purchase order lines");
-      setRows([emptyLine()]);
+      setRows([manualLine()]);
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => { load(); }, [orderReceiptId]);
+  useEffect(() => {
+    if (lastOrderIdRef.current != null && lastOrderIdRef.current !== orderReceiptId) totalsEditedRef.current = false;
+    lastOrderIdRef.current = orderReceiptId;
+    load();
+  }, [orderReceiptId]);
 
   // Wrapped in useCallback purely for referential stability (a pure function of `row`, no
   // external deps) — lets persistRow below keep a stable identity too instead of recreating
@@ -631,6 +662,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
   // real __rowId — invisible to the user as a single "Save" action.
   const commitDrafts = async (newOrderReceiptId: number) => {
     const draftRows = rows.filter((r) => !isBlankLine(r) && r.__rowId == null);
+    if (draftRows.length) totalsEditedRef.current = true;
     for (const row of draftRows) {
       try {
         await api.createItem(newOrderReceiptId, buildDto(row));
@@ -649,7 +681,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
   }), [rows, udf]);
 
   // Unconditional append — same as Costing Sheet's own addRaw/addLabor/addOther.
-  const addRow = () => setRows((prev) => [...prev, emptyLine()]);
+  const addRow = () => setRows((prev) => [...prev, manualLine()]);
 
   const removeRow = async (clientId: string) => {
     const row = rows.find((r) => r.clientId === clientId);
@@ -665,6 +697,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
     // No replacement blank row auto-appended after a delete — same rule as everywhere else in
     // this file now: Add Row is the only thing that ever adds a row. Deleting the last
     // remaining row is allowed to leave the grid with zero rows; Add Row is right there.
+    totalsEditedRef.current = true;
     setRows((prev) => prev.filter((r) => r.clientId !== clientId));
   };
 
@@ -673,13 +706,14 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
     // by clicking Add Row (see addRow above); this used to auto-append a trailing blank line
     // the moment the last row stopped being blank, which is exactly the "typing creates a new
     // row" behavior that's no longer wanted.
+    totalsEditedRef.current = true;
     setRows((prev) => prev.map((r) => {
       if (r.clientId !== clientId) return r;
-      const updated = recalc({ ...r, ...patch });
+      const updated = recalc({ ...r, ...patch }, amountDecimals);
       if (commit) persistRow(clientId, updated);
       return updated;
     }));
-  }, [persistRow]);
+  }, [persistRow, amountDecimals]);
 
   // Inventory lookup (Code column) — the EXISTING Inventory Card List reused as a real
   // Workspace tab in lookup mode, opened via a search-icon button next to the Code input,
@@ -824,6 +858,7 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
     const snap = preEditSnapshotRef.current;
     preEditSnapshotRef.current = null;
     if (snap && snap.clientId === clientId) {
+      totalsEditedRef.current = true;
       setRows((prev) => prev.map((r) => (r.clientId === clientId ? snap : r)));
     }
     setEditing(false);
@@ -877,30 +912,29 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
   // never auto-appended) — never the raw visual row count.
   const { totalRecords, totalQuantity, totalAmount, subTotal, vatAmount } = useMemo(() => {
     const realRows = rows.filter((r) => !isBlankLine(r));
-    const amount = realRows.reduce((s, r) => s + num(r.lineAmount ?? 0), 0);
-    const preVat = realRows.reduce((s, r) => s + num(r.price ?? 0), 0);
+    // Header SubTotal / VatAmount / GrandTotal (IM_OrderReceipt) by the shared VAT rule
+    // (lib/legacy-erp/vat.ts, the browser twin of the server's vat-calc.ts): Σ per-line rounded
+    // base / VAT / gross. An Inclusive line's VAT is split out of its amount — never taken as
+    // Grand − Subtotal. The line's unit price is `rate`; the amount basis is Gross Quantity when
+    // set, else Quantity (as recalc()).
+    const t = vatTotals(realRows.map((r) => ({ quantity: r.quantity, grossQuantity: r.grossQuantity, unitPrice: r.rate, vatRate: r.vatRate, vatIncluded: r.vatIncluded })), amountDecimals);
     return {
       totalRecords: realRows.length,
       totalQuantity: realRows.reduce((s, r) => s + num(r.quantity), 0),
-      totalAmount: amount,
-      // Header GrandTotal (IM_OrderReceipt.SubTotal/VatAmount/GrandTotal) — derived from the
-      // exact same per-line price/lineAmount recalc() above already computes, not a second
-      // calculation. SubTotal = sum of pre-VAT line amounts (`price`); VatAmount = the
-      // remainder (0 for a VAT-Inclusive line, same as recalc()'s own vatIncluded branch);
-      // GrandTotal is `totalAmount` itself, synced below.
-      subTotal: preVat,
-      vatAmount: amount - preVat,
+      totalAmount: t.grandTotal,
+      subTotal: t.subTotal,
+      vatAmount: t.vatTotal,
     };
-  }, [rows]);
+  }, [rows, amountDecimals]);
 
-  // Keeps the persisted header total (IM_OrderReceipt.SubTotal/VatAmount/GrandTotal, read by
-  // the Purchase Order list screen and anything else that loads this PO) in sync with the
-  // footer above — the single existing total-calculation logic, just also written back to the
-  // server instead of staying display-only. Debounced the same way MasterDetailLayout already
-  // debounces its own per-user PATCHes, so typing a Rate doesn't fire one request per keystroke.
+  // Writes the header totals (IM_OrderReceipt.SubTotal/VatAmount/GrandTotal, read by the Purchase
+  // Order list and anything else that loads this order) back to the server — ONLY after the user
+  // changed the lines in this session (totalsEditedRef): opening, viewing or recalculating a saved
+  // order never rewrites its stored totals. Debounced so typing a Rate doesn't fire one request
+  // per keystroke.
   const totalsSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!orderReceiptId) return;
+    if (!orderReceiptId || !totalsEditedRef.current) return;
     if (totalsSyncTimer.current) clearTimeout(totalsSyncTimer.current);
     totalsSyncTimer.current = setTimeout(() => {
       api.update(orderReceiptId, { subTotal, vatAmount, grandTotal: totalAmount }).catch(() => {});

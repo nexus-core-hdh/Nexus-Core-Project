@@ -29,6 +29,7 @@ import { FormSection } from "@/components/forms/form-section";
 import { FormTextField as FieldText, FieldLabel } from "@/components/forms/form-field";
 import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomplete-field";
 import { AttachmentsTab } from "@/components/legacy-erp/attachments-tab";
+import { receiptTypeTakesVatDefaults } from "@/lib/legacy-erp/vat";
 import { InventoryReceiptLineGrid, type InventoryReceiptLineGridHandle, type ImportedPendingLine, type ImportedRelatedLine } from "./_components/inventory-receipt-line-grid";
 import { consumePlanningPrefillLines } from "@/lib/legacy-erp/planning-prefill";
 import { PendingOrdersDialog } from "./_components/pending-orders-dialog";
@@ -167,6 +168,18 @@ export default function InventoryReceiptPage() {
   // moments after mount) would defeat the whole point of passing the process through.
   const { clearDraft } = useDraftForm({ storageKey: `inventoryReceiptDraft_${receiptType}`, enabled: receiptId == null && !incomingSubcontractTypeLabel, form, setForm });
   const lineGridRef = useRef<InventoryReceiptLineGridHandle>(null);
+  // Company default VAT (VAT Accounts dialog) for new manually entered lines — only on the receipt
+  // types that carry purchase / sale VAT (VAT_DEFAULT_RECEIPT_TYPES); internal stock movements keep
+  // starting with no VAT. A failure to load just means no default (today's behaviour).
+  const [vatDefaults, setVatDefaults] = useState<{ rate: string | null; mode: 0 | 1 | null } | null>(null);
+  useEffect(() => {
+    if (!receiptTypeTakesVatDefaults(receiptType)) { setVatDefaults(null); return; }
+    let live = true;
+    Promise.resolve().then(() => legacyErpApi.glVatAccounts.get())
+      .then((v: any) => live && setVatDefaults(v?.defaultsAvailable ? { rate: v.defaultVatRate ?? null, mode: v.defaultVatMode ?? null } : null))
+      .catch(() => live && setVatDefaults(null));
+    return () => { live = false; };
+  }, [receiptType]);
   // Grid-level User Defined Fields of the line grid (logical grid "InventoryReceiptLine") — stored
   // by this screen's Save. (The header's own Customized Fields tab keeps its own Save.)
   const [gridUdfDirty, setGridUdfDirty] = useState(false);
@@ -794,7 +807,7 @@ export default function InventoryReceiptPage() {
                   <h3 className="text-[11px] font-bold uppercase tracking-wider text-foreground/70">Detail Lines</h3>
                 </div>
               )}
-              <InventoryReceiptLineGrid ref={lineGridRef} inventoryReceiptId={receiptId} readOnly={readOnly} api={client} initialLines={incomingPrefillLines ?? undefined} onUdfDirtyChange={setGridUdfDirty} />
+              <InventoryReceiptLineGrid ref={lineGridRef} inventoryReceiptId={receiptId} readOnly={readOnly} api={client} initialLines={incomingPrefillLines ?? undefined} onUdfDirtyChange={setGridUdfDirty} vatDefaults={vatDefaults} />
             </div>
           </div>
         </div>
