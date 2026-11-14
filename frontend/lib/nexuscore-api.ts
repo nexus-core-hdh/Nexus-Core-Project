@@ -1293,6 +1293,42 @@ export const legacyErpApi = {
     removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/current-account-receipts/${id}/attachments/${attId}`),
     attachmentContentUrl: (id: number, attId: number) => `${process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1'}/legacy-erp/current-account-receipts/${id}/attachments/${attId}/content`,
   },
+  // Bank Cards / Bank Account Cards (bank-card.controller.ts — legacy FI_Bank / FI_BankAccount masters).
+  bankCards: {
+    list: (search?: string, paging?: PageRequest) => api.get(withPaging(`/legacy-erp/bank-cards${search ? `?search=${encodeURIComponent(search)}` : ''}`, paging)),
+    get: (id: number) => api.get(`/legacy-erp/bank-cards/${id}`),
+    getByCode: (code: string) => api.get(`/legacy-erp/bank-cards/by-code/${encodeURIComponent(code)}`),
+    create: (d: Record<string, any>) => api.post('/legacy-erp/bank-cards', d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-cards/${id}`, d),
+    delete: (id: number) => api.delete(`/legacy-erp/bank-cards/${id}`),
+    forexBreakdown: (id: number, q: { type?: number | null; yearBased?: boolean } = {}) =>
+      api.get(`/legacy-erp/bank-cards/${id}/forex-breakdown?${new URLSearchParams({ ...(q.type ? { type: String(q.type) } : {}), ...(q.yearBased ? { yearBased: '1' } : {}) })}`),
+    /** Shared reference pickers: main-bank / district / town / street (parentId = city / district / town). */
+    refs: (kind: "main-bank" | "district" | "town" | "street", search?: string, parentId?: number | null) =>
+      api.get(`/legacy-erp/bank-cards/refs/${kind}?${new URLSearchParams({ ...(search ? { search } : {}), ...(parentId ? { parentId: String(parentId) } : {}) })}`),
+  },
+  bankAccountCards: {
+    list: (search?: string, bankId?: number | null, paging?: PageRequest) => {
+      const q = new URLSearchParams();
+      if (search) q.set('search', search);
+      if (bankId) q.set('bankId', String(bankId));
+      const qs = q.toString();
+      return api.get(withPaging(`/legacy-erp/bank-account-cards${qs ? `?${qs}` : ''}`, paging));
+    },
+    get: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}`),
+    getByCode: (code: string) => api.get(`/legacy-erp/bank-account-cards/by-code/${encodeURIComponent(code)}`),
+    create: (d: Record<string, any>) => api.post('/legacy-erp/bank-account-cards', d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-account-cards/${id}`, d),
+    delete: (id: number) => api.delete(`/legacy-erp/bank-account-cards/${id}`),
+    integration: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}/integration`),
+    totalsMeta: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}/totals-meta`),
+    status: (id: number, q: { year?: number | null; forexId?: number | null } = {}) =>
+      api.get(`/legacy-erp/bank-account-cards/${id}/status?${new URLSearchParams({ ...(q.year ? { year: String(q.year) } : {}), ...(q.forexId ? { forexId: String(q.forexId) } : {}) })}`),
+    monthly: (id: number, q: { year?: number | null; type?: number | null } = {}) =>
+      api.get(`/legacy-erp/bank-account-cards/${id}/monthly?${new URLSearchParams({ ...(q.year ? { year: String(q.year) } : {}), ...(q.type ? { type: String(q.type) } : {}) })}`),
+    forexBreakdown: (id: number, q: { type?: number | null; yearBased?: boolean } = {}) =>
+      api.get(`/legacy-erp/bank-account-cards/${id}/forex-breakdown?${new URLSearchParams({ ...(q.type ? { type: String(q.type) } : {}), ...(q.yearBased ? { yearBased: '1' } : {}) })}`),
+  },
   // Read-only accounting views (accounting.controller.ts): GL balances from POSTED vouchers only
   // (gl-balance.service.ts), the supplier/customer ledger (party-ledger.service.ts), reconciliation.
   accounting: {

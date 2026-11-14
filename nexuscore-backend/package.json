@@ -39,6 +39,7 @@
     "test:packing-list-report": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/packing-list-report/*.test.ts\"",
     "test:gl-receipt": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/gl-receipt/*.test.ts\"",
     "test:bank-receipt": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/bank-receipt/*.test.ts\"",
+    "test:bank-card": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/bank-card/*.test.ts\"",
     "test:current-account-receipt": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/current-account-receipt/*.test.ts\"",
     "test:accounting": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/accounting/*.test.ts\"",
     "test:invoice-journal": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/invoice-journal/*.test.ts\"",

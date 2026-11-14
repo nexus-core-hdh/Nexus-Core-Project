@@ -39,6 +39,7 @@
     "test:gl-receipt-browser": "node --test scripts/gl-receipt.browser.test.mjs",
     "test:bank-receipt-browser": "node --test scripts/bank-receipt.browser.test.mjs",
     "test:ca-receipt-browser": "node --test scripts/ca-receipt.browser.test.mjs",
+    "test:bank-card-browser": "node --test scripts/bank-card.browser.test.mjs",
     "test:cost-centers-browser": "node --test scripts/cost-centers.browser.test.mjs",
     "test:invoice-browser":"node --test scripts/invoice.browser.test.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",

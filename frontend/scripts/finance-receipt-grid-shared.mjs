@@ -12,19 +12,21 @@ import { it } from "node:test";
  */
 export function registerColumnManagerTests(cm) {
   const p = () => cm.page();
-  const headers = () => p().evaluate(`[...document.querySelectorAll('[data-testid=${cm.tid}-grid] thead th[data-col]')].map((th) => th.textContent.trim())`);
-  const width = (key) => p().evaluate(`(() => { const ths = [...document.querySelectorAll('[data-testid=${cm.tid}-grid] thead th[data-col]')]; const i = ths.findIndex((t) => t.dataset.col === ${JSON.stringify(key)}); return i < 0 ? null : parseInt(document.querySelectorAll('[data-testid=${cm.tid}-grid] colgroup col')[i + 1].style.width, 10); })()`);
+  const G = cm.grid ?? `${cm.tid}-grid`;
+  const C = cm.columns ?? `${cm.tid}-columns`;
+  const headers = () => p().evaluate(`[...document.querySelectorAll('[data-testid=${G}] thead th[data-col]')].map((th) => th.textContent.trim())`);
+  const width = (key) => p().evaluate(`(() => { const ths = [...document.querySelectorAll('[data-testid=${G}] thead th[data-col]')]; const i = ths.findIndex((t) => t.dataset.col === ${JSON.stringify(key)}); return i < 0 ? null : parseInt(document.querySelectorAll('[data-testid=${G}] colgroup col')[i + 1].style.width, 10); })()`);
   const dialog = `document.querySelector('[role=dialog]')`;
   const btn = (label) => `[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
   const rowLabels = () => p().evaluate(`[...${dialog}.querySelectorAll('[role=checkbox]')].map((c) => c.closest('div').textContent.replace(/Required$/i, '').trim())`);
   const openManager = async () => {
-    await p().click(`document.querySelector('[data-testid=${cm.tid}-columns]')`);
+    await p().click(`document.querySelector('[data-testid=${C}]')`);
     await p().waitFor(`!!${dialog} && /Column Manager/.test(${dialog}.textContent)`, { label: "Column Manager open" });
   };
   const closed = () => p().waitFor(`!${dialog}`, { label: "dialog closed" });
   /** Drags a column header's right boundary by dx pixels (mouse down on the handle, move, up). */
   const resize = (key, dx) => p().evaluate(`(() => {
-    const h = document.querySelector('[data-testid=${cm.tid}-grid] [data-resize=${JSON.stringify(key)}]');
+    const h = document.querySelector('[data-testid=${G}] [data-resize=${JSON.stringify(key)}]');
     const r = h.getBoundingClientRect(); const x = r.left + 2, y = r.top + 4;
     h.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: x, clientY: y, button: 0 }));
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: x + ${dx / 2}, clientY: y }));
@@ -78,7 +80,7 @@ export function registerColumnManagerTests(cm) {
     await p().waitFor(`true`);
     const after = await width(key);
     assert.equal(after, before + 60, "wider by the drag distance");
-    assert.equal(await p().evaluate(`document.querySelectorAll('[data-testid=${cm.tid}-grid] tbody tr td:first-child svg').length`), 0, "no row got selected");
+    assert.equal(await p().evaluate(`document.querySelectorAll('[data-testid=${G}] tbody tr td:first-child svg').length`), 0, "no row got selected");
     assert.equal(JSON.parse(await p().evaluate(`sessionStorage.getItem(${JSON.stringify(`${cm.storageKey}-column-widths`)})`))[key], after, "kept for the session at once");
     await openManager();
     await p().click(`${dialog}.querySelector('[aria-label=${JSON.stringify(`Show ${cm.show[0]} column`)}]')`);
@@ -91,7 +93,7 @@ export function registerColumnManagerTests(cm) {
     // Reopen with no session: everything comes back from the permanent preference.
     await p().evaluate(`sessionStorage.clear()`);
     await cm.openForm();
-    await p().waitFor(`[...document.querySelectorAll('[data-testid=${cm.tid}-grid] thead th[data-col]')].some((t) => t.textContent.trim() === ${JSON.stringify(cm.show[0])})`, { label: "permanent prefs restored" });
+    await p().waitFor(`[...document.querySelectorAll('[data-testid=${G}] thead th[data-col]')].some((t) => t.textContent.trim() === ${JSON.stringify(cm.show[0])})`, { label: "permanent prefs restored" });
     assert.equal(await width(key), after, "width restored");
     // Reset Default + save: order, visibility and widths back to the defaults.
     await openManager();

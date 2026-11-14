@@ -6,6 +6,7 @@ import {
   Boxes, Tags, CalendarClock, ArrowRightLeft, TrendingUp, Wrench,
   BookOpen, BookText, Scale, Building2, Network, LineChart, PiggyBank, Waves, FileBarChart,
   UsersRound, Building, SlidersHorizontal, ListOrdered, GitBranch,
+  CreditCard,
 } from "lucide-react";
 
 const BASE = "/finance-erp";
@@ -100,6 +101,9 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
         { title: "Bank Receipts", href: `${BASE}/general-ledger/bank-receipts-list`, icon: Landmark },
         // Current Account Receipts — the real FI_Receipt tables (all configured receipt types in one list).
         { title: "Current Account Receipts", href: `${BASE}/general-ledger/current-account-receipts-list`, icon: Wallet },
+        // Bank Cards / Bank Account Cards — the real FI_Bank / FI_BankAccount masters.
+        { title: "Bank Cards", href: `${BASE}/general-ledger/bank-cards-list`, icon: Building2 },
+        { title: "Bank Account Cards", href: `${BASE}/general-ledger/bank-account-cards-list`, icon: CreditCard },
         { title: "Ledger / Trial Balance", href: `${BASE}/general-ledger/ledger-trial-balance`, icon: Scale },
         { title: "Bank Reconciliation", href: `${BASE}/general-ledger/bank-reconciliation`, icon: Waves },
         { title: "Cost Centers", href: `${BASE}/general-ledger/cost-centers`, icon: GitBranch },

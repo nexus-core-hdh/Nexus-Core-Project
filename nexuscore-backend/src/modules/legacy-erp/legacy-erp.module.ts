@@ -21,6 +21,8 @@ import { BankReceiptService } from './bank-receipt.service';
 import { BankReceiptAttachmentsService } from './bank-receipt-attachments.service';
 import { CurrentAccountReceiptController } from './current-account-receipt.controller';
 import { CurrentAccountReceiptService } from './current-account-receipt.service';
+import { BankAccountCardController, BankCardController } from './bank-card.controller';
+import { BankCardService } from './bank-card.service';
 import { AccountSatellitesService } from './account-satellites.service';
 import { AccountAttachmentsService } from './account-attachments.service';
 import { TrimCardController } from './trim-card.controller';
@@ -135,6 +137,8 @@ import { AuditModule } from '../audit/audit.module';
     GlReceiptController,
     BankReceiptController,
     CurrentAccountReceiptController,
+    BankCardController,
+    BankAccountCardController,
     TrimCardController,
     PackingListController,
     InvoiceController,
@@ -187,6 +191,7 @@ import { AuditModule } from '../audit/audit.module';
     BankReceiptService,
     BankReceiptAttachmentsService,
     CurrentAccountReceiptService,
+    BankCardService,
     AccountSatellitesService,
     AccountAttachmentsService,
     TrimCardService,
