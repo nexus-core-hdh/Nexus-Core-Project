@@ -167,7 +167,12 @@ export class InvoiceJournalService {
         -- has them, else the receipt line's (invoice.service.ts effectiveLine).
         ${effectiveLine('Quantity')}::text as quantity, ${effectiveLine('GrossQuantity')}::text as "grossQuantity", ${effectiveLine('UnitPrice')}::text as "unitPrice",
         ${effectiveLine('VatRate')}::text as "vatRate", ${effectiveLine('VatIncluded')} as "vatIncluded", ${effectiveLine('ItemTotal')}::text as "itemTotal", ${effectiveLine('NetItemTotal')}::text as "netItemTotal",
-        ${effectiveLine('GLAccountId')} as "glAccountId", i."CostCenterId" as "costCenterId", i."ManufacturingOrderNo" as "manufacturingOrderNo",
+        -- The line's Work Order No (GL_ReceiptItem.ManufacturingOrderNo holds a MA_WorkOrder.WorkOrderNo,
+        -- gl-receipt.service.ts): the Work Order the receipt line is linked to (IM_ReceiptItem
+        -- .WorkOrderReceiptItemId -> MA_WorkOrderItem -> MA_WorkOrder, the receipt grid's Work Order
+        -- column), else the line's own legacy ManufacturingOrderNo text.
+        ${effectiveLine('GLAccountId')} as "glAccountId", i."CostCenterId" as "costCenterId",
+        COALESCE(wo."WorkOrderNo", NULLIF(btrim(i."ManufacturingOrderNo"), '')) as "manufacturingOrderNo",
         ${effectiveLine('Explanation')} as explanation, i."ForexId" as "forexId", i."WithholdingTypeId" as "withholdingTypeId",
         (COALESCE(i."DiscountAmount", 0) <> 0 OR COALESCE(i."DiscountsTotal", 0) <> 0 OR COALESCE(i."DistributedDiscount", 0) <> 0) as "hasDiscount",
         (COALESCE(i."ExpenseAmount", 0) <> 0) as "hasExpense",
@@ -193,6 +198,8 @@ export class InvoiceJournalService {
       LEFT JOIN "IM_Item" it ON it."RecId" = i."InventoryId"
       LEFT JOIN "MD_UnitSetItem" su ON su."RecId" = ${effectiveLine('UnitId')}
       LEFT JOIN "ColorCard" sc ON sc."id" = ${effectiveLine('ColorCardId')}
+      LEFT JOIN "MA_WorkOrderItem" wi ON wi."RecId" = i."WorkOrderReceiptItemId"
+      LEFT JOIN "MA_WorkOrder" wo ON wo."RecId" = wi."WorkOrderId" AND wo."CompanyId" = ${cid}
       WHERE v."RecId" = ${invoiceId}
       ORDER BY (x."RecId" = v."InventoryReceiptId") DESC, x."RecId", i."ItemOrderNo", i."RecId"`);
 

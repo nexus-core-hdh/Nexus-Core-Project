@@ -72,7 +72,10 @@ const ITEM_SELECT = Prisma.raw(`
   i."RecId"::int as id, i."GLReceiptId"::int as "glReceiptId", i."ItemOrderNo" as "itemOrderNo",
   i."AccountId" as "accountId", a."AccountCode" as "accountCode", a."AccountName" as "accountName",
   i."CostCenterId" as "costCenterId", c."CostCenterCode" as "costCenterCode", c."CostCenterName" as "costCenterName",
-  i."Explanation" as "explanation", i."ManufacturingOrderNo" as "manufacturingOrderNo",
+  i."Explanation" as "explanation",
+  -- Work Order No: the line's own; a generated invoice JV line posted before the JV carried it shows
+  -- its source receipt line's Work Order (see ITEM_FROM) — display only, the posted row is unchanged.
+  COALESCE(NULLIF(btrim(i."ManufacturingOrderNo"), ''), swo."WorkOrderNo") as "manufacturingOrderNo",
   to_char(i."TermDate", 'YYYY-MM-DD') as "termDate", i."DocumentNo" as "documentNo",
   COALESCE(i."Debit", 0)::float8 as "debit", COALESCE(i."Credit", 0)::float8 as "credit",
   -- Invoice item details AS POSTED (GL_ReceiptItemSourceSnapshot, see ITEM_FROM): null on manual lines,
@@ -95,6 +98,12 @@ const ITEM_FROM = Prisma.raw(`
   LEFT JOIN "FI_CostCenter" c ON c."RecId" = i."CostCenterId"
   LEFT JOIN "GL_Receipt" gh ON gh."RecId" = i."GLReceiptId"
   LEFT JOIN "GL_ReceiptItemSourceSnapshot" ss ON ss."glReceiptItemId" = i."RecId" AND ss."companyId" = gh."CompanyId"
+  -- The Work Order of a generated line's source receipt line (snapshot sourceReceiptItemId ->
+  -- IM_ReceiptItem.WorkOrderReceiptItemId -> MA_WorkOrderItem -> MA_WorkOrder of the voucher's
+  -- company): one row each by primary key. Manual lines have no snapshot, so none.
+  LEFT JOIN "IM_ReceiptItem" sri ON sri."RecId" = ss."sourceReceiptItemId"
+  LEFT JOIN "MA_WorkOrderItem" swi ON swi."RecId" = sri."WorkOrderReceiptItemId"
+  LEFT JOIN "MA_WorkOrder" swo ON swo."RecId" = swi."WorkOrderId" AND swo."CompanyId" = gh."CompanyId"
 `);
 
 // Source documents that link to a GL receipt (header tables with their own ReceiptNo/ReceiptType).

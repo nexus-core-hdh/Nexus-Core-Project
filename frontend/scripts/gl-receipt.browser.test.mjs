@@ -370,6 +370,30 @@ describe("GL Receipt screen and list in a real browser", { skip: browser ? false
   const clickButton = (label) => page.click(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`);
   const toggleColumn = (label) => page.click(`document.querySelector('[role=dialog] [aria-label="Show ${label} column"]')`);
 
+  it("locked invoice JV: the Work Order column (formerly Manufacturing Order No) shows the source receipt line's Work Order; lines without one stay blank; amounts unchanged", async () => {
+    await page.evaluate(`sessionStorage.clear(); window.__prefs = {}; window.__savedPrefs = []`);
+    // As gl-receipt.service.ts now returns it: the first item line's source receipt line is linked to
+    // Work Order W/O-000213 (IM_ReceiptItem.WorkOrderReceiptItemId); the second has none; the party line none.
+    const withWo = { ...JV, lines: JV.lines.map((l, i) => (i === 0 ? { ...l, manufacturingOrderNo: "W/O-000213" } : l)) };
+    const gen = await page.evaluate(`window.__db = ${JSON.stringify({ ...DB, receipts: [...DB.receipts, withWo] })}; window.__calls = []; window.__toasts = []; window.__nav = []; window.__open(${JSON.stringify({ screen: "form", params: { id: "9", mode: "view" } })})`);
+    await page.waitFor(`document.querySelector('#screen').dataset.gen === '${gen}' && ${rows}.length === 3 && /Creditors/.test(document.querySelector('[data-testid=gl-lines]').textContent)`, { timeout: 10000, label: "JV loaded" });
+    if (!(await headers()).includes("Work Order")) {
+      await clickButton("Columns");
+      await page.waitFor(`!!document.querySelector('[role=dialog] [aria-label="Show Work Order column"]')`, { label: "Work Order listed in Columns" });
+      await toggleColumn("Work Order");
+      await clickButton("Save for This Session");
+      await page.waitFor(`!document.querySelector('[role=dialog]')`, { label: "modal closed" });
+    }
+    const h = await headers();
+    assert.ok(h.includes("Work Order") && !h.some((x) => /Manufacturing Order/i.test(x)), `headers: ${h.join(" | ")}`);
+    assert.deepEqual([await text(cellOf(0, "manufacturingOrderNo")), await text(cellOf(1, "manufacturingOrderNo")), await text(cellOf(2, "manufacturingOrderNo"))], ["W/O-000213", "", ""]);
+    assert.deepEqual([await text(cellOf(0, "itemCode")), await text(cellOf(1, "itemCode"))], ["FAB-01", "TRM-07"], "other columns unchanged");
+    assert.deepEqual([await text(cellOf(0, "debit")), await text(cellOf(1, "debit")), await text(cellOf(2, "credit"))], [fmt(1200), fmt(250), fmt(1450)]);
+    assert.deepEqual([await text(`document.querySelector('[data-testid=gl-total-debit]')`), await text(`document.querySelector('[data-testid=gl-total-credit]')`)], [fmt(1450), fmt(1450)]);
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-testid=gl-lines] input').length`), 0, "still read-only");
+    await page.evaluate(`sessionStorage.clear(); window.__prefs = {}; window.__savedPrefs = []`);
+  });
+
   it("locked invoice JV: Columns offers the invoice item columns; each line shows its own source values; party line blank; debit/credit unchanged; nothing editable", async () => {
     await page.evaluate(`sessionStorage.clear(); window.__prefs = {}; window.__savedPrefs = []`);
     await openJv();
@@ -421,7 +445,7 @@ describe("GL Receipt screen and list in a real browser", { skip: browser ? false
     // A manual GL receipt keeps its own column set: no invoice columns offered.
     await openReceipt1();
     const manual = await headers();
-    assert.deepEqual(manual, ["Account Code", "Account Name", "Cost Center Code", "Cost Center Name", "Explanation", "Manufacturing Order No", "Term Date", "Document No", "Debit", "Credit"]);
+    assert.deepEqual(manual, ["Account Code", "Account Name", "Cost Center Code", "Cost Center Name", "Explanation", "Work Order", "Term Date", "Document No", "Debit", "Credit"]);
     await clickButton("Columns");
     await page.waitFor(`!!document.querySelector('[role=dialog]')`, { label: "manual Manage Columns open" });
     assert.equal(await page.evaluate(`!!document.querySelector('[role=dialog] [aria-label="Show Item Code column"]')`), false);

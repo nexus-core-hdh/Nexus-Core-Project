@@ -26,8 +26,9 @@ import { cn } from "@/lib/utils";
 //  - Account Code: the company's active GL_Account rows ("Code — Name" suggestions, or the search
 //    icon → Chart of Accounts in selection mode); the line stores GL_Account.RecId and Account Name
 //    is always that account's own name.
-//  - Cost Center Code: FI_CostCenter (Master Lookup "cost-center"); Manufacturing Order No: the
-//    company's work orders (Master Lookup "manufacturing-order", stored as the Work Order number).
+//  - Cost Center Code: FI_CostCenter (Master Lookup "cost-center"); Work Order (the line's
+//    ManufacturingOrderNo field): the company's work orders (Master Lookup "manufacturing-order",
+//    stored as the Work Order number). An invoice JV line shows its source receipt line's Work Order.
 // A saved receipt's line is written as soon as it is edited (create when it gets an account,
 // update on each change); on a new receipt lines stay drafts until the receipt is saved
 // (commitDrafts). The server keeps the receipt's Debit/Credit totals = the sum of its lines.
@@ -41,7 +42,7 @@ const COLUMNS: { key: ColKey; label: string; width: number; min: number; right?:
   { key: "costCenterCode", label: "Cost Center Code", width: 120, min: 90 },
   { key: "costCenterName", label: "Cost Center Name", width: 130, min: 80 },
   { key: "explanation", label: "Explanation", width: 320, min: 120 },
-  { key: "manufacturingOrderNo", label: "Manufacturing Order No", width: 130, min: 90 },
+  { key: "manufacturingOrderNo", label: "Work Order", width: 130, min: 90 },
   { key: "termDate", label: "Term Date", width: 115, min: 95 },
   { key: "documentNo", label: "Document No", width: 120, min: 80 },
   { key: "debit", label: "Debit", width: 130, min: 90, right: true },
@@ -360,7 +361,7 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
     if (t !== current.toLowerCase()) {
       const exact = options.find((o) => (o.code ?? "").toLowerCase() === t);
       if (exact) return field === "costCenter" ? setCostCenter(clientId, exact) : setWorkOrder(clientId, exact.code ?? "");
-      toast.error(field === "costCenter" ? "Choose a cost center from the list" : "Choose a manufacturing order from the list");
+      toast.error(field === "costCenter" ? "Choose a cost center from the list" : "Choose a work order from the list");
     }
     patch(clientId, field === "costCenter" ? { costCenterText: current } : { workOrderText: current });
   };

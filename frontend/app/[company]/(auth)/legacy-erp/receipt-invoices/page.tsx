@@ -57,6 +57,13 @@ const INVOICE_COLUMN_LAYOUT: { storageKey: string; order: ColKey[] } = {
   order: ["type", "code", "name", "explanation", "manufacturingOrderNo", "accountCode", "grossQuantity", "quantity", "unit", "rate", "price", "forex", "forexPrice", "vatIE", "vatPct", "vatAmount", "itemAmount", "itemNetTotal"],
 };
 
+// The lines grid's scroll area fits the visible content pane (--content-full-height, app layout:
+// viewport minus header, tab bar, padding) less the grid's own toolbar (44px) and borders, so on any
+// screen height the whole grid fits when scrolled to: rows scroll inside it under the sticky column
+// headers instead of the page scrolling the headers out of view. Never under 240px on very short
+// screens; the 520px fallback is the grid's own default, for anywhere the variable is absent.
+const INVOICE_GRID_MAX_HEIGHT = "max(240px, calc(var(--content-full-height, 566px) - 46px))";
+
 // The line values an invoice can change itself (invoice-line.service.ts EDITABLE): the receipt line
 // is never written. Item, Variant1, Work Order and the rest stay the receipt's.
 const INVOICE_EDITABLE_COLUMNS: ColKey[] = ["quantity", "grossQuantity", "unit", "price", "vatIE", "vatPct", "color", "accountCode", "explanation"];
@@ -596,7 +603,7 @@ export default function InvoicePage() {
           )}
           <InventoryReceiptLineGrid key={`${invoiceId ?? "new"}-${id}`} ref={(g) => { gridRefs.current[id] = g; }} inventoryReceiptId={id} readOnly={linesReadOnly} readOnlyReason={linesLockedReason} api={invoiceLinesApi as any}
             editableColumns={invoiceId ? INVOICE_EDITABLE_COLUMNS : undefined} lockedColumnReason={INVOICE_LOCKED_COLUMN}
-            onUdfDirtyChange={(d) => setUdfDirtyBy((p) => (p[id] === d ? p : { ...p, [id]: d }))} hideFooter columnLayout={INVOICE_COLUMN_LAYOUT}
+            onUdfDirtyChange={(d) => setUdfDirtyBy((p) => (p[id] === d ? p : { ...p, [id]: d }))} hideFooter columnLayout={INVOICE_COLUMN_LAYOUT} scrollMaxHeight={INVOICE_GRID_MAX_HEIGHT}
             onTotalsChange={(t, sel) => { setTotalsByReceipt((p) => ({ ...p, [id]: t })); setSelectedStock(sel); }} />
         </div>
       )) : (

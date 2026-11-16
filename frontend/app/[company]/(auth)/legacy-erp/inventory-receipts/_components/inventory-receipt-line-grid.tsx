@@ -580,6 +580,11 @@ interface Props {
    *  and default order; columns not listed start hidden (still available in Manage Columns).
    *  Omitted (the Inventory Receipt screen), the grid's own layout and "irLineGrid" key are used. */
   columnLayout?: { storageKey: string; order: ColKey[] };
+  /** Optional: CSS max-height of the grid's own scroll area (the single element that scrolls both
+   *  ways under the sticky column headers). Default 520px (the Inventory Receipt screen). Receipt
+   *  Invoice screens size it to the visible content pane instead, so every row scrolls inside the
+   *  grid with the headers in view, rather than the page scrolling the headers away. */
+  scrollMaxHeight?: string;
   /** Company default VAT (GL_VatAccountSetting, VAT Accounts dialog) for NEW MANUALLY ENTERED lines
    *  only — the blank row(s) the user types into. Never applied to imported / copied / Planning lines
    *  (they start from emptyLine()) or to saved lines. Passed only by screens whose receipt type takes
@@ -651,7 +656,7 @@ export interface InventoryReceiptLineGridHandle {
 }
 
 export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandle, Props>(function InventoryReceiptLineGrid(
-  { inventoryReceiptId, readOnly = false, readOnlyReason, editableColumns, lockedColumnReason, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout, vatDefaults },
+  { inventoryReceiptId, readOnly = false, readOnlyReason, editableColumns, lockedColumnReason, api = legacyErpApi.inventoryReceipts, initialLines, onUdfDirtyChange, onTotalsChange, hideFooter = false, columnLayout, scrollMaxHeight = "520px", vatDefaults },
   ref,
 ) {
   // A new MANUALLY entered line: the empty line plus the company default VAT, when one is set (see
@@ -1531,7 +1536,7 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
           it's scrolling with. */}
       <style>{`
         .ir-grid [data-slot="table-container"] {
-          max-height: 520px;
+          max-height: ${scrollMaxHeight};
           overflow: auto;
           scrollbar-width: thin;
           scrollbar-color: var(--border) transparent;

@@ -9,6 +9,8 @@
 // Unapprove, and the per-type title, for Purchase Receipt and Outside Process Receive.
 //   Run: npm run test:invoice-browser
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -601,5 +603,175 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     await page.click(button("Unapprove"));
     await page.waitFor(`!!${button("Save")}`, { label: "unapproved again" });
     await page.evaluate(`window.__db.receipts[83].isApproved = 0; window.__db.invoiceLines = {}`);
+  });
+});
+
+// ── The lines grid's layout, with the app's REAL CSS ─────────────────────────────────────────────
+// The tests above run without the app's stylesheet. These compile app/globals.css with Tailwind (as
+// `next dev` does) and mount the real screen inside the real app shell (fixtures/invoice-grid-layout
+// .harness.tsx: SidebarProvider → SidebarInset → ContentContainer, the page scroller) in a short
+// window (1200×640, about the visible content pane of the reported screen), with 30 lines.
+const LAYOUT_DB = (() => {
+  const db = JSON.parse(JSON.stringify(DB));
+  db.receipts[83].isApproved = 1; // the invoice edits its own line values (as the test above)
+  db.lines[83] = Array.from({ length: 30 }, (_, i) => ({ ...LINE, id: 501 + i, quantity: i + 1, itemTotal: (i + 1) * 51000, netItemTotal: (i + 1) * 60180 }));
+  db.invoices[1] = { id: 1, receiptType: 2, receiptNo: "INV2-00000001", isApproved: 0, approvedAt: null, inventoryReceiptId: 83, inventoryReceiptIds: [83], currentAccountId: 36, inWarehouseId: 3, receiptDate: "2026-04-27" };
+  db.nextInvoice = 2;
+  return db;
+})();
+
+async function compileAppCss() {
+  const require = createRequire(path.join(FRONTEND, "package.json"));
+  const postcss = require("postcss");
+  const tailwind = require("@tailwindcss/postcss");
+  const from = path.join(FRONTEND, "app", "globals.css");
+  return (await postcss([tailwind({ base: FRONTEND })]).process(readFileSync(from, "utf8"), { from })).css;
+}
+
+describe("Invoice lines grid layout with the app's real CSS and shell", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  let lp;
+  before(async () => {
+    const css = await compileAppCss();
+    const js = bundle(path.join(FRONTEND, "scripts", "fixtures", "invoice-grid-layout.harness.tsx"), {
+      stubs: {
+        ...STUBS,
+        "@/lib/workspace/registry": `exports.isWorkspaceRoute = () => false; exports.findRecordRoute = () => null; exports.isNewRecordPath = () => false;`,
+        "@/hooks/use-record-tab-sync": `exports.useRecordTabSync = () => {};`,
+        "@/components/layout/workspace/workspace-content-stack": `exports.WorkspaceContentStack = () => null;`,
+      },
+    });
+    lp = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(LAYOUT_DB)}; window.__params = { receiptType: "2", id: "1" };</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1200, height: 640 });
+    await lp.waitFor(`document.querySelectorAll('.ir-grid tbody tr').length >= 30 && document.querySelector('#inv-no')?.value === 'INV2-00000001'`, { timeout: 20000, label: "invoice with 30 lines" });
+  });
+  after(async () => {
+    if (lp) {
+      if (lp.consoleErrors.length) console.log("page errors:", lp.consoleErrors);
+      await lp.close();
+    }
+  });
+
+  const SC = `document.querySelector('.ir-grid [data-slot=table-container]')`;
+  const PANE = `[...document.querySelectorAll('div')].find((d) => typeof d.className === 'string' && d.className.includes('@container/main'))`;
+  const frame = () => lp.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  /** Scrolls the page so the grid starts at the top of the content pane, then the grid's own rows. */
+  const scrollTo = async ({ top, left = 0 }) => {
+    await lp.evaluate(`(() => { const p = ${PANE}, g = document.querySelector('.ir-grid'); p.scrollTop += g.getBoundingClientRect().top - p.getBoundingClientRect().top; const s = ${SC}; s.scrollTop = ${top === "end" ? "s.scrollHeight" : top}; s.scrollLeft = ${left}; })()`);
+    await frame();
+  };
+  const labels = () => lp.evaluate(`[...document.querySelectorAll('.ir-grid thead th [data-col]')].map((s) => s.textContent.trim())`);
+  const headerPinned = () => lp.evaluate(`Math.abs(document.querySelector('.ir-grid thead').getBoundingClientRect().top - ${SC}.getBoundingClientRect().top) < 1`);
+  /** Every header cell vs the last row's cell under it: [label, left diff, width diff, same column]. */
+  const alignment = () => lp.evaluate(`(() => {
+    const ths = [...document.querySelectorAll('.ir-grid thead th')];
+    const rows = document.querySelectorAll('.ir-grid tbody tr');
+    const tds = [...rows[rows.length - 1].children];
+    return { count: [ths.length, tds.length], cells: ths.map((th, i) => {
+      const a = th.getBoundingClientRect(), b = tds[i].getBoundingClientRect();
+      const hc = th.querySelector('[data-col]')?.dataset.col, bc = tds[i].matches('[data-col]') ? tds[i].dataset.col : tds[i].querySelector('[data-col]')?.dataset.col;
+      return [th.textContent.trim(), Math.abs(a.left - b.left), Math.abs(a.width - b.width), !hc || !bc || hc === bc];
+    }) };
+  })()`);
+  const assertAligned = async (when) => {
+    const a = await alignment();
+    assert.equal(a.count[0], a.count[1], `${when}: one header per body column`);
+    for (const [label, dl, dw, same] of a.cells) {
+      assert.ok(dl < 1 && dw < 1, `${when}: "${label}" header is ${dl}px / ${dw}px off its column`);
+      assert.ok(same, `${when}: "${label}" header sits over another column's cells`);
+    }
+  };
+  const manageColumns = `[...document.querySelectorAll('.ir-grid button')].find((b) => b.textContent.trim() === 'Manage Columns')`;
+  const dlgButton = (label) => `[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)} || b.getAttribute('aria-label') === ${JSON.stringify(label)})`;
+
+  it("all 30 lines scroll inside the grid with the column headers in view; the whole grid fits the content pane", async () => {
+    // Root-cause precondition: at this window the old fixed 520px scroll area (+ the grid toolbar)
+    // is taller than the visible content pane, so the page had to scroll the headers away.
+    const pane = await lp.evaluate(`${PANE}.clientHeight`);
+    assert.ok(520 + 44 > pane, `pane ${pane}px is shorter than the old grid`);
+    assert.notEqual(await lp.evaluate(`getComputedStyle(${SC}).maxHeight`), "520px");
+
+    await scrollTo({ top: "end" });
+    const g = await lp.evaluate(`(() => {
+      const p = ${PANE}.getBoundingClientRect(), s = ${SC}, sr = s.getBoundingClientRect(), grid = document.querySelector('.ir-grid').getBoundingClientRect();
+      const head = document.querySelector('.ir-grid thead').getBoundingClientRect();
+      const rows = document.querySelectorAll('.ir-grid tbody tr'), last = rows[rows.length - 1].getBoundingClientRect();
+      const ths = [...document.querySelectorAll('.ir-grid thead th')].filter((th) => { const r = th.getBoundingClientRect(); return r.left + r.width / 2 > sr.left && r.left + r.width / 2 < sr.right; });
+      const onTop = ths.every((th) => { const r = th.getBoundingClientRect(); return !!document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('thead'); });
+      return { scrolled: s.scrollTop, gridTop: grid.top - p.top, gridBottom: p.bottom - grid.bottom, headTop: head.top - sr.top, lastBottom: sr.bottom - last.bottom, lastTop: last.top - head.bottom, headers: ths.length, onTop };
+    })()`);
+    assert.ok(g.scrolled > 0, "the rows scrolled inside the grid");
+    assert.ok(Math.abs(g.gridTop) < 1 && g.gridBottom >= 0, `the whole grid is inside the content pane (${JSON.stringify(g)})`);
+    assert.ok(Math.abs(g.headTop) < 1, `headers pinned to the top of the grid's scroll area (${g.headTop}px)`);
+    assert.ok(g.lastBottom >= -1 && g.lastTop >= 0, `the last line is fully visible below the headers (${JSON.stringify(g)})`);
+    assert.ok(g.headers > 3 && g.onTop, "every header in view is painted above the rows");
+    assert.equal(await lp.evaluate(`${PANE}.scrollLeft`), 0, "the page never scrolls sideways");
+    await assertAligned("scrolled to the last line");
+  });
+
+  it("horizontal scrolling keeps every header over its own column", async () => {
+    assert.ok(await lp.evaluate(`${SC}.scrollWidth > ${SC}.clientWidth + 200`), "the grid is wider than the pane");
+    for (const left of [250, 100000]) {
+      await scrollTo({ top: "end", left });
+      assert.ok(await lp.evaluate(`${SC}.scrollLeft > 0`));
+      await assertAligned(`scrolled ${left === 100000 ? "to the right edge" : `${left}px`} right`);
+      assert.ok(await headerPinned(), "headers still pinned");
+    }
+  });
+
+  it("Manage Columns still hides, shows, reorders and resizes; headers stay aligned and pinned", async () => {
+    await scrollTo({ top: 0 });
+    const before = await labels();
+    assert.ok(before.includes("Explanation") && before.indexOf("Quantity") < before.indexOf("Unit"), JSON.stringify(before));
+
+    await lp.click(manageColumns);
+    await lp.waitFor(`!!${dlgButton("Show Explanation column")}`, { label: "Manage Columns dialog" });
+    await lp.click(dlgButton("Show Explanation column"));
+    // Reorder in the dialog: drag Unit onto Quantity (the dialog's own HTML5 drag handlers, fed
+    // dispatched drag events — headless Chrome has no native drag) → Unit goes before Quantity.
+    await lp.evaluate(`(() => {
+      const row = (label) => [...document.querySelectorAll('[role=dialog] [draggable=true]')].find((g) => g.parentElement.textContent.trim().startsWith(label + ' ') || g.parentElement.textContent.trim() === label);
+      const ev = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+      const unit = row('Unit'), qty = row('Quantity').parentElement;
+      ev(unit, 'dragstart'); ev(qty, 'dragover'); ev(qty, 'drop'); ev(unit, 'dragend');
+    })()`);
+    await lp.click(dlgButton("Save for This Session"));
+    await lp.waitFor(`!document.querySelector('[role=dialog]')`, { label: "dialog closed" });
+    await lp.waitFor(`![...document.querySelectorAll('.ir-grid thead th')].some((th) => th.textContent.trim() === 'Explanation')`, { label: "Explanation hidden" });
+    const after1 = await labels();
+    assert.ok(after1.indexOf("Unit") < after1.indexOf("Quantity"), `reordered: ${JSON.stringify(after1)}`);
+    await scrollTo({ top: "end", left: 300 });
+    await assertAligned("after hide + reorder");
+    assert.ok(await headerPinned(), "headers still pinned");
+
+    // Show it again.
+    await lp.click(manageColumns);
+    await lp.waitFor(`!!${dlgButton("Show Explanation column")}`, { label: "dialog again" });
+    await lp.click(dlgButton("Show Explanation column"));
+    await lp.click(dlgButton("Save for This Session"));
+    await lp.waitFor(`!document.querySelector('[role=dialog]') && [...document.querySelectorAll('.ir-grid thead th')].some((th) => th.textContent.trim() === 'Explanation')`, { label: "Explanation shown, dialog closed" });
+
+    // Resize Quantity by dragging its header's handle 80px right.
+    const th = `[...document.querySelectorAll('.ir-grid thead th')].find((t) => t.textContent.trim() === 'Quantity')`;
+    await lp.evaluate(`${th}.scrollIntoView({ block: 'nearest', inline: 'center' })`);
+    await frame();
+    const w0 = await lp.evaluate(`${th}.getBoundingClientRect().width`);
+    await lp.drag(`${th}.querySelector('.ir-resize-handle')`, 80);
+    await lp.waitFor(`${th}.getBoundingClientRect().width > ${w0 + 60}`, { label: "Quantity wider" });
+    await scrollTo({ top: "end", left: 400 });
+    await assertAligned("after resize");
+    assert.ok(await headerPinned(), "headers still pinned");
+  });
+
+  it("editing a line after scrolling down still saves it on the invoice", async () => {
+    await scrollTo({ top: "end" });
+    await lp.evaluate(`window.__calls = []; window.__toasts = []`);
+    await lp.click(`[...document.querySelectorAll('.ir-grid tbody [data-col=price]')].at(-1)`);
+    await lp.waitFor(`!!document.querySelector('.ir-grid table input:not([disabled])')`, { label: "price editor" });
+    await lp.evaluate(`document.querySelector('.ir-grid table input:not([disabled])').select()`);
+    await lp.type("42000");
+    await lp.press("Enter");
+    await lp.waitFor(`(window.__calls || []).some((c) => c[0] === 'invoice.updateLine')`, { label: "saved on the invoice" });
+    const upd = (await lp.evaluate(`window.__calls`)).find((c) => c[0] === "invoice.updateLine");
+    assert.deepEqual([upd[1], upd[2], upd[3].unitPrice], [1, 530, 42000], "invoice 1, the LAST line (530), the new price");
+    assert.equal((await lp.evaluate(`window.__toasts`)).filter((t) => t[0] === "error").length, 0);
   });
 });

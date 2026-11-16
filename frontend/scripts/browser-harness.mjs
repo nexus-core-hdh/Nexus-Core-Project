@@ -68,14 +68,15 @@ const BROWSERS = [
 ].filter(Boolean);
 export const findBrowser = () => BROWSERS.find((b) => existsSync(b)) ?? null;
 
-/** Opens `html` in a fresh headless browser profile; returns a small driver. Always call close(). */
-export async function openPage(html) {
+/** Opens `html` in a fresh headless browser profile; returns a small driver. Always call close().
+ *  `{ width, height }`: the browser window size (default 1200×900). */
+export async function openPage(html, { width = 1200, height = 900 } = {}) {
   const exe = findBrowser();
   if (!exe) throw new Error("No Chrome/Edge found (set CHROME_PATH).");
   const dir = mkdtempSync(path.join(os.tmpdir(), "browser-harness-"));
   const page = path.join(dir, "index.html");
   writeFileSync(page, html);
-  const proc = spawn(exe, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=1200,900", "about:blank"], { stdio: "ignore" });
+  const proc = spawn(exe, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore" });
   // Chrome writes this file once its DevTools port is open; on Windows it can still be locked
   // (EBUSY) or half-written right after it appears — retry until it reads as a port number.
   const portFile = path.join(dir, "profile", "DevToolsActivePort");
@@ -143,5 +144,15 @@ export async function openPage(html) {
     await new Promise((r) => setTimeout(r, 300));
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   };
-  return { evaluate, waitFor, click, press, type, sleep, screenshot, close, consoleErrors, browser: exe };
+  /** A real mouse drag: press at the centre of the element (not scrolled into view), move by dx/dy
+   *  in steps, release — e.g. a column's resize handle. */
+  const drag = async (elementExpression, dx, dy = 0) => {
+    const rect = await evaluate(`(() => { const e = ${elementExpression}; if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    if (!rect) throw new Error(`drag: no element for ${elementExpression}`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
+    for (let i = 1; i <= 5; i++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x + (dx * i) / 5, y: rect.y + (dy * i) / 5, button: "left", buttons: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x + dx, y: rect.y + dy, button: "left", clickCount: 1 });
+  };
+  return { evaluate, waitFor, click, press, type, drag, sleep, screenshot, close, consoleErrors, browser: exe };
 }
