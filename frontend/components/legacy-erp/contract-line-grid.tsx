@@ -21,6 +21,7 @@ import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useGridUdf, isUdfColumnKey, type UdfColumnKey } from "@/hooks/use-grid-udf";
 import { UdfGridCell } from "@/components/custom-fields/udf-grid-cell";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { Search, Plus, Trash2, ListOrdered } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -126,7 +127,7 @@ const MIN_WIDTHS: Record<ColKey, number> = {
   forex: 80, vatType: 90, vatPct: 66, itemAmount: 96, received: 90,
   deliveryDate: 110, specialCode: 90, explanation: 140,
 };
-const DEL_W = 40;
+const DEL_W = 76;
 
 const ROW_H = "h-11";
 const HEADER_H = "h-10";
@@ -207,6 +208,8 @@ export interface ContractLineGridHandle {
   validateUdf: () => boolean;
   /** Stores the grid UDF values of every saved line — part of the document's Save. */
   saveUdf: (contractId: number) => Promise<boolean>;
+  /** Saved contract: writes the lines not saved yet (e.g. a Copy Line not edited since) — part of Save. */
+  savePending: () => Promise<void>;
 }
 
 export const ContractLineGrid = forwardRef<ContractLineGridHandle, Props>(function ContractLineGrid(
@@ -401,7 +404,15 @@ export const ContractLineGrid = forwardRef<ContractLineGridHandle, Props>(functi
     commitDrafts,
     validateUdf: () => udf.validate(savedRowIds()),
     saveUdf: (id: number) => udf.save(id, savedRowIds()),
-  }), [rows, udf]);
+    savePending: async () => { for (const r of rows) if (r.__rowId == null && !isBlankLine(r)) await persistRow(r.clientId, r); },
+  }), [rows, udf, persistRow]);
+
+  // Copy Line: a new unsaved line right below the original with its business values — never its
+  // database line (__rowId) or the quantity already received against the original contract line.
+  const copyRow = (clientId: string) => setRows((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null, receivedQuantity: "" });
+  });
 
   const addRow = () => setRows((prev) => [...prev, emptyLine()]);
 
@@ -645,7 +656,7 @@ export const ContractLineGrid = forwardRef<ContractLineGridHandle, Props>(functi
                   </TableHead>
                 );
               })}
-              {!readOnly && <TableHead className="h-10 w-10" />}
+              {!readOnly && <TableHead className="h-10 w-[76px]" />}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -959,9 +970,12 @@ export const ContractLineGrid = forwardRef<ContractLineGridHandle, Props>(functi
                 })}
                 {!readOnly && (
                   <TableCell className="py-1.5">
-                    <Button variant="ghost" size="icon" className="h-8 w-8 opacity-60 group-hover:opacity-100 transition-opacity" onClick={() => setPendingDeleteId(row.clientId)}>
-                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                    </Button>
+                    <div className="flex items-center justify-center">
+                      {!isBlankLine(row) && <CopyLineButton className="h-8 w-8 opacity-60 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity" onCopy={() => copyRow(row.clientId)} />}
+                      <Button variant="ghost" size="icon" title="Delete" aria-label="Delete line" className="h-8 w-8 opacity-60 group-hover:opacity-100 transition-opacity" onClick={() => setPendingDeleteId(row.clientId)}>
+                        <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                      </Button>
+                    </div>
                   </TableCell>
                 )}
               </TableRow>

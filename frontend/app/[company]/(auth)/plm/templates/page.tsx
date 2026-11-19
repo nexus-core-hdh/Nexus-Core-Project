@@ -26,6 +26,7 @@ import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Plus, Trash2, Save, FilePlus2, Copy, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 
 interface LineRow {
   clientId: string;
@@ -144,6 +145,8 @@ export default function PlmTemplateScreen() {
 
   const addRow = () => setLines((prev) => [...prev, emptyLine()]);
   const removeRow = (clientId: string) => setLines((prev) => prev.filter((r) => r.clientId !== clientId));
+  // Copy Line: the line's values as a new line (fresh clientId, no saved row id); save() rewrites the list.
+  const copyRow = (clientId: string) => setLines((prev) => { const i = prev.findIndex((r) => r.clientId === clientId); return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null }); });
   const updateRow = (clientId: string, patch: Partial<LineRow>) =>
     setLines((prev) => prev.map((r) => (r.clientId === clientId ? { ...r, ...patch } : r)));
 
@@ -353,7 +356,7 @@ export default function PlmTemplateScreen() {
                 <th className={cn(HEAD, "w-32")}>Explanation</th>
                 <th className={cn(HEAD, "w-24")}>Special Code</th>
                 <th className={cn(HEAD, "w-14 text-center")}>In Use</th>
-                <th className={cn(HEAD, "w-8")} />
+                <th className={cn(HEAD, "w-14")} />
               </tr>
             </thead>
             <tbody>
@@ -416,9 +419,12 @@ export default function PlmTemplateScreen() {
                       <Switch className="scale-75" checked={r.inUse} onCheckedChange={(v) => updateRow(r.clientId, { inUse: v })} />
                     </td>
                     <td className={cn(CELL, "px-0.5")}>
-                      <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100" onClick={() => setConfirmDeleteRow(r.clientId)}>
-                        <Trash2 className="h-3 w-3 text-destructive" />
-                      </Button>
+                      <div className="flex items-center">
+                        <CopyLineButton className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" iconClassName="h-3 w-3" onCopy={() => copyRow(r.clientId)} />
+                        <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Delete" aria-label="Delete line" onClick={() => setConfirmDeleteRow(r.clientId)}>
+                          <Trash2 className="h-3 w-3 text-destructive" />
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 );

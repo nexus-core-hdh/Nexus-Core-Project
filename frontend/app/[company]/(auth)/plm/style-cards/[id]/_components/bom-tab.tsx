@@ -20,6 +20,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Checkbox } from "@/components/ui/checkbox";
 import { YarnRecipeDialog } from "@/components/legacy-erp/yarn-recipe-dialog";
 import { RowContextMenu, type RowAction } from "@/components/legacy-erp/row-actions";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { applyWaste } from "@/lib/legacy-erp/waste-calc";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useGridUdf, isUdfColumnKey, type UdfColumnKey } from "@/hooks/use-grid-udf";
@@ -549,7 +550,7 @@ const MIN_WIDTHS: Record<ColKey, number> = {
   orderCondition: 90, condition: 80, reasonRevision: 100, dyeingInstruction: 110, remarks: 110,
   category: 80, bodyColor: 80, printColor: 80, dyeingProcess: 90,
 };
-const DEL_W = 40;
+const DEL_W = 64; // Copy Line + Delete
 
 // Extra per-column TableCell classes — the same overrides the original hardcoded markup used
 // (select cells get "p-1", the two read-only computed columns get right-aligned mono text).
@@ -918,6 +919,16 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   }));
   const addRow = (lineType: string) => setRows((rs) => [...rs, blankRow(lineType)]);
   const removeRow = (id: string) => setRows((rs) => rs.filter((r) => r.id !== id));
+  // Copy Line: every BOM field of the row, as a NEW line (fresh client id — the id is the persisted
+  // line's identity, which save() keeps, so the copy becomes its own StyleBomLine/SampleBomLine/
+  // MA_RecipeItem on Save). Its own extra-colour list (not shared with the original). Grid UDF values
+  // stay with the saved original — they are editable only once a row is saved, as for any new row.
+  const copyRow = (id: string) => setRows((rs) => {
+    const index = rs.findIndex((r) => r.id === id);
+    if (index < 0) return rs;
+    const src = rs[index];
+    return insertCopyAfter(rs, index, { ...src, id: uid(), extraColorCardIds: [...src.extraColorCardIds] });
+  });
 
   // Shared by BOTH selection paths — the inline AutocompleteTextCell (type-to-search) and the
   // Search-icon CardLookupDialog (full grid) below — so a Fabric/Trim Card picked either way
@@ -1815,7 +1826,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                         </TableHead>
                       );
                     })}
-                    <TableHead className="w-10"></TableHead>
+                    <TableHead className="w-16"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1843,7 +1854,12 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                             </TableCell>
                           );
                         })}
-                        <TableCell className="p-0 text-center"><Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeRow(r.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button></TableCell>
+                        <TableCell className="p-0 text-center">
+                          <div className="flex items-center justify-center">
+                            <CopyLineButton onCopy={() => copyRow(r.id)} />
+                            <Button variant="ghost" size="icon" className="h-7 w-7" title="Delete" aria-label="Delete line" onClick={() => removeRow(r.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button>
+                          </div>
+                        </TableCell>
                       </TableRow>
                     );
                     return rowActions.length ? (

@@ -23,6 +23,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { Search, Plus, Trash2, ListOrdered, Layers, X } from "lucide-react";
 import { InventoryCardsLookupDialog } from "@/components/legacy-erp/inventory-cards-lookup-dialog";
 import { WorkOrdersLookupDialog } from "@/components/legacy-erp/work-orders-lookup";
@@ -348,7 +349,7 @@ const EDITOR_WRAP = "flex h-12 items-stretch";
 const CHART_OF_ACCOUNTS_PATH = "/finance-erp/general-ledger/chart-of-accounts";
 type GlOption = { id: number; code: string; name: string };
 const glLabel = (g: { code?: string | null; name?: string | null }) => (g.code ? `${g.code} — ${g.name ?? ""}` : g.name ?? "");
-const DEL_W = 44;
+const DEL_W = 64;
 
 // Same "no lookup/enum table for item type" situation as Purchase Order's own grid — Inventory
 // only, matching the reference screenshot (no Service/Fixed Asset rows shown there).
@@ -653,6 +654,8 @@ export interface InventoryReceiptLineGridHandle {
   validateUdf: () => boolean;
   /** Stores the grid UDF values of every saved line — part of the document's Save. */
   saveUdf: (inventoryReceiptId: number) => Promise<boolean>;
+  /** Saved receipt: writes the lines not saved yet (e.g. a Copy Line not edited since) — part of Save. */
+  savePending: () => Promise<void>;
 }
 
 export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandle, Props>(function InventoryReceiptLineGrid(
@@ -1284,7 +1287,23 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
     importRelatedLines, getImportedPurchaseReceiptItemIds, clearRelatedImportedLines,
     validateUdf: () => udf.validate(savedRowIds()),
     saveUdf: (id: number) => udf.save(id, savedRowIds()),
-  }), [rows, inventoryReceiptId, api, udf]);
+    savePending: async () => { for (const r of rows) if (r.__rowId == null && !isBlankLine(r)) await persistRow(r.clientId, r); },
+  }), [rows, inventoryReceiptId, api, udf, persistRow]);
+
+  // Copy Line: a new unsaved, manually-entered line right below the original with its business
+  // values (item, quantity, unit, price, VAT, colour, work order, account, …). Never copied: the
+  // database line (__rowId) and its server row (extra), the Purchase Order / related-receipt source
+  // links (a copy would receive / return the same source line twice), and the original's saved
+  // variant rows (they belong to that line) — Variant1 is picked again on the copy.
+  const copyRow = (clientId: string) => setRows((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    if (i < 0) return prev;
+    return insertCopyAfter(prev, i, {
+      ...prev[i], clientId: uid(), __rowId: null, extra: {},
+      orderReceiptItemId: null, poReceiptNo: "", purchaseReceiptItemId: null, sourceReceiptNo: "", sourceReceiptType: null,
+      pendingVariants: [], variantLines: [], variant1Name: "",
+    });
+  });
 
   const addRow = () => setRows((prev) => [...prev, manualLine()]);
 
@@ -2130,7 +2149,8 @@ export const InventoryReceiptLineGrid = forwardRef<InventoryReceiptLineGridHandl
 
                   {rowsEditable && (
                     <TableCell className={cn("text-center", CELL_BORDER)}>
-                      <div className="flex h-full items-center justify-center">
+                      <div className="flex h-full items-center justify-center gap-0.5">
+                        {!isBlankLine(r) && <CopyLineButton className="h-6 w-6" iconClassName="h-4 w-4" onCopy={() => copyRow(r.clientId)} />}
                         {rows.length > 1 && (
                           <Trash2 role="button" tabIndex={0} aria-label="Delete line"
                             onClick={() => setPendingDeleteId(r.clientId)}

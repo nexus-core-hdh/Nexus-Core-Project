@@ -16,6 +16,7 @@ import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
 import { useWorkspaceRecordLabel } from "@/hooks/use-workspace-tab-title";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { cn } from "@/lib/utils";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const num = (v: any) => (v === null || v === undefined || v === "" ? 0 : Number(v));
@@ -48,7 +49,7 @@ const MIN_WIDTHS: Record<ColKey, number> = {
 };
 const COLUMN_BY_KEY = new Map(COLUMNS.map((c) => [c.key, c]));
 const FIXED_COLS: ColKey[] = ["processCode", "processName"];
-const DEL_W = 36;
+const DEL_W = 60; // Copy Line + Delete
 
 interface RouteLookupRow extends CardLookupRow { raw: any }
 
@@ -115,6 +116,9 @@ export default function RouteCardDetailPage() {
   const update = (id: string, patch: Partial<LineRow>) => setLines((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   const addRow = () => setLines((rs) => [...rs, blankLine()]);
   const removeRow = (id: string) => setLines((rs) => rs.filter((r) => r.id !== id));
+  // Copy Line: the line's values as a NEW line — fresh client id and no recId, so the diff-based save adds
+  // it (never updates or re-links the original's saved line).
+  const copyRow = (id: string) => setLines((rs) => { const i = rs.findIndex((r) => r.id === id); if (i < 0) return rs; const { recId: _saved, ...src } = rs[i]; return insertCopyAfter(rs, i, { ...src, id: uid() }); });
 
   const applyProcessSelection = (rowId: string, processId: string, code: string, name: string) => {
     update(rowId, { processId, processCode: code, processName: name });
@@ -342,7 +346,7 @@ export default function RouteCardDetailPage() {
                     <td key={col.key} className={td}>{renderCell(r, col.key)}</td>
                   ))}
                   <td className={`${td} text-center`}>
-                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => removeRow(r.id)}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button>
+                    <div className="flex items-center justify-center"><CopyLineButton className="h-6 w-6" iconClassName="h-3 w-3" onCopy={() => copyRow(r.id)} /><Button variant="ghost" size="icon" className="h-6 w-6" title="Delete" aria-label="Delete line" onClick={() => removeRow(r.id)}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button></div>
                   </td>
                 </tr>
               ))}

@@ -16,6 +16,7 @@ import { ModuleHeader } from "@/components/legacy-erp/module-header";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { formatAmount } from "@/lib/finance-erp/utils/format";
@@ -93,7 +94,7 @@ export default function SalesTaxInvoiceFormPage() {
 
       <div className="overflow-hidden rounded-lg border">
         <Table>
-          <TableHeader><TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0"><TableHead>Item Code</TableHead><TableHead>Item Name</TableHead><TableHead className="text-right">Taxable Amount</TableHead><TableHead className="w-10" /></TableRow></TableHeader>
+          <TableHeader><TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0"><TableHead>Item Code</TableHead><TableHead>Item Name</TableHead><TableHead className="text-right">Taxable Amount</TableHead><TableHead className="w-16" /></TableRow></TableHeader>
           <TableBody className="[&>tr>td]:border-r [&>tr>td:last-child]:border-r-0">
             {doc.items.map((it, i) => (
               <TableRow key={it.id}>
@@ -101,7 +102,10 @@ export default function SalesTaxInvoiceFormPage() {
                 <TableCell className="p-1.5"><EditableGridInput value={it.itemName} onChange={(v) => set("items", doc.items.map((x, xi) => xi === i ? { ...x, itemName: v } : x))} className="h-8" /></TableCell>
                 <TableCell className="p-1.5 text-right"><EditableGridInput type="number" align="right" value={it.taxableAmount} onChange={(v) => set("items", doc.items.map((x, xi) => xi === i ? { ...x, taxableAmount: Number(v) || 0 } : x))} className="h-8" /></TableCell>
                 <TableCell className="text-center">
-                  <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground hover:text-destructive" title="Remove line" disabled={doc.items.length <= 1} onClick={() => set("items", doc.items.filter((_, xi) => xi !== i))}><Trash2 className="h-3.5 w-3.5" /></Button>
+                  <div className="flex items-center justify-center">
+                    <CopyLineButton onCopy={() => set("items", insertCopyAfter(doc.items, i, { ...it, id: makeId("sti-ln") }))} />
+                    <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground hover:text-destructive" title="Remove line" aria-label="Remove line" disabled={doc.items.length <= 1} onClick={() => set("items", doc.items.filter((_, xi) => xi !== i))}><Trash2 className="h-3.5 w-3.5" /></Button>
+                  </div>
                 </TableCell>
               </TableRow>
             ))}

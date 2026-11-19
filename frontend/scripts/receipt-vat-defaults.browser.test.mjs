@@ -105,4 +105,32 @@ describe("Receipt line grid: company default VAT and calculated VAT", { skip: br
     const t = await page.evaluate(`window.__totals`);
     assert.deepEqual([t.subTotal, t.vatTotal, t.grandTotal], [34169.4915, 2430.5085, 36600], "Σ base / Σ VAT / Σ gross");
   });
+
+  it("Copy Line: a Pending-Orders line copies right below it as a manual line — values kept, PO link and saved variants not; saved only by Save", async () => {
+    const db = { lines: [
+      line(1, 1, { vatRate: 5, vatIncluded: 0, orderReceiptItemId: 501, variants: [{ id: 77, inventoryVariantId: 3, quantity: 20 }] }),
+      line(2, 2, { vatRate: null, vatIncluded: 0 }),
+    ] };
+    await page.evaluate(`window.__db = ${JSON.stringify(db)}; window.__calls = []; window.__totals = null; document.querySelector('#screen tbody')?.setAttribute('data-old', '1'); window.__open({ receiptId: 1, defaults: null })`);
+    await page.waitFor(`(() => { const tb = document.querySelector('#screen tbody'); return !!tb && !tb.hasAttribute('data-old') && /line 2/.test(tb.textContent); })()`, { timeout: 10000, label: "grid loaded" });
+    const n = await rows();
+    const firstCells = `[...document.querySelectorAll('#screen tbody tr')]`;
+    await page.click(`${firstCells}[0].querySelector('[data-row-action="copy-line"]')`);
+    await page.waitFor(`document.querySelectorAll('#screen tbody tr').length === ${n + 1}`, { label: "copy inserted" });
+    const texts = await page.evaluate(`${firstCells}.slice(0, 3).map((tr) => tr.querySelector('[data-col="explanation"]')?.textContent.trim())`);
+    assert.deepEqual(texts, ["line 1", "line 1", "line 2"], "the copy is right below its original");
+    assert.deepEqual([await page.evaluate(`${firstCells}[1].querySelector('[data-col="vatPct"]').textContent.trim()`)], ["5"]);
+    await page.waitFor(`window.__totals && window.__totals.items === 3`, { label: "totals include the copy" });
+    assert.equal((await page.evaluate(`(window.__calls || []).filter((c) => c[0] !== 'listItems')`)).length, 0, "copying saves nothing");
+
+    await page.evaluate(`window.__grid.current.savePending()`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'createItem')`, { label: "copy saved" });
+    const created = await page.evaluate(`window.__calls.filter((c) => c[0] === 'createItem')`);
+    assert.equal(created.length, 1);
+    const d = created[0][1];
+    assert.deepEqual({ inv: d.inventoryId, q: d.quantity, p: d.unitPrice, v: d.vatRate, e: d.explanation }, { inv: 71, q: 20, p: 600, v: 5, e: "line 1" });
+    assert.equal(d.orderReceiptItemId, undefined, "the copy does not receive the same PO line again");
+    assert.equal(d.purchaseReceiptItemId, undefined);
+    assert.equal((await page.evaluate(`window.__calls.filter((c) => c[0] === 'updateItem')`)).length, 0, "the original line is not touched");
+  });
 });

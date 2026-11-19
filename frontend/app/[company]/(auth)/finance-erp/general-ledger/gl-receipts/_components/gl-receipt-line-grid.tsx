@@ -2,7 +2,7 @@
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ListOrdered, Play, Search, Trash2 } from "lucide-react";
+import { Copy, ListOrdered, Play, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AutocompleteTextCell, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import { useMasterLookupField } from "@/hooks/use-master-lookup-field";
@@ -179,6 +180,9 @@ export interface GlReceiptLineGridHandle {
   commitDrafts: (receiptId: number) => Promise<number>;
   /** Lines with something typed in that are not saved (no account yet, or a new receipt). */
   hasUnsaved: () => boolean;
+  /** Saved receipt: writes the not-yet-saved lines that have an account (e.g. a Copy Line not edited
+   *  since) through the per-line save; returns how many unsaved lines are left. */
+  savePending: () => Promise<number>;
   /** Re-reads the saved lines (e.g. after a line's party changed). */
   reload: () => Promise<void>;
 }
@@ -378,6 +382,10 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
       await load(id);
       return failed;
     },
+    savePending: async () => {
+      for (const l of linesRef.current) if (l.id == null && !isBlank(l) && l.accountId) await persist(l.clientId);
+      return linesRef.current.filter((l) => l.id == null && !isBlank(l)).length;
+    },
     hasUnsaved: () => linesRef.current.some((l) => !isBlank(l) && (l.id == null || !l.accountId)),
   }));
 
@@ -392,6 +400,17 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
     savedRef.current.delete(line.clientId);
     setLines((prev) => withTrailingBlank(prev.filter((l) => l.clientId !== line.clientId)));
     setSelected(null);
+  };
+
+  // Copy Line: a new unsaved line right below the selected one with its business values. It is not
+  // the original's database line (id), not a generated voucher's source invoice line, and has no
+  // party yet (a party is chosen on a saved line) — it is written by the per-line save / Save.
+  const copyLine = () => {
+    const src = selectedLine;
+    if (!src || isBlank(src) || src.source) return;
+    const copy: Line = { ...src, clientId: uid(), id: null, source: null, party: null };
+    setLines((prev) => withTrailingBlank(insertCopyAfter(prev, prev.findIndex((l) => l.clientId === src.clientId), copy)));
+    setSelected(copy.clientId);
   };
 
   // Manual GL receipts keep their existing layout ("glReceiptLineGrid", unchanged column set); a
@@ -545,12 +564,21 @@ export const GlReceiptLineGrid = forwardRef<GlReceiptLineGridHandle, Props>(func
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Columns is a view setting, so it stays available on a read-only (e.g. locked) receipt;
-          Delete Line only while the receipt can be edited. */}
+          Copy / Delete Line only while the receipt can be edited. */}
       {(!readOnly || invoiceColumns) && (
         <div className="flex items-center justify-end gap-1 border-b bg-muted/40 px-1 py-0.5">
           <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={columns.manageColumns.openModal}>
             <ListOrdered className="mr-1 h-3 w-3" />Columns
           </Button>
+          {!readOnly && (
+            <Button
+              variant="ghost" size="sm" className="h-6 px-2 text-[11px]" data-row-action="copy-line"
+              disabled={!selectedLine || isBlank(selectedLine) || !!selectedLine.source}
+              onClick={copyLine}
+            >
+              <Copy className="mr-1 h-3 w-3" />Copy Line
+            </Button>
+          )}
           {!readOnly && (
             <Button
               variant="ghost" size="sm" className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"

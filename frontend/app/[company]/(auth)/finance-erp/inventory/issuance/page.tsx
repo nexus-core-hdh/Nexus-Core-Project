@@ -20,6 +20,7 @@ import { FinanceValidationError } from "@/lib/finance-erp/utils/validation";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { WAREHOUSES, DEPARTMENTS, EMPLOYEES, INVENTORY_ITEMS } from "@/lib/finance-erp/mock/master-data";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 import {
   getIssuance, createIssuance, updateIssuance, newIssuanceLine,
   type IssuanceLine, type IssuanceStatus, type IssuanceInput,
@@ -115,7 +116,7 @@ export default function IssuanceFormPage() {
 
       <div>
         <div className="mb-2 text-sm font-semibold">Items</div>
-        <LineItemsTable columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newIssuanceLine()])} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))} />
+        <LineItemsTable columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newIssuanceLine()])} onCopyRow={(i) => setItems((p) => insertCopyAfter(p, i, { ...p[i], id: newIssuanceLine().id }))} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))} />
       </div>
 
       <div className="space-y-2">

@@ -10,6 +10,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { AutocompleteTextCell, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
@@ -90,6 +91,9 @@ export interface CaReceiptItemsApi {
 export interface CaReceiptLineGridHandle {
   commitDrafts: (receiptId: number) => Promise<number>;
   hasUnsaved: () => boolean;
+  /** Saved receipt: writes the not-yet-saved lines that can be saved (e.g. a Copy Line not edited
+   *  since) through the per-line save; returns how many unsaved lines are left. */
+  savePending: () => Promise<number>;
   reload: () => Promise<void>;
 }
 export interface CaTotals { debit: number; credit: number; forexDebit: number; forexCredit: number }
@@ -255,8 +259,21 @@ export const CaReceiptLineGrid = forwardRef<CaReceiptLineGridHandle, Props>(func
   useImperativeHandle(ref, () => ({
     commitDrafts,
     hasUnsaved: () => linesRef.current.some((l) => l.id == null && !isBlank(l)),
+    savePending: async () => {
+      for (const l of linesRef.current) if (l.id == null && !isBlank(l) && l.currentAccountId) await persist(l);
+      return linesRef.current.filter((l) => l.id == null && !isBlank(l)).length;
+    },
     reload: () => load(receiptId),
   }));
+
+  // Copy Line: a new unsaved line right below the original with its business values — never the
+  // original's database line (id) or its line order number (the server numbers a new line).
+  const copyLine = (src: Line) => {
+    const copy: Line = { ...src, clientId: uid(), id: null, itemOrderNo: null };
+    committed.current.set(copy.clientId, copy);
+    setLines((prev) => withTrailingBlank(insertCopyAfter(prev, prev.findIndex((x) => x.clientId === src.clientId), copy)));
+    setSelected(copy.clientId);
+  };
 
   const confirmRemove = async () => {
     const l = pendingDelete;
@@ -289,7 +306,7 @@ export const CaReceiptLineGrid = forwardRef<CaReceiptLineGridHandle, Props>(func
   const widthsKey = JSON.stringify(grid.colWidths);
   const firstWidths = useRef(widthsKey);
   useEffect(() => { if (widthsKey !== firstWidths.current) grid.persistWidthsSession(); }, [widthsKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  const DEL_W = 30;
+  const DEL_W = 52;
   const IND_W = 16;
 
   const CELL = "h-[26px] border-b border-r p-0 align-middle";
@@ -403,9 +420,12 @@ export const CaReceiptLineGrid = forwardRef<CaReceiptLineGridHandle, Props>(func
                 {!readOnly && (
                   <td className="h-[26px] border-b p-0 text-center">
                     {!isBlank(l) && (
-                      <Button variant="ghost" size="icon" className="h-5 w-5 text-muted-foreground hover:text-destructive" aria-label="Delete line" onClick={() => setPendingDelete(l)}>
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
+                      <div className="flex items-center justify-center">
+                        <CopyLineButton className="h-5 w-5" iconClassName="h-3 w-3" onCopy={() => copyLine(l)} />
+                        <Button variant="ghost" size="icon" className="h-5 w-5 text-muted-foreground hover:text-destructive" title="Delete" aria-label="Delete line" onClick={() => setPendingDelete(l)}>
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
                     )}
                   </td>
                 )}

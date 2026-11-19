@@ -8,6 +8,7 @@ import { ListOrdered, Plus, Save, Trash2 } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
 import { GridInput, uid } from "./grid-input";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
 
@@ -30,7 +31,7 @@ const COLUMN_BY_KEY = new Map(COLUMNS.map((c) => [c.key, c]));
 const FIXED_COLS: ColKey[] = ["designDetailTypeId"];
 const DEFAULT_WIDTHS: Record<ColKey, number> = { designDetailTypeId: 180, description: 220, imageUrl: 160, notes: 220 };
 const MIN_WIDTHS: Record<ColKey, number> = { designDetailTypeId: 140, description: 160, imageUrl: 120, notes: 160 };
-const DEL_W = 40;
+const DEL_W = 64; // Copy Line + Delete
 
 // The "Attributes" tab the reference doc asks for, built directly on StyleCardDetail — an
 // already-existing Prisma model + already-existing backend endpoints
@@ -67,6 +68,8 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
   const update = (id: string, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   const addRow = () => setRows((rs) => [...rs, { id: uid(), designDetailTypeId: types[0]?.id || "", description: "", imageUrl: "", notes: "" }]);
   const removeRow = (id: string) => setRows((rs) => rs.filter((r) => r.id !== id));
+  // Copy Line: the row's values as a new row (fresh client id; Save replaces the whole list, so it becomes its own detail).
+  const copyRow = (id: string) => setRows((rs) => { const i = rs.findIndex((r) => r.id === id); return i < 0 ? rs : insertCopyAfter(rs, i, { ...rs[i], id: uid() }); });
 
   const save = async () => {
     if (rows.some((r) => !r.designDetailTypeId)) return toast.error("Every row needs a Detail Type");
@@ -168,7 +171,7 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
                   </TableHead>
                 );
               })}
-              <TableHead className="w-10"></TableHead>
+              <TableHead className="w-16"></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -181,7 +184,7 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
                     {renderCell(r, col.key)}
                   </TableCell>
                 ))}
-                <TableCell className="p-0 text-center"><Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeRow(r.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button></TableCell>
+                <TableCell className="p-0 text-center"><div className="flex items-center justify-center"><CopyLineButton onCopy={() => copyRow(r.id)} /><Button variant="ghost" size="icon" className="h-7 w-7" title="Delete" aria-label="Delete line" onClick={() => removeRow(r.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button></div></TableCell>
               </TableRow>
             ))}
           </TableBody>

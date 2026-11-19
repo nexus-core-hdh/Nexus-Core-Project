@@ -25,6 +25,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
 import { WorkOrdersLookupDialog } from "@/components/legacy-erp/work-orders-lookup";
 import { Search, Plus, Trash2, ListOrdered } from "lucide-react";
@@ -127,7 +128,7 @@ const MIN_WIDTHS: Record<ColKey, number> = {
   rate: 80, price: 90, forex: 76, forexPrice: 104, vatType: 90, vatPct: 66,
   itemAmount: 108, received: 116, mfgOrder: 150, workOrder: 104,
 };
-const DEL_W = 44;
+const DEL_W = 64;
 
 // Every column is its own bounded spreadsheet cell: right + bottom border on every cell
 // (header and body alike), plus a left border added only to the very first column so the
@@ -332,6 +333,8 @@ export interface PurchaseOrderLineGridHandle {
   validateUdf: () => boolean;
   /** Stores the grid UDF values of every saved line — part of the document's Save. */
   saveUdf: (orderReceiptId: number) => Promise<boolean>;
+  /** Saved order: writes the lines not saved yet (e.g. a Copy Line not edited since) — part of Save. */
+  savePending: () => Promise<void>;
 }
 
 export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Props>(function PurchaseOrderLineGrid(
@@ -678,7 +681,15 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
     commitDrafts,
     validateUdf: () => udf.validate(savedRowIds()),
     saveUdf: (id: number) => udf.save(id, savedRowIds()),
-  }), [rows, udf]);
+    savePending: async () => { for (const r of rows) if (r.__rowId == null && !isBlankLine(r)) await persistRow(r.clientId, r); },
+  }), [rows, udf, persistRow]);
+
+  // Copy Line: a new unsaved line right below the original with its business values — never its
+  // database line (__rowId) or the quantity already received against the original order line.
+  const copyRow = (clientId: string) => setRows((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null, receivedQuantity: "" });
+  });
 
   // Unconditional append — same as Costing Sheet's own addRaw/addLabor/addOther.
   const addRow = () => setRows((prev) => [...prev, manualLine()]);
@@ -1575,7 +1586,8 @@ export const PurchaseOrderLineGrid = forwardRef<PurchaseOrderLineGridHandle, Pro
                       action column. Scrolls with the rest of the row; no pinning. */}
                   {!readOnly && (
                     <TableCell className={cn("text-center", CELL_BORDER)}>
-                      <div className="flex h-full items-center justify-center">
+                      <div className="flex h-full items-center justify-center gap-0.5">
+                        {!isBlankLine(r) && <CopyLineButton className="h-6 w-6" iconClassName="h-4 w-4" onCopy={() => copyRow(r.clientId)} />}
                         {rowsAtRest > 1 && (
                           <Trash2
                             role="button"

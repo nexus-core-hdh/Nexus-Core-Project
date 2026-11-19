@@ -16,6 +16,7 @@ import { legacyErpApi } from "@/lib/nexuscore-api";
 import { normalizeNonNegative } from "@/lib/numeric-guards";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 interface Row {
   key: string; id: number | null;
   factoryId: number | null; factoryCode: string; factoryName: string;
@@ -119,9 +120,13 @@ export function PriceContractDialog({ workOrderId, workOrderNo, onClose }: { wor
                   <td className={td}><input disabled={ro} className={cell} value={r.explanation} onChange={(e) => patch(r.key, { explanation: e.target.value })} /></td>
                   <td className={`${td} text-center`}>
                     {(r.id != null || r.factoryId != null || r.price !== "" || r.explanation) && (
-                      <Button variant="ghost" size="icon" className="h-6 w-6" disabled={ro} onClick={() => { if (r.id != null) setDeleted((d) => [...d, r.id!]); setRows((rs) => rs.filter((x) => x.key !== r.key)); }}>
-                        <Trash2 className="h-3 w-3 text-muted-foreground" />
-                      </Button>
+                      <span className="inline-flex items-center">
+                        {/* Copy Line: a NEW contract line (fresh key, no saved id) below this one; saved by Save. */}
+                        <CopyLineButton className="h-6 w-6" iconClassName="h-3 w-3" disabled={ro} onCopy={() => setRows((rs) => { const i = rs.findIndex((x) => x.key === r.key); return i < 0 ? rs : insertCopyAfter(rs, i, { ...r, key: blank().key, id: null }); })} />
+                        <Button variant="ghost" size="icon" className="h-6 w-6" disabled={ro} title="Delete" aria-label="Delete line" onClick={() => { if (r.id != null) setDeleted((d) => [...d, r.id!]); setRows((rs) => rs.filter((x) => x.key !== r.key)); }}>
+                          <Trash2 className="h-3 w-3 text-muted-foreground" />
+                        </Button>
+                      </span>
                     )}
                   </td>
                 </tr>

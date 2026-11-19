@@ -26,6 +26,7 @@ import { listSalesInvoicesSync } from "@/lib/finance-erp/receivable/sales-invoic
 import { getCreditNote, createCreditNote, updateCreditNote, newCreditNoteDraft, computeTotals, type CreditNote } from "@/lib/finance-erp/receivable/credit-notes";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 const LIST_HREF = "/finance-erp/receivable/credit-notes-list";
 
 export default function CreditNoteFormPage() {
@@ -97,6 +98,7 @@ export default function CreditNoteFormPage() {
         columns={columns}
         rows={doc.items}
         onAddRow={() => set("items", [...doc.items, emptyLine()])}
+        onCopyRow={(idx) => set("items", insertCopyAfter(doc.items, idx, { ...doc.items[idx], id: emptyLine().id }))}
         onRemoveRow={(idx) => set("items", doc.items.filter((_, i) => i !== idx))}
         footer={<div className="text-base font-bold text-primary">Total: {formatAmount(totals.grandTotal)}</div>}
       />

@@ -186,6 +186,8 @@ export default function ContractPage() {
         setForm(f);
         lastSavedRef.current = f;
         // Lines of an existing contract already have their ids; their grid UDF values go with this Save.
+        // Lines not written yet (e.g. a Copy Line not edited since) go through the per-line save.
+        await lineGridRef.current?.savePending();
         await lineGridRef.current?.saveUdf(contractId);
         await udfRef.current?.save(String(contractId));
         toast.success("Updated");

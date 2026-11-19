@@ -21,6 +21,7 @@ import { FinanceValidationError } from "@/lib/finance-erp/utils/validation";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { BRANCHES, DEPARTMENTS, EMPLOYEES, INVENTORY_ITEMS } from "@/lib/finance-erp/mock/master-data";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 import {
   getDemand, createDemand, updateDemand, newDemandLine,
   type DemandLine, type DemandStatus, type DemandInput,
@@ -160,6 +161,7 @@ export default function DemandFormPage() {
           columns={columns}
           rows={items}
           onAddRow={() => setItems((p) => [...p, newDemandLine()])}
+          onCopyRow={(i) => setItems((p) => insertCopyAfter(p, i, { ...p[i], id: newDemandLine().id }))}
           onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))}
           footer={<span className="text-sm font-semibold">Total Estimated: {formatAmount(totalAmount)}</span>}
         />

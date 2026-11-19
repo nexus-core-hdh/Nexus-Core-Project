@@ -27,6 +27,7 @@ import { SizeSummary, OM_CHANGED_EVENT, OM_ROUTE, type GrandTotal, type Material
 
 import { DatePicker } from "@/components/ui/date-picker";
 import { OptionSelect } from "@/components/ui/option-select";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 interface ServerEntry {
   id: number; factoryId: number | null; factoryCode: string | null; factoryName: string | null; date: string | null;
   explanation: string | null; additionalInformation: string | null; partyNo: string | null; documentNo: string | null;
@@ -121,6 +122,13 @@ export default function ManufacturingEntryPage() {
       const next = rs.map((r) => (r.key === key ? { ...r, sizes: { ...r.sizes, [s]: v } } : r));
       return data && next[next.length - 1].key === key ? [...next, blankRow(data)] : next;
     });
+  };
+
+  // Copy Line: the entry's values as a NEW draft (fresh key, no saved id — Save inserts it; the original
+  // is untouched). Its own size quantities. Saved only by Save, like any edit here.
+  const copy = (r: Draft) => {
+    setRows((rs) => { const i = rs.findIndex((x) => x.key === r.key); return i < 0 ? rs : insertCopyAfter(rs, i, { ...r, key: `n${++seq}`, id: null, sizes: { ...r.sizes } }); });
+    setDirty(true);
   };
 
   const remove = (r: Draft) => {
@@ -234,7 +242,7 @@ export default function ManufacturingEntryPage() {
                         value={r.weight} onChange={(v) => patch(r.key, { weight: v === "" ? "" : String(normalizeNonNegative(v)) })} />
                     </td>
                     <td className={`${td} text-center`}>
-                      {!isBlank && <Button variant="ghost" size="icon" className="h-5 w-5" disabled={ro} title="Remove (deleted on Save)" onClick={() => remove(r)}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button>}
+                      {!isBlank && <span className="inline-flex items-center"><CopyLineButton className="h-5 w-5" iconClassName="h-3 w-3" disabled={ro} onCopy={() => copy(r)} /><Button variant="ghost" size="icon" className="h-5 w-5" disabled={ro} title="Remove (deleted on Save)" aria-label="Remove (deleted on Save)" onClick={() => remove(r)}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button></span>}
                     </td>
                   </tr>
                 );

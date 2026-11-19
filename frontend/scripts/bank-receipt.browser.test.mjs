@@ -230,4 +230,38 @@ describe("Bank Receipts list and Bank Receipt screen in a real browser", { skip:
     assert.equal(item[2].credit, 250);
     assert.equal(item[2].debit, 0);
   });
+
+  // ---- Copy Line (components/shared/copy-line-button.tsx) ----
+  const lineRows = `[...document.querySelectorAll('[data-testid=br-grid] tbody tr')]`;
+  const copyBtns = () => page.evaluate(`${lineRows}.map((tr) => !!tr.querySelector('[data-row-action="copy-line"]'))`);
+
+  it("Copy Line: the copy lands right below its original with every value, unsaved until Save", async () => {
+    await openReceipt(1, 3);
+    assert.deepEqual(await copyBtns(), [true, true, true, false], "beside Delete on every line; none on the blank new-line row");
+    await page.click(`${lineRows}[0].querySelector('[data-row-action="copy-line"]')`);
+    await page.waitFor(`${lineRows}.length === 5`, { label: "copy inserted" });
+    assert.deepEqual((await gridCol("glAccountName")).slice(0, 4), ["Bank Charges", "Bank Charges", "With Holding Tax", "Advance Tax"]);
+    assert.deepEqual((await gridCol("credit")).slice(0, 4).map(Number), [8780, 8780, 46294, 46294]);
+    assert.deepEqual((await gridCol("bankCode")).slice(0, 2), ["002", "002"]);
+    assert.equal(await page.evaluate(`${lineRows}[1].dataset.line`), "new", "the copy is a new line, not the original's database line");
+    assert.equal(await page.evaluate(`document.querySelector('[data-testid=br-total-credit]').textContent`), "110,148.0000", "the total includes the copy");
+    assert.equal((await calls("createItem")).length + (await calls("updateItem")).length, 0, "copying saves nothing");
+
+    await page.click(`document.querySelector('[data-testid=br-save]')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'createItem')`, { timeout: 8000, label: "copy saved by Save" });
+    const items = await calls("createItem");
+    assert.equal(items.length, 1, "only the copy is created");
+    assert.equal(items[0][1], 1);
+    assert.equal(items[0][2].bankAccountId, 21);
+    assert.equal(items[0][2].glAccountId, 31);
+    assert.equal(items[0][2].costCenterId, 51);
+    assert.equal(items[0][2].credit, 8780);
+    assert.equal(items[0][2].id, undefined, "no database id is sent");
+    assert.equal((await calls("updateItem")).length, 0, "the original line is not touched");
+  });
+
+  it("Copy Line: a read-only (approved) receipt offers no Copy Line", async () => {
+    await openReceipt(4, 1);
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-testid=br-grid] [data-row-action="copy-line"]').length`), 0);
+  });
 });

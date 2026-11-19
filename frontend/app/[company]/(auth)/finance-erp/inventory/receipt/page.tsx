@@ -20,6 +20,7 @@ import { FinanceValidationError } from "@/lib/finance-erp/utils/validation";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { VENDORS, WAREHOUSES, INVENTORY_ITEMS } from "@/lib/finance-erp/mock/master-data";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 import {
   getReceipt, createReceipt, updateReceipt, newReceiptLine,
   type ReceiptLine, type ReceiptStatus, type ReceiptInput,
@@ -137,7 +138,7 @@ export default function ReceiptFormPage() {
 
       <div>
         <div className="mb-2 text-sm font-semibold">Items</div>
-        <LineItemsTable columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newReceiptLine()])} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))}
+        <LineItemsTable columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newReceiptLine()])} onCopyRow={(i) => setItems((p) => insertCopyAfter(p, i, { ...p[i], id: newReceiptLine().id }))} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))}
           footer={<span className="text-sm font-semibold">Total: {formatAmount(totalAmount)}</span>} />
       </div>
 

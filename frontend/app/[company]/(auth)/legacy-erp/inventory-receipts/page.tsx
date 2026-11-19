@@ -434,6 +434,8 @@ export default function InventoryReceiptPage() {
         setForm(f);
         lastSavedRef.current = f;
         // Lines of an existing receipt already have their ids; their grid UDF values go with this Save.
+        // Lines not written yet (e.g. a Copy Line not edited since) go through the per-line save.
+        await lineGridRef.current?.savePending();
         await lineGridRef.current?.saveUdf(receiptId);
         toast.success("Updated");
       } else {

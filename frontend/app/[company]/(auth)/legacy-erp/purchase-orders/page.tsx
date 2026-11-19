@@ -289,6 +289,8 @@ export default function PurchaseOrderPage() {
         lastSavedRef.current = f;
         savedId = r.id;
         // Lines of an existing order already have their ids; their grid UDF values go with this Save.
+        // Lines not written yet (e.g. a Copy Line not edited since) go through the per-line save.
+        await lineGridRef.current?.savePending();
         await lineGridRef.current?.saveUdf(r.id);
         await udfRef.current?.save(String(r.id));
         toast.success("Updated");

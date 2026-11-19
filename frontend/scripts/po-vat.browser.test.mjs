@@ -125,4 +125,26 @@ describe("Purchase Order line grid VAT", { skip: browser ? false : "no Chrome/Ed
     await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'update')`, { timeout: 5000, label: "totals written after the edit" });
     assert.deepEqual((await calls("update")).at(-1), ["update", 6, { subTotal: 100, vatAmount: 18, grandTotal: 118 }]);
   });
+
+  it("Copy Line: the copy lands right below its original with its values, no received quantity, unsaved until Save", async () => {
+    const src = line(1, 1, { quantity: 3, unitPrice: 100, vatRate: 5, receivedQuantity: 2 });
+    await open({ orderId: 6, defaults: null }, { lines: [src, line(2, 2, { quantity: 7 })] }, `document.querySelectorAll('#screen tbody tr').length === 2`);
+    const trs = `[...document.querySelectorAll('#screen tbody tr')]`;
+    const cellText = (i, c) => page.evaluate(`${trs}[${i}].querySelector('[data-col="${c}"]')?.textContent.trim() ?? null`);
+    await page.click(`${trs}[0].querySelector('[data-row-action="copy-line"]')`);
+    await page.waitFor(`document.querySelectorAll('#screen tbody tr').length === 3`, { label: "copy inserted" });
+    for (const c of ["code", "quantity", "rate", "vatPct", "vatType"]) assert.equal(await cellText(1, c), await cellText(0, c), `${c} copied`);
+    assert.match(await cellText(1, "quantity"), /^3(.0+)?$/, "the copy shows the quantity");
+    assert.notEqual(await cellText(2, "quantity"), await cellText(0, "quantity"), "the next line keeps its place");
+    assert.equal((await calls("createItem")).length + (await calls("updateItem")).length, 0, "copying saves nothing");
+
+    await page.evaluate(`window.__grid.savePending()`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'createItem')`, { label: "copy saved" });
+    const created = await calls("createItem");
+    assert.equal(created.length, 1);
+    const d = created[0][1];
+    assert.deepEqual({ inv: d.inventoryId, q: d.quantity, v: d.vatRate }, { inv: 71, q: 3, v: 5 });
+    assert.equal(d.receivedQuantity, undefined, "nothing has been received against the copy");
+    assert.equal((await calls("updateItem")).length, 0, "the original line is not touched");
+  });
 });

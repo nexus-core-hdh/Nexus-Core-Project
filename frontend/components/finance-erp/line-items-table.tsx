@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Plus, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CopyLineButton } from "@/components/shared/copy-line-button";
 
 export interface LineColumn<T> {
   key: string;
@@ -19,12 +20,15 @@ export interface LineColumn<T> {
  *  a Select) — this component only handles the table chrome, add/remove-row affordances, and an
  *  optional totals footer row. */
 export function LineItemsTable<T>({
-  columns, rows, onAddRow, onRemoveRow, addLabel = "Add Line", footer, minRows = 1,
+  columns, rows, onAddRow, onRemoveRow, onCopyRow, addLabel = "Add Line", footer, minRows = 1,
 }: {
   columns: LineColumn<T>[];
   rows: T[];
   onAddRow?: () => void;
   onRemoveRow?: (rowIndex: number) => void;
+  /** Copy Line (components/shared/copy-line-button.tsx): the caller inserts its own copy of row
+   *  `rowIndex` right below it (fresh line id). Shown beside Delete, only where Delete is shown. */
+  onCopyRow?: (rowIndex: number) => void;
   addLabel?: string;
   footer?: React.ReactNode;
   minRows?: number;
@@ -41,7 +45,7 @@ export function LineItemsTable<T>({
                   {c.label}
                 </TableHead>
               ))}
-              {onRemoveRow && <TableHead className="w-10 text-center text-[11px]">—</TableHead>}
+              {onRemoveRow && <TableHead className={cn(onCopyRow ? "w-16" : "w-10", "text-center text-[11px]")}>—</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -62,9 +66,12 @@ export function LineItemsTable<T>({
                   ))}
                   {onRemoveRow && (
                     <TableCell className="text-center">
-                      <Button type="button" variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground hover:text-destructive" disabled={rows.length <= minRows} onClick={() => onRemoveRow(i)}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <div className="flex items-center justify-center">
+                        {onCopyRow && <CopyLineButton onCopy={() => onCopyRow(i)} />}
+                        <Button type="button" variant="ghost" size="icon" title="Delete" aria-label="Delete line" className="h-7 w-7 text-muted-foreground hover:text-destructive" disabled={rows.length <= minRows} onClick={() => onRemoveRow(i)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
                     </TableCell>
                   )}
                 </TableRow>

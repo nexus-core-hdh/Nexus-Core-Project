@@ -30,6 +30,7 @@ import {
 } from "@/lib/finance-erp/receivable/sales-invoices";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 const LIST_HREF = "/finance-erp/receivable/sales-invoices-list";
 
 export default function SalesInvoiceFormPage() {
@@ -111,6 +112,7 @@ export default function SalesInvoiceFormPage() {
             columns={columns}
             rows={doc.items}
             onAddRow={() => set("items", [...doc.items, emptyLine()])}
+            onCopyRow={(idx) => set("items", insertCopyAfter(doc.items, idx, { ...doc.items[idx], id: emptyLine().id }))}
             onRemoveRow={(idx) => set("items", doc.items.filter((_, i) => i !== idx))}
             footer={
               <div className="flex flex-col items-end gap-0.5 text-sm">

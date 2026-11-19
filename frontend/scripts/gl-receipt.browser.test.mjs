@@ -288,6 +288,37 @@ describe("GL Receipt screen and list in a real browser", { skip: browser ? false
     assert.equal((await calls("update")).length, 1, "no second save");
   });
 
+  // ---- Copy Line (beside Delete Line in the toolbar; acts on the selected line) ----
+  const cellVal = (i, col) => page.evaluate(`(() => { const td = ${cellOf(i, col)}; return td ? (td.querySelector('input')?.value ?? td.textContent).trim() : null; })()`);
+  const copyLineBtn = `document.querySelector('[data-testid=gl-lines]').parentElement.querySelector('button[data-row-action="copy-line"]')`;
+
+  it("Copy Line: copies the selected line right below it with its values; nothing is saved until Save", async () => {
+    await openReceipt1();
+    assert.equal(await page.evaluate(`${copyLineBtn}.disabled`), true, "nothing selected yet");
+    await page.click(cellOf(2, "explanation"));
+    await blur();
+    await page.waitFor(`!${copyLineBtn}.disabled`, { label: "copy enabled" });
+    await page.click(copyLineBtn);
+    await page.waitFor(`${rows}.length === 7`, { label: "copy inserted" });
+    for (const col of ["accountCode", "accountName", "costCenterCode", "explanation", "manufacturingOrderNo", "termDate", "debit", "credit"]) {
+      assert.equal(await cellVal(3, col), await cellVal(2, col), `${col} copied`);
+    }
+    assert.match(await cellVal(3, "explanation"), /TERRY CROSS/);
+    assert.match(await cellVal(3, "accountCode"), /05-01-04-01-00002/);
+    assert.match(await cellVal(4, "explanation"), /FLEECE CROSS/, "the next line keeps its place");
+    assert.equal((await calls("createItem")).length + (await calls("updateItem")).length, 0, "copying saves nothing");
+
+    await page.click(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Save')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'createItem')`, { timeout: 8000, label: "copy saved by Save" });
+    const items = await calls("createItem");
+    assert.equal(items.length, 1, "only the copy is created");
+    const [, rid, dto] = items[0];
+    assert.equal(rid, 1);
+    assert.deepEqual({ a: dto.accountId, c: dto.costCenterId, d: dto.debit, cr: dto.credit }, { a: 12, c: 31, d: 321066.2585, cr: 0 });
+    assert.match(dto.explanation, /TERRY CROSS/);
+    assert.equal(dto.id, undefined, "no database id is sent");
+  });
+
   it("a new receipt shows the next number, keeps lines as drafts and saves them right after the header", async () => {
     await openForm({ mode: "create" }, `document.querySelector('#gl-receipt-no')?.value === '00000003'`);
     assert.equal(await page.evaluate(`window.__title`), undefined, "tab keeps its automatic 'New GL Receipt' title");

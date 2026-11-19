@@ -28,7 +28,7 @@ function App() {
   };
   return (
     <div id="screen">
-      {s.n > 0 && <PurchaseOrderLineGrid key={s.n} orderReceiptId={s.orderId} api={api} vatDefaults={s.defaults} initialLines={s.prefill} />}
+      {s.n > 0 && <PurchaseOrderLineGrid key={s.n} ref={(g) => { w.__grid = g; }} orderReceiptId={s.orderId} api={api} vatDefaults={s.defaults} initialLines={s.prefill} />}
     </div>
   );
 }

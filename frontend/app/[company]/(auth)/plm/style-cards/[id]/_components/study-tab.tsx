@@ -11,6 +11,7 @@ import { plmApi } from "@/lib/nexuscore-api";
 import { getCurrentUser } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { GridInput, uid, num } from "./grid-input";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
 
@@ -35,7 +36,7 @@ const COLUMN_BY_KEY = new Map(COLUMNS.map((c) => [c.key, c]));
 const FIXED_COLS: ColKey[] = ["processCardId"];
 const DEFAULT_WIDTHS: Record<ColKey, number> = { sequence: 70, processCardId: 180, standardTime: 130, resourceCardId: 160, employeeCardId: 160, notes: 160 };
 const MIN_WIDTHS: Record<ColKey, number> = { sequence: 60, processCardId: 140, standardTime: 100, resourceCardId: 120, employeeCardId: 120, notes: 120 };
-const DEL_W = 40;
+const DEL_W = 64; // Copy Line + Delete
 
 // Reused wholesale for Sample Card via the optional `sampleCardId` prop — StudyTemplateCard
 // already carries two independent optional tag FKs (styleCardId/productCardId) coexisting on
@@ -107,6 +108,9 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
   const update = (id: string, patch: Partial<StudyLine>) => setLines((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   const addLine = () => setLines((ls) => [...ls, { id: uid(), processCardId: "", sequence: ls.length + 1, standardTime: 0, resourceCardId: "", employeeCardId: "", notes: "" }]);
   const removeLine = (id: string) => setLines((ls) => ls.filter((l) => l.id !== id));
+  // Copy Line: the line's values as a new line. Fresh client id — save() recreates every line under the
+  // id it sends, so the copy must never reuse the original's.
+  const copyLine = (id: string) => setLines((ls) => { const i = ls.findIndex((l) => l.id === id); return i < 0 ? ls : insertCopyAfter(ls, i, { ...ls[i], id: uid() }); });
 
   const save = async () => {
     if (!selectedId) return;
@@ -245,7 +249,7 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
                       </TableHead>
                     );
                   })}
-                  <TableHead className="w-10"></TableHead>
+                  <TableHead className="w-16"></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -256,7 +260,7 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
                         {renderCell(l, col.key)}
                       </TableCell>
                     ))}
-                    <TableCell className="p-0 text-center"><Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeLine(l.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button></TableCell>
+                    <TableCell className="p-0 text-center"><div className="flex items-center justify-center"><CopyLineButton onCopy={() => copyLine(l.id)} /><Button variant="ghost" size="icon" className="h-7 w-7" title="Delete" aria-label="Delete line" onClick={() => removeLine(l.id)}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button></div></TableCell>
                   </TableRow>
                 ))}
               </TableBody>

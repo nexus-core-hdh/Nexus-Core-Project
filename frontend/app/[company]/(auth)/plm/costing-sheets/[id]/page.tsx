@@ -27,6 +27,7 @@ import { useCostingSheetActions } from "@/components/plm/costing-sheet-actions";
 import { normalizeNonNegative } from "@/lib/numeric-guards";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 // ---------- formatting helpers ----------
 const fmt2 = (n: number) => (n ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmt4 = (n: number) => (n ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 4 });
@@ -761,8 +762,17 @@ export default function CostingSheetDetailPage() {
     amountCol("itemAmount", "Item Amount", 110, otherAmount, otherTotal),
   ];
   const deleteButton = (onClick: () => void) => (
-    <Button variant="ghost" size="icon" className="h-7 w-7" title="Delete row" onClick={onClick}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button>
+    <Button variant="ghost" size="icon" className="h-7 w-7" title="Delete row" aria-label="Delete row" onClick={onClick}><Trash2 className="h-3.5 w-3.5 text-muted-foreground" /></Button>
   );
+  // Copy Line: the row's values as a new row with a fresh client id (the sheet's save recreates every line
+  // from its fields). A Raw Material row's Cost Detail Entry is copied too, as the copy's own detail.
+  const copyRows = <T extends { id: string }>(set: React.Dispatch<React.SetStateAction<T[]>>, id: string, onCopied?: (newId: string) => void) => {
+    const newId = uid();
+    set((rows) => { const i = rows.findIndex((x) => x.id === id); return i < 0 ? rows : insertCopyAfter(rows, i, { ...rows[i], id: newId }); });
+    onCopied?.(newId);
+  };
+  const copyRawRow = (id: string) => copyRows(setRawRows, id, (newId) =>
+    setCostDetails((d) => (d[id] ? { ...d, [newId]: structuredClone(d[id]) } : d)));
 
   return (
     <div className="p-4 space-y-3">
@@ -951,10 +961,11 @@ export default function CostingSheetDetailPage() {
                 columns={rawColumns}
                 rows={rawRows}
                 onAddRow={addRaw}
-                actionsWidth={64}
+                actionsWidth={92}
                 renderActions={(r) => (
                   <>
                     <Button variant="ghost" size="icon" className="h-7 w-7" title="Cost Detail Entry" onClick={() => setCostDetailRowId(r.id)}><Calculator className="h-3.5 w-3.5 text-muted-foreground" /></Button>
+                    <CopyLineButton onCopy={() => copyRawRow(r.id)} />
                     {deleteButton(() => setRawRows((rows) => rows.filter((x) => x.id !== r.id)))}
                   </>
                 )}
@@ -967,7 +978,8 @@ export default function CostingSheetDetailPage() {
                 columns={laborColumns}
                 rows={laborRows}
                 onAddRow={addLabor}
-                renderActions={(r) => deleteButton(() => setLaborRows((rows) => rows.filter((x) => x.id !== r.id)))}
+                actionsWidth={64}
+                renderActions={(r) => (<><CopyLineButton onCopy={() => copyRows(setLaborRows, r.id)} />{deleteButton(() => setLaborRows((rows) => rows.filter((x) => x.id !== r.id)))}</>)}
               />
 
               <CostingGrid
@@ -977,7 +989,8 @@ export default function CostingSheetDetailPage() {
                 columns={otherColumns}
                 rows={otherRows}
                 onAddRow={addOther}
-                renderActions={(r) => deleteButton(() => setOtherRows((rows) => rows.filter((x) => x.id !== r.id)))}
+                actionsWidth={64}
+                renderActions={(r) => (<><CopyLineButton onCopy={() => copyRows(setOtherRows, r.id)} />{deleteButton(() => setOtherRows((rows) => rows.filter((x) => x.id !== r.id)))}</>)}
               />
               </fieldset>
             </TabsContent>

@@ -26,6 +26,7 @@ import {
 } from "@/lib/finance-erp/payable/purchase-orders";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { insertCopyAfter } from "@/components/shared/copy-line-button";
 const LIST_PATH = "/finance-erp/payable/purchase-orders-list";
 
 function emptyLine(): POLineItem {
@@ -123,6 +124,7 @@ export default function PurchaseOrderFormPage() {
           columns={columns}
           rows={items}
           onAddRow={() => setItems((prev) => [...prev, emptyLine()])}
+          onCopyRow={(i) => setItems((prev) => insertCopyAfter(prev, i, { ...prev[i], id: emptyLine().id }))}
           onRemoveRow={(i) => setItems((prev) => prev.filter((_, idx) => idx !== i))}
           footer={
             <div className="flex items-center gap-4 text-sm">

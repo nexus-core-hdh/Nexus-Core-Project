@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AutocompleteTextCell, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import { legacyErpApi, fetchAllPages } from "@/lib/nexuscore-api";
@@ -98,6 +99,9 @@ export interface BankReceiptLineGridHandle {
   /** Saves a new receipt's draft lines; returns how many could not be saved. */
   commitDrafts: (receiptId: number) => Promise<number>;
   hasUnsaved: () => boolean;
+  /** Saved receipt: writes the not-yet-saved lines that can be saved (e.g. a Copy Line not edited
+   *  since) through the per-line save; returns how many unsaved lines are left. */
+  savePending: () => Promise<number>;
   reload: () => Promise<void>;
 }
 
@@ -264,8 +268,21 @@ export const BankReceiptLineGrid = forwardRef<BankReceiptLineGridHandle, Props>(
   useImperativeHandle(ref, () => ({
     commitDrafts,
     hasUnsaved: () => linesRef.current.some((l) => l.id == null && !isBlank(l)),
+    savePending: async () => {
+      for (const l of linesRef.current) if (l.id == null && !isBlank(l) && l.bankAccountId) await persist(l);
+      return linesRef.current.filter((l) => l.id == null && !isBlank(l)).length;
+    },
     reload: () => load(receiptId),
   }));
+
+  // Copy Line: a new unsaved line right below the original with its business values — never the
+  // original's database line (id) or its line order number (the server numbers a new line).
+  const copyLine = (src: Line) => {
+    const copy: Line = { ...src, clientId: uid(), id: null, itemOrderNo: null };
+    committed.current.set(copy.clientId, copy);
+    setLines((prev) => withTrailingBlank(insertCopyAfter(prev, prev.findIndex((x) => x.clientId === src.clientId), copy)));
+    setSelected(copy.clientId);
+  };
 
   const confirmRemove = async () => {
     const l = pendingDelete;
@@ -294,7 +311,7 @@ export const BankReceiptLineGrid = forwardRef<BankReceiptLineGridHandle, Props>(
     fixedColumns: ["bankCode"],
   });
   const display = grid.displayColumnDefs;
-  const DEL_W = 30;
+  const DEL_W = 52;
   const IND_W = 16;
   const mc = grid.manageColumns;
   // A resized column keeps its width for this session right away (Save Permanently stores it too).
@@ -414,9 +431,12 @@ export const BankReceiptLineGrid = forwardRef<BankReceiptLineGridHandle, Props>(
                 {!readOnly && (
                   <td className="h-[26px] border-b p-0 text-center">
                     {!isBlank(l) && (
-                      <Button variant="ghost" size="icon" className="h-5 w-5 text-muted-foreground hover:text-destructive" aria-label="Delete line" onClick={() => setPendingDelete(l)}>
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
+                      <div className="flex items-center justify-center">
+                        <CopyLineButton className="h-5 w-5" iconClassName="h-3 w-3" onCopy={() => copyLine(l)} />
+                        <Button variant="ghost" size="icon" className="h-5 w-5 text-muted-foreground hover:text-destructive" title="Delete" aria-label="Delete line" onClick={() => setPendingDelete(l)}>
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
                     )}
                   </td>
                 )}

@@ -20,6 +20,7 @@ import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useGridUdf, isUdfColumnKey, type UdfColumnKey } from "@/hooks/use-grid-udf";
 import { UdfGridCell } from "@/components/custom-fields/udf-grid-cell";
 import { ManageColumnsModal } from "@/components/shared/manage-columns-modal";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 
 // Financial Receipt detail grid — the per-line allocation against FI_ReceiptItem (curated
 // ITEM_COLUMNS: CurrentAccountId, DocumentNo, Explanation, SpecialCode, Debit, Credit — see
@@ -59,7 +60,7 @@ const DEFAULT_WIDTHS: Record<ColKey, number> = {
 const MIN_WIDTHS: Record<ColKey, number> = {
   currentAccount: 150, documentNo: 100, explanation: 140, specialCode: 90, debit: 80, credit: 80,
 };
-const DEL_W = 44;
+const DEL_W = 76;
 
 interface LineRow {
   clientId: string;
@@ -102,6 +103,8 @@ export interface FinancialReceiptLineGridHandle {
   validateUdf: () => boolean;
   /** Stores the grid UDF values of every saved line — part of the document's Save. */
   saveUdf: (fiReceiptId: number) => Promise<boolean>;
+  /** Saved receipt: writes the lines not saved yet (e.g. a Copy Line not edited since) — part of Save. */
+  savePending: () => Promise<void>;
 }
 
 export const FinancialReceiptLineGrid = forwardRef<FinancialReceiptLineGridHandle, Props>(function FinancialReceiptLineGrid(
@@ -208,7 +211,15 @@ export const FinancialReceiptLineGrid = forwardRef<FinancialReceiptLineGridHandl
     commitDrafts,
     validateUdf: () => udf.validate(savedRowIds()),
     saveUdf: (id: number) => udf.save(id, savedRowIds()),
-  }), [rows, udf]);
+    savePending: async () => { for (const r of rows) if (r.__rowId == null && !isBlankLine(r)) await persistRow(r.clientId, r); },
+  }), [rows, udf, persistRow]);
+
+  // Copy Line: a new unsaved line right below the original with its business values — never its
+  // database line (__rowId); grid UDF values belong to a saved line, so they are entered on the copy.
+  const copyRow = (clientId: string) => setRows((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null });
+  });
 
   const addRow = () => setRows((prev) => [...prev, emptyLine()]);
 
@@ -331,7 +342,7 @@ export const FinancialReceiptLineGrid = forwardRef<FinancialReceiptLineGridHandl
                 </TableHead>
               );
             })}
-            {!readOnly && <TableHead className="h-11 w-11" />}
+            {!readOnly && <TableHead className="h-11 w-[76px]" />}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -441,9 +452,12 @@ export const FinancialReceiptLineGrid = forwardRef<FinancialReceiptLineGridHandl
                 })}
                 {!readOnly && (
                   <TableCell className="h-12 border-b border-border p-0 text-center">
-                    <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-destructive" onClick={() => setPendingDeleteId(row.clientId)}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    <div className="flex items-center justify-center">
+                      {!isBlankLine(row) && <CopyLineButton className="h-8 w-8" onCopy={() => copyRow(row.clientId)} />}
+                      <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-destructive" title="Delete" aria-label="Delete line" onClick={() => setPendingDeleteId(row.clientId)}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </TableCell>
                 )}
               </TableRow>

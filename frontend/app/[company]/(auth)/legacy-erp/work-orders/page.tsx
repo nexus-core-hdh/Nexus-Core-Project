@@ -37,6 +37,7 @@ import { effectiveRouteCode } from "@/lib/plm/route-code";
 import { CustomizedFieldsPanel, type CustomizedFieldsHandle } from "@/components/custom-fields/customized-fields-panel";
 
 import { DatePicker } from "@/components/ui/date-picker";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 const CURRENT_ACCOUNTS_LIST_PATH = "/legacy-erp/current-accounts-list";
 const OUTER_TABS = ["General", "Detail", "General Explanation", "Customized Fields"];
 const SECONDARY_TABS = [
@@ -1272,7 +1273,11 @@ export default function WorkOrderPage() {
                       <td className={td}><span className="flex h-6 items-center justify-end px-1.5 font-mono text-muted-foreground">{totalQuantity}</span></td>
                       <td className={td}><DatePicker className={cellInput} value={r.shipmentDate} disabled={readOnly} onChange={(e) => setStyleRows((rs) => rs.map((x) => x.id === r.id ? { ...x, shipmentDate: e.target.value } : x))} /></td>
                       <td className={`${td} text-center`}>
-                        <Button variant="ghost" size="icon" className="h-6 w-6" disabled={readOnly} onClick={() => setStyleRows((rs) => rs.filter((x) => x.id !== r.id))}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button>
+                        <span className="inline-flex items-center">
+                          {/* Copy Line: a NEW style line (fresh client id, no saved recId) below this one; saved by Save. */}
+                          <CopyLineButton className="h-6 w-6" iconClassName="h-3 w-3" disabled={readOnly} onCopy={() => setStyleRows((rs) => { const i = rs.findIndex((x) => x.id === r.id); if (i < 0) return rs; const { recId: _saved, ...src } = rs[i]; return insertCopyAfter(rs, i, { ...src, id: uid() }); })} />
+                          <Button variant="ghost" size="icon" className="h-6 w-6" disabled={readOnly} title="Delete" aria-label="Delete line" onClick={() => setStyleRows((rs) => rs.filter((x) => x.id !== r.id))}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button>
+                        </span>
                       </td>
                     </tr>
                   ))}

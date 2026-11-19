@@ -15,6 +15,7 @@ import { AutocompleteTextCell, type AutocompleteOption } from "@/components/lega
 import { CardLookupDialog, type CardLookupRow } from "@/components/legacy-erp/card-lookup-dialog";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import { normalizeNonNegative } from "@/lib/numeric-guards";
+import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const num = (v: any) => (v === null || v === undefined || v === "" ? 0 : Number(v));
@@ -190,6 +191,9 @@ export function YarnRecipeDialog({ open, onOpenChange, fabricInventoryId, fabric
     setRows((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   const addRow = () => setRows((rs) => [...rs, blankRow()]);
   const removeRow = (id: string) => setRows((rs) => rs.filter((r) => r.id !== id));
+  // Copy Line: the yarn line's values as a new line (fresh client id — the save recreates every line from
+  // its fields). The 100% total check applies to the copy like to any other line.
+  const copyRow = (id: string) => setRows((rs) => { const i = rs.findIndex((r) => r.id === id); return i < 0 ? rs : insertCopyAfter(rs, i, { ...rs[i], id: uid() }); });
 
   const selectYarn = (rowId: string, yarnId: number, code: string, name: string) =>
     update(rowId, { yarnInventoryId: yarnId, yarnCode: code, yarnName: name });
@@ -465,7 +469,8 @@ export function YarnRecipeDialog({ open, onOpenChange, fabricInventoryId, fabric
                             <Button variant="ghost" size="icon" className="h-8 w-8" title="Edit row" onClick={() => rowEditRefs.current[r.id]?.focus()}>
                               <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                             </Button>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" title="Delete row" onClick={() => removeRow(r.id)}>
+                            <CopyLineButton className="h-8 w-8" onCopy={() => copyRow(r.id)} />
+                            <Button variant="ghost" size="icon" className="h-8 w-8" title="Delete row" aria-label="Delete row" onClick={() => removeRow(r.id)}>
                               <Trash2 className="h-3.5 w-3.5 text-destructive" />
                             </Button>
                           </div>

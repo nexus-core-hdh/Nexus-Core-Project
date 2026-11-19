@@ -165,7 +165,10 @@ export default function CurrentAccountReceiptPage() {
     try {
       if (receiptId) {
         apply(await client.update(receiptId, headerDto(form)));
-        toast.success("Saved");
+        // Lines not written yet (e.g. a Copy Line not edited since) go through the per-line save.
+        const left = (await grid.current?.savePending()) ?? 0;
+        if (left) toast.warning(`Saved; ${left} line(s) need a current account and are not saved yet`);
+        else toast.success("Saved");
       } else {
         const created: Header = await client.create({ ...headerDto(form), receiptType, receiptNo: form.receiptNo.trim() || undefined });
         apply(created);
