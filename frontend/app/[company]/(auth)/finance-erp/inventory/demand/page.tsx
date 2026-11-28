@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FormTextField, FormSelectField, FieldLabel } from "@/components/forms/form-field";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
 import { AttachmentsField, type MockAttachment } from "@/components/finance-erp/attachments-field";
@@ -139,7 +140,7 @@ export default function DemandFormPage() {
 
   return (
     <div className="mx-auto max-w-[1300px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />}
         icon={ClipboardList}
         size="lg"
         title={isEdit ? `Demand ${demandNumber ?? ""}` : "New Demand"}

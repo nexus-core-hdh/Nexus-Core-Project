@@ -82,9 +82,13 @@ export const SUBCONTRACT_RECEIPT_TYPES = [11, 12, 134, 133] as const;
 // Detailed View dimension buckets, filtered summaries) derives from this single map via
 // directionClassOf() below — never re-declare or infer a parallel mapping elsewhere.
 //   IN  (stock increase): 2 (Purchase Receipt), 11 (Outside Process Receive), 133 (Outside
-//        Process Sent Return).
+//        Process Sent Return), 16 (Counting Stock Receipt — confirmed by the user 2026-11-28: an
+//        approved count ADDS its quantity to stock, like a stock-in receipt; it does not replace the
+//        book stock. Gated on approval like 2/122 — see stockApprovalGateSql).
 //   OUT (stock decrease): 122 (Purchase Return), 12 (Outside Process Return), 134 (Outside
-//        Process Sent), 140 (Manufacture Send).
+//        Process Sent), 140 (Manufacture Send), 101 (Counting Stockovers Receipt — confirmed by the
+//        user 2026-11-28: it DECREASES stock by the entered quantity; approval-gated like 16 —
+//        see stockApprovalGateSql).
 //   TRANSFER: 17 (Warehouse Transfer) — decreases IM_ReceiptItem.OutWarehouseId, increases
 //        IM_ReceiptItem.InWarehouseId (both columns exist at the LINE level, confirmed live
 //        against the actual table — not assumed), net zero company-wide.
@@ -93,7 +97,7 @@ export const SUBCONTRACT_RECEIPT_TYPES = [11, 12, 134, 133] as const;
 // processing). This was the one conflict found in this file; no other file declares a competing
 // mapping for these types (confirmed by a repo-wide search before this fix) and Inventory Card's
 // own stock formula (inventory-card.service.ts's stockSumSql) now consumes this same map too.
-// Every other configured ReceiptType (16, 101, 10, 40, 132, 18, 22, 139, 120, 3 — see
+// Every other configured ReceiptType (10, 40, 132, 18, 22, 139, 120, 3 — see
 // receipt-types.config.ts) has no confirmed direction and stays UNKNOWN/excluded — nothing beyond
 // these 6 confirmed types + the pre-existing 2/122 is guessed at.
 export type DirectionClass = 'IN' | 'OUT' | 'TRANSFER' | 'UNKNOWN';
@@ -106,6 +110,8 @@ export const DIRECTION_CLASS: Readonly<Record<number, DirectionClass>> = {
   12: 'OUT', // Outside Process Return Receipt
   140: 'OUT', // Manufacture Send Receipt
   17: 'TRANSFER', // Warehouse Transfer Receipt
+  16: 'IN', // Counting Stock Receipt — the approved counted quantity is added (user decision 2026-11-28)
+  101: 'OUT', // Counting Stockovers Receipt — the entered quantity is taken out of stock (user decision 2026-11-28)
 };
 export const directionClassOf = (receiptType: number): DirectionClass => DIRECTION_CLASS[receiptType] ?? 'UNKNOWN';
 // Derived from DIRECTION_CLASS (never a separate list) — for SQL `ReceiptType IN (...)` filters.

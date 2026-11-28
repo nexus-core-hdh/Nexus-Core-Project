@@ -210,3 +210,88 @@ describe('approval rules', () => {
     }
   });
 });
+
+// Counting Stock Receipt (16) — "You cannot approve or reject your own submission." (CS-1, 2026-11-27):
+// segregation of duties is enforced on the REAL submitter id (ApprovalRequest.submittedBy = the logged-in
+// NexusCore user who saved/submitted) against the REAL acting user; distinct users are never confused,
+// and the status tells the screen when the asking user is the blocked submitter.
+describe('Counting Stock Receipt: segregation of duties (self-approval)', () => {
+  const CS = 16;
+  const withConfig = async (selfApprovalAllowed: boolean, fn: () => Promise<void>) => {
+    await prisma.approvalConfiguration.create({ data: { screenKey: screenKeyFor(CS), approvalRequired: true, selfApprovalAllowed } });
+    try { await fn(); } finally { await prisma.approvalConfiguration.deleteMany({ where: { screenKey: screenKeyFor(CS) } }); }
+  };
+  const requestRow = (id: number) => prisma.approvalRequest.findUnique({ where: { screenKey_transactionId: { screenKey: screenKeyFor(CS), transactionId: String(id) } } });
+
+  test('the submitter can neither approve nor reject; nothing changes; the message says another user must decide; the status says so for the submitter only', async () => {
+    await withConfig(false, async () => {
+      const { id } = await newReceipt(CS);
+      await svc.submitForApproval(id, ALICE, CS, companyId);
+      await assert.rejects(svc.approve(id, ALICE, undefined, CS, companyId), /You cannot approve or reject your own submission\. Another user with approval permission must approve or reject it\./);
+      await assert.rejects(svc.reject(id, ALICE, 'wrong count', CS, companyId), /cannot approve or reject your own submission/);
+      const row = await requestRow(id);
+      assert.deepEqual([row!.status, row!.submittedBy, row!.decidedBy], ['pending_approval', ALICE, null], 'still pending, undecided');
+      assert.equal((await headerRow(id)).approved, 0, 'not approved');
+
+      const forAlice: any = await svc.getApprovalStatus(id, CS, ALICE);
+      const forBob: any = await svc.getApprovalStatus(id, CS, BOB);
+      const anonymous: any = await svc.getApprovalStatus(id, CS);
+      assert.deepEqual([forAlice.submittedByCurrentUser, forAlice.selfDecisionBlocked], [true, true]);
+      assert.deepEqual([forBob.submittedByCurrentUser, forBob.selfDecisionBlocked], [false, false], 'another user may decide');
+      assert.deepEqual([anonymous.submittedByCurrentUser, anonymous.selfDecisionBlocked], [false, false]);
+      assert.equal(forAlice.status, 'pending_approval');
+    });
+  });
+
+  test('a different user approves another user\'s submission (locks); another different user can reject one', async () => {
+    await withConfig(false, async () => {
+      const a = await newReceipt(CS);
+      await svc.submitForApproval(a.id, ALICE, CS, companyId);
+      await svc.approve(a.id, BOB, undefined, CS, companyId);
+      const ra = await requestRow(a.id);
+      assert.deepEqual([ra!.status, ra!.submittedBy, ra!.decidedBy, (await headerRow(a.id)).approved], ['approved', ALICE, BOB, 1]);
+      assert.equal(((await svc.getApprovalStatus(a.id, CS, ALICE)) as any).selfDecisionBlocked, false, 'nothing left to decide');
+
+      const b = await newReceipt(CS);
+      await svc.submitForApproval(b.id, BOB, CS, companyId);
+      await svc.reject(b.id, ALICE, 'Recount bin 4', CS, companyId);
+      const rb = await requestRow(b.id);
+      assert.deepEqual([rb!.status, rb!.decidedBy, rb!.remarks, (await headerRow(b.id)).approved], ['rejected', ALICE, 'Recount bin 4', 0]);
+    });
+  });
+
+  test('distinct user ids are never treated as the same person (exact id comparison)', async () => {
+    await withConfig(false, async () => {
+      // A third real user whose id shares nothing but the format with the submitter's.
+      const carol = (await prisma.user.create({ data: { companyId, name: 'carol', email: `carol-${RUN}@test.invalid`.toLowerCase(), password: 'x' } })).id;
+      assert.notEqual(carol, ALICE);
+      const { id } = await newReceipt(CS);
+      await svc.submitForApproval(id, ALICE, CS, companyId);
+      assert.equal(((await svc.getApprovalStatus(id, CS, carol)) as any).selfDecisionBlocked, false);
+      await svc.approve(id, carol, undefined, CS, companyId);
+      assert.equal((await requestRow(id))!.decidedBy, carol);
+    });
+  });
+
+  test('where the configuration allows self-approval, the submitter may approve (and is not blocked)', async () => {
+    await withConfig(true, async () => {
+      const { id } = await newReceipt(CS);
+      await svc.submitForApproval(id, ALICE, CS, companyId);
+      assert.equal(((await svc.getApprovalStatus(id, CS, ALICE)) as any).selfDecisionBlocked, false);
+      await svc.approve(id, ALICE, undefined, CS, companyId);
+      assert.equal((await requestRow(id))!.status, 'approved');
+    });
+  });
+
+  test('users without the approval permissions stay blocked: Approve needs approval:approve, Reject approval:reject, on both receipt routes; the status route passes the logged-in user', () => {
+    const route = (ctrl: any, name: string, method: string) => {
+      const handler = ctrl.prototype[name];
+      const get = <T>(key: string) => (Reflect.getMetadata(key, handler) ?? Reflect.getMetadata(key, ctrl)) as T;
+      return resolveRequiredPermissions(get, method);
+    };
+    for (const ctrl of [InventoryReceiptController, ReceiptTypeController]) {
+      assert.deepEqual(route(ctrl, 'approve', 'POST'), { kind: 'permissions', source: 'explicit', permissions: [{ module: 'approval', action: 'approve' }] }, `${ctrl.name}.approve`);
+      assert.deepEqual(route(ctrl, 'reject', 'POST'), { kind: 'permissions', source: 'explicit', permissions: [{ module: 'approval', action: 'reject' }] }, `${ctrl.name}.reject`);
+    }
+  });
+});

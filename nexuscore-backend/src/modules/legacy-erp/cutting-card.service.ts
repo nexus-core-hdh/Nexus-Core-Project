@@ -48,6 +48,10 @@ export interface ApplicableFabric {
   markerWidth: number | null;
   markerLength: number | null;
   m2Weight: number | null;
+  // True when this Fabric does NOT apply to the color under the current Production Color mapping and
+  // is listed only because a Cutting Card with entries already exists for it — so those existing
+  // entries stay readable and editable. Never eligible for a new Cutting Entry.
+  notMapped?: boolean;
 }
 
 // Cutting Card / Cutting Entry — persisted per (Work Order, Production Color, Fabric). Order Qty
@@ -225,9 +229,10 @@ export class CuttingCardService {
   // resolveBomLines() (the audited "Work Order's own Fabric BOM wins, else Style Card Fabric BOM
   // falls back" priority, decided independently of Trim/Ornament/Process) — zero new BOM-resolution
   // logic. Grouped by materialKey (one dropdown entry per real material, e.g. "MAIN FAB"), each
-  // filtered to the lines that actually apply to this color: a line with no Variant-2 set applies
-  // to every color (the existing "common material" convention); a line WITH a Variant-2 applies
-  // only when it case-insensitively matches. A material with none of its lines applicable to this
+  // filtered to the lines that actually apply to this color: a no-colour line with no Variant-2
+  // applies to every color (the "common material" convention); a line WITH a Variant-2 applies
+  // only when it case-insensitively matches; a coloured line with no Variant-2 is unmapped and
+  // applies to none. A material with none of its lines applicable to this
   // color is left out entirely — never padded in with an unrelated color's own mapping.
   async listApplicableFabrics(workOrderId: number, productionColor: string): Promise<ApplicableFabric[]> {
     await this.workOrderSvc.assertOwned(workOrderId); // company isolation
@@ -249,7 +254,14 @@ export class CuttingCardService {
     const colorById = new Map(colors.map((c): [string, { id: string; code: string; name: string }] => [c.id, c]));
     const out: ApplicableFabric[] = [];
     for (const [materialKey, materialLines] of byMaterial) {
-      const relevant = materialLines.filter((l) => !String(l.variant2 || '').trim() || String(l.variant2).trim().toLowerCase() === key);
+      // Explicit Production Color mapping rule (fabric-yarn-requirements.service.ts
+      // resolveApplicableQuantityScopes): a line applies to this color when its Variant-2 is this
+      // color, or when it is a no-colour common line. A coloured line with no Variant-2 is unmapped
+      // and applies to no color.
+      const relevant = materialLines.filter((l) => {
+        const v2 = String(l.variant2 || '').trim();
+        return v2 ? v2.toLowerCase() === key : !l.colorCardId;
+      });
       if (!relevant.length) continue; // this material doesn't apply to this color at all
       // Prefer the color-specific line (real Variant-2 match) over the common/unsplit one, so the
       // dropdown's own colorCardId reflects what actually applies to THIS color, not a generic
@@ -272,6 +284,30 @@ export class CuttingCardService {
         markerWidth: l.markerWidth != null ? Number(l.markerWidth) : null,
         markerLength: l.markerLength != null ? Number(l.markerLength) : null,
         m2Weight: l.m2Weight != null ? Number(l.m2Weight) : null,
+      });
+    }
+    // Existing Cutting Cards (with at least one entry) for a Fabric that no longer applies to this
+    // color — e.g. its line is not mapped to it — are still listed, flagged `notMapped`, so the
+    // entries already recorded stay readable and editable. Nothing is created, moved or changed.
+    const existing = await this.prisma.cuttingCard.findMany({
+      where: { workOrderId },
+      select: { productionColor: true, materialKey: true, materialLabel: true, _count: { select: { entries: true } } },
+    });
+    for (const card of existing) {
+      if (!card._count.entries || !sameColor(card.productionColor, productionColor)) continue;
+      if (out.some((f) => f.materialKey === card.materialKey)) continue;
+      const l = byMaterial.get(card.materialKey)?.[0];
+      const inv = l?.inventoryId != null ? names.get(Number(l.inventoryId)) : undefined;
+      out.push({
+        materialKey: card.materialKey,
+        materialLabel: card.materialLabel || String(l?.variant1 || '').trim() || inv?.code || inv?.name || card.materialKey,
+        inventoryId: l?.inventoryId ?? null,
+        inventoryCode: inv?.code ?? null,
+        inventoryName: inv?.name ?? null,
+        variant1: l?.variant1 ?? null,
+        variant2: null, colorCardId: null, colorCode: null, colorName: null,
+        wastage: 0, markerWidth: null, markerLength: null, m2Weight: null,
+        notMapped: true,
       });
     }
     return out;
@@ -517,6 +553,7 @@ export class CuttingCardService {
   // sizes are typed in.
   async addCuttingEntry(workOrderId: number, productionColor: string, materialKey: string, materialLabel: string, userId?: string, companyId?: string) {
     await this.workOrderSvc.assertOwned(workOrderId); // company isolation
+    await this.assertMappedForNewEntry(workOrderId, productionColor, materialKey);
     const card = await this.getOrCreateCard(workOrderId, productionColor, materialKey, materialLabel, userId);
     const entry = await this.prisma.cuttingCardEntry.create({ data: { cuttingCardId: card.id } });
     await this.auditEntry(AUDIT_ACTIONS.CREATE, workOrderId, card.id, entry.id, null, await this.loadEntry(entry.id), userId, companyId);
@@ -583,18 +620,36 @@ export class CuttingCardService {
 
   // The Work Order's Fabrics (one per materialKey), each with the Production Colors it applies to,
   // in Manufacturing Quantities' color order — the per-color listApplicableFabrics rule, unioned.
-  async listOrderFabrics(workOrderId: number): Promise<(ApplicableFabric & { colors: string[] })[]> {
+  // `notMappedColors`: the colors listed only because an existing Cutting Card has entries there
+  // (listApplicableFabrics' `notMapped`) — shown and editable, never offered for a new entry.
+  // `notMapped` is true when every one of the Fabric's colors is such a color.
+  async listOrderFabrics(workOrderId: number): Promise<(ApplicableFabric & { colors: string[]; notMappedColors: string[] })[]> {
     await this.workOrderSvc.assertOwned(workOrderId); // company isolation
     const { colorsInOrder } = await this.getAllVariantQuantities(workOrderId);
-    const out = new Map<string, ApplicableFabric & { colors: string[] }>();
+    const out = new Map<string, ApplicableFabric & { colors: string[]; notMappedColors: string[] }>();
     for (const color of colorsInOrder) {
       for (const f of await this.listApplicableFabrics(workOrderId, color)) {
         const found = out.get(f.materialKey);
-        if (found) found.colors.push(color);
-        else out.set(f.materialKey, { ...f, colors: [color] });
+        if (!found) {
+          out.set(f.materialKey, { ...f, colors: [color], notMappedColors: f.notMapped ? [color] : [] });
+          continue;
+        }
+        found.colors.push(color);
+        if (f.notMapped) found.notMappedColors.push(color);
+        // Describe the Fabric by a color it IS mapped to, when it has one.
+        else if (found.notMapped) out.set(f.materialKey, { ...f, colors: found.colors, notMappedColors: found.notMappedColors });
       }
     }
-    return Array.from(out.values());
+    return Array.from(out.values()).map((f) => ({ ...f, notMapped: f.notMappedColors.length === f.colors.length }));
+  }
+
+  // A new Cutting Entry needs the Fabric to apply to that color under the current mapping — an
+  // existing Cutting Card listed only as `notMapped` keeps its entries editable but gets no new ones.
+  private async assertMappedForNewEntry(workOrderId: number, productionColor: string, materialKey: string) {
+    const fabric = (await this.listApplicableFabrics(workOrderId, productionColor)).find((f) => f.materialKey === materialKey);
+    if (!fabric || fabric.notMapped) {
+      throw new BadRequestException(`This Fabric is not mapped to ${productionColor.trim()} on the Work Order's Fabric BOM — its existing Cutting Entries stay editable, but a new entry needs the Fabric mapped to this Production Color first (Work Order C/S Details).`);
+    }
   }
 
   private async requireOrderFabric(workOrderId: number, materialKey: string) {
@@ -648,7 +703,7 @@ export class CuttingCardService {
           partyNo: e.partyNo, document: e.document, explanation: e.explanation, sizes: entrySizes, total,
         });
       }
-      return { color, cardId: card?.id ?? null, rows, totals };
+      return { color, cardId: card?.id ?? null, rows, totals, notMapped: fabric.notMappedColors.includes(color) };
     });
     entries.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     const grandTotals = Object.values(grand).reduce((acc, r) => {
@@ -657,7 +712,7 @@ export class CuttingCardService {
     }, zero());
     return {
       workOrderId, materialKey, materialLabel: fabric.materialLabel, extraCuttingPercent, sizes,
-      colors, totals: { bySize: grand, grand: grandTotals }, entries,
+      colors, notMappedColors: fabric.notMappedColors, totals: { bySize: grand, grand: grandTotals }, entries,
     };
   }
 }

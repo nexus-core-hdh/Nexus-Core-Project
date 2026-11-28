@@ -1,6 +1,6 @@
 "use client";
 
-import { Save, Printer, BadgeCheck, XCircle, Lock, Unlock, ClipboardList, PackagePlus, Undo2, Trash2 } from "lucide-react";
+import { Save, Printer, BadgeCheck, XCircle, Lock, Unlock, ClipboardList, PackagePlus, Undo2, Trash2, RotateCcw } from "lucide-react";
 import type { RowAction } from "@/components/legacy-erp/row-actions";
 
 // Universal Action Menu — one config-driven builder for the right-click/keyboard action set
@@ -28,10 +28,14 @@ export interface UniversalActionsContext {
   onSave: () => void;
 
   approvalRequired: boolean;
-  approvalStatus?: { status: string } | null;
+  /** selfDecisionBlocked (from the backend's approval status): the logged-in user submitted this pending
+   *  transaction and the screen does not allow self-approval — Approve / Disapprove are not offered. */
+  approvalStatus?: { status: string; selfDecisionBlocked?: boolean } | null;
   approving: boolean;
   onApprove: () => void;
   onReject: () => void;
+  /** Approved -> Draft (Purchase Order). Offered only when the caller passes it — i.e. the record is approved. */
+  onUnapprove?: () => void;
 
   pendingOrders?: { onOpen: () => void; disabled: boolean };
 
@@ -55,14 +59,17 @@ export interface UniversalActionsContext {
 
 export function useUniversalActions(ctx: UniversalActionsContext): RowAction[] {
   const pendingApproval = ctx.approvalRequired && ctx.approvalStatus?.status === "pending_approval";
+  // Pending, and this user may decide it (the backend still enforces every rule on the click).
+  const canDecide = pendingApproval && !ctx.approvalStatus?.selfDecisionBlocked;
   const relatedReceipts = ctx.relatedReceipts ?? [];
 
   return [
     { key: "save", label: "Save", icon: Save, onSelect: ctx.onSave, disabled: !ctx.isDirty || ctx.saving },
     { key: "print", label: "Print", icon: Printer, onSelect: () => {}, disabled: true },
 
-    { key: "approve", label: "Approve", icon: BadgeCheck, onSelect: ctx.onApprove, disabled: ctx.approving, hidden: !pendingApproval, separatorBefore: true },
-    { key: "disapprove", label: "Disapprove", icon: XCircle, onSelect: ctx.onReject, disabled: ctx.approving, hidden: !pendingApproval },
+    { key: "approve", label: "Approve", icon: BadgeCheck, onSelect: ctx.onApprove, disabled: ctx.approving, hidden: !canDecide, separatorBefore: true },
+    { key: "disapprove", label: "Disapprove", icon: XCircle, onSelect: ctx.onReject, disabled: ctx.approving, hidden: !canDecide },
+    { key: "unapprove", label: "Unapprove", icon: RotateCcw, onSelect: ctx.onUnapprove ?? (() => {}), disabled: ctx.approving, hidden: !ctx.onUnapprove },
 
     { key: "close-order", label: "Close Order", icon: Lock, onSelect: () => {}, disabled: true, separatorBefore: true },
     { key: "open-order", label: "Open Order", icon: Unlock, onSelect: () => {}, disabled: true },

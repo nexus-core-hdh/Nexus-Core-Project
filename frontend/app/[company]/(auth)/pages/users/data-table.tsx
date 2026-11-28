@@ -60,9 +60,16 @@ export type User = {
     id: number;
     name: string;
   } | null;
+  // The access-control roles actually granted (UserRole → Role) — what GET /users returns and what
+  // the backend enforces permissions from (RolesGuard).
+  userRoles?: { role: { id: string; name: string } }[];
   createdAt: string;
   updatedAt: string;
 };
+
+/** Names of the roles granted to a user (UserRole → Role), comma-separated; "" when none. */
+export const assignedRoleNames = (u: Pick<User, "userRoles">): string =>
+  (u.userRoles ?? []).map((ur) => ur.role?.name).filter(Boolean).join(", ");
 
 export const createColumns = (
   onResetPassword: (userId: number, userName: string) => void
@@ -102,7 +109,10 @@ export const createColumns = (
     )
   },
   {
-    accessorKey: "role",
+    // The user's assigned role(s) — the same UserRole records Create User saves and the backend
+    // enforces. (The User record has no `role` field of its own, so this column was always blank.)
+    id: "role",
+    accessorFn: (u) => assignedRoleNames(u),
     header: ({ column }) => {
       return (
         <Button
@@ -114,7 +124,7 @@ export const createColumns = (
         </Button>
       );
     },
-    cell: ({ row }) => row.getValue("role")
+    cell: ({ row }) => (row.getValue("role") as string) || "-"
   },
   {
     accessorKey: "plan_name",

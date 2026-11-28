@@ -1,6 +1,7 @@
 // One-off, idempotent nav seed for the new "General Settings" screen (Approval Configuration).
 // Same pattern as seed-financial-receipt-menu-item.ts — plain Prisma Client write into the
-// existing `MenuItem` table, same "Legacy ERP" group. Safe to re-run.
+// existing `MenuItem` table, under the "Administration" group (it is a system setting, not a
+// Legacy ERP screen; the route stays /legacy-erp/general-settings). Safe to re-run.
 //
 // Run manually: npx ts-node scripts/seed-general-settings-menu-item.ts
 import { PrismaClient } from '@prisma/client';
@@ -17,7 +18,7 @@ async function main() {
   }
 
   const existingMax = await prisma.menuItem.aggregate({
-    where: { group: 'Legacy ERP', parentId: null },
+    where: { group: 'Administration', parentId: null },
     _max: { order: true },
   });
   const order = (existingMax._max.order ?? 0) + 1;
@@ -27,7 +28,7 @@ async function main() {
       title: 'General Settings',
       href,
       icon: 'Settings',
-      group: 'Legacy ERP',
+      group: 'Administration',
       parentId: null,
       order,
       isActive: true,

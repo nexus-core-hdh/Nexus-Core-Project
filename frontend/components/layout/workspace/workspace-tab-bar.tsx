@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type WheelEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type WheelEvent } from "react";
 import { usePathname, useRouter } from "@/lib/app-navigation";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ListX, PanelRightClose, Pin, X, XSquare } from "lucide-react";
 
@@ -20,6 +20,7 @@ import { resolveWorkspaceTabTitle } from "@/lib/workspace/resolve-tab-title";
 import { isWorkspaceRoute } from "@/lib/workspace/registry";
 
 import { replaceWorkspaceUrl } from "@/lib/workspace/navigate";
+import { anyDrafts, clearTabDrafts, getDraftsVersion, subscribeDrafts, tabHasDrafts } from "@/lib/drafts/record-drafts";
 const DEFAULT_WORKSPACE_ROUTE = "/default";
 
 type BulkCloseKind = "all" | "others" | "right";
@@ -74,6 +75,31 @@ export function WorkspaceTabBar() {
   const loadRaw = useScreenIndexStore((s) => s.loadRaw);
   const [pendingClose, setPendingClose] = useState<WorkspaceTab | null>(null);
   const [pendingBulkClose, setPendingBulkClose] = useState<PendingBulkClose | null>(null);
+
+  // Unsaved record drafts (lib/drafts/record-drafts.ts) — a record page (e.g. a Style Card) unmounts
+  // when another tab is opened, but its unsaved edits are kept; its tab still counts as unsaved.
+  const draftsVersion = useSyncExternalStore(subscribeDrafts, getDraftsVersion, () => 0);
+  const isUnsaved = useCallback((tab: WorkspaceTab) => tab.dirty || tabHasDrafts(tab.key), [draftsVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A closed tab's drafts are discarded, however it was closed (tab bar, Close All, a screen closing itself).
+  useEffect(
+    () =>
+      useWorkspaceStore.subscribe((state, prev) => {
+        if (state.tabs === prev.tabs) return;
+        const open = new Set(state.tabs.map((t) => t.key));
+        prev.tabs.forEach((t) => { if (!open.has(t.key)) clearTabDrafts(t.key); });
+      }),
+    [],
+  );
+  // Drafts live in this browser tab only: closing or reloading it while some exist asks first.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!anyDrafts()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const tabElRef = useRef(new Map<string, HTMLDivElement>());
@@ -179,7 +205,7 @@ export function WorkspaceTabBar() {
   // "don't silently destroy unsaved changes" rule requestClose already applies per-tab.
   const requestBulkClose = (kind: BulkCloseKind, keys: string[], forceActiveKey?: string) => {
     if (keys.length === 0) return;
-    const dirtyCount = tabs.filter((t) => keys.includes(t.key) && t.dirty).length;
+    const dirtyCount = tabs.filter((t) => keys.includes(t.key) && isUnsaved(t)).length;
     if (dirtyCount === 0) {
       finishBulkClose(keys, forceActiveKey);
       return;
@@ -228,7 +254,7 @@ export function WorkspaceTabBar() {
   };
 
   const requestClose = (tab: WorkspaceTab) => {
-    if (tab.dirty) {
+    if (isUnsaved(tab)) {
       setPendingClose(tab);
       return;
     }
@@ -324,6 +350,9 @@ export function WorkspaceTabBar() {
                   )}
                 >
                   {Icon && <Icon className={cn("h-3.5 w-3.5 shrink-0", isActive && "text-primary")} />}
+                  {isUnsaved(tab) && (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" title="Unsaved changes" aria-label="Unsaved changes" data-testid="tab-unsaved" />
+                  )}
                   {tailAt > 0 ? (
                     <span title={title} className="flex min-w-0 flex-1 whitespace-pre">
                       <span className="min-w-0 truncate">{title.slice(0, tailAt)}</span>
@@ -436,17 +465,24 @@ export function WorkspaceTabBar() {
             >
               Close Without Saving
             </Button>
-            <AlertDialogAction
-              onClick={async () => {
-                if (pendingClose) {
-                  await saveHandlers[pendingClose.key]?.();
-                  finishClose(pendingClose);
-                }
-                setPendingClose(null);
-              }}
-            >
-              Save &amp; Close
-            </AlertDialogAction>
+            {/* Only when the screen registered a save: otherwise "Save & Close" would close
+                without saving anything (e.g. a Style Card, whose sections each save separately). */}
+            {pendingClose && saveHandlers[pendingClose.key] && (
+              <AlertDialogAction
+                onClick={async () => {
+                  if (pendingClose) {
+                    // A save handler that throws did NOT save (the screen reports why): the tab and its
+                    // unsaved changes stay open instead of being closed and lost.
+                    let saved = true;
+                    try { await saveHandlers[pendingClose.key]?.(); } catch { saved = false; }
+                    if (saved) finishClose(pendingClose);
+                  }
+                  setPendingClose(null);
+                }}
+              >
+                Save &amp; Close
+              </AlertDialogAction>
+            )}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

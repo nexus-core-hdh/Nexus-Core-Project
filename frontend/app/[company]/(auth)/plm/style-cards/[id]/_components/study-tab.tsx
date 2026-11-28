@@ -8,6 +8,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { toast } from "sonner";
 import { ListOrdered, Plus, Save, Trash2 } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey, readUiState, writeUiState } from "@/lib/drafts/record-drafts";
+import { STYLE_CARD_ENTITY, styleCardDraftScope } from "./draft-scope";
 import { getCurrentUser } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { GridInput, uid, num } from "./grid-input";
@@ -41,10 +45,35 @@ const DEL_W = 64; // Copy Line + Delete
 // Reused wholesale for Sample Card via the optional `sampleCardId` prop — StudyTemplateCard
 // already carries two independent optional tag FKs (styleCardId/productCardId) coexisting on
 // one model; sampleCardId is a third, same shape. The template/lines themselves are unchanged.
+/** A study template's saved lines in grid shape. */
+function linesOf(tpl: any): StudyLine[] {
+  return (tpl?.lines || []).map((l: any) => ({
+    id: l.id, processCardId: l.processCardId || "", sequence: l.sequence ?? 0, standardTime: num(l.standardTime),
+    resourceCardId: l.resourceCardId || "", employeeCardId: l.employeeCardId || "", notes: l.notes || "",
+  }));
+}
+
 export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: string; sampleCardId?: string; card: any; onReloadCard: () => void }) {
   const [templates, setTemplates] = useState<any[]>([]);
-  const [selectedId, setSelectedId] = useState<string>("");
+  const [templatesLoaded, setTemplatesLoaded] = useState(false);
+  // The selected template is remembered per Style Card for this session (not unsaved data).
+  const rememberSelection = !sampleCardId && !!styleCardId;
+  const [selectedId, setSelectedId] = useState<string>(() => (rememberSelection ? readUiState(STYLE_CARD_ENTITY, styleCardId!, "study-template") : null) || "");
   const [lines, setLines] = useState<StudyLine[]>([]);
+  useEffect(() => {
+    if (rememberSelection && selectedId) writeUiState(STYLE_CARD_ENTITY, styleCardId!, "study-template", selectedId);
+  }, [rememberSelection, styleCardId, selectedId]);
+  // Unsaved lines are kept per Style Card AND template while the user is elsewhere (lib/drafts/record-drafts.ts);
+  // a reload never overwrites them. Sample Card mode: no draft, as before.
+  const scope = useMemo(
+    () => (selectedId ? styleCardDraftScope(styleCardId, `study:${selectedId}`, !sampleCardId) : null),
+    [styleCardId, sampleCardId, selectedId],
+  );
+  const server = useMemo(() => {
+    if (!selectedId || !templatesLoaded) return null;
+    return { key: scope ? draftKey(scope) : "", value: linesOf(templates.find((t) => t.id === selectedId)) };
+  }, [scope, selectedId, templates, templatesLoaded]);
+  const draft = useRecordDraft(scope, server, lines, setLines);
   const [processCards, setProcessCards] = useState<any[]>([]);
   const [resources, setResources] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
@@ -64,10 +93,12 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
       ]);
       const list = Array.isArray(tpls) ? tpls : (tpls as any)?.data || [];
       setTemplates(list);
+      setTemplatesLoaded(true);
       setProcessCards(Array.isArray(pc) ? pc : (pc as any)?.data || []);
       setResources(Array.isArray(rc) ? rc : (rc as any)?.data || []);
       setEmployees(Array.isArray(ec) ? ec : (ec as any)?.data || []);
-      if (list.length && !selectedId) selectTemplate(list[0].id, list);
+      // Keep the selected (or remembered) template while it exists, else the first one.
+      setSelectedId((cur) => (cur && list.some((t: any) => t.id === cur) ? cur : list[0]?.id ?? ""));
     } catch (e: any) {
       toast.error(e.message || "Failed to load study templates");
     } finally {
@@ -75,14 +106,8 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
     }
   };
 
-  const selectTemplate = async (id: string, list?: any[]) => {
-    setSelectedId(id);
-    const tpl = (list || templates).find((t) => t.id === id);
-    setLines((tpl?.lines || []).map((l: any) => ({
-      id: l.id, processCardId: l.processCardId || "", sequence: l.sequence ?? 0, standardTime: num(l.standardTime),
-      resourceCardId: l.resourceCardId || "", employeeCardId: l.employeeCardId || "", notes: l.notes || "",
-    })));
-  };
+  // The lines shown come from the selected template (or its unsaved draft) — see useRecordDraft above.
+  const selectTemplate = (id: string) => setSelectedId(id);
 
   useEffect(() => { load(); }, [styleCardId, sampleCardId]);
 
@@ -114,10 +139,12 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
 
   const save = async () => {
     if (!selectedId) return;
+    const savedValue = lines; // what this save writes — edits made while it runs stay a draft
     setSaving(true);
     try {
       await plmApi.studyTemplates.upsertLines(selectedId, lines);
       toast.success("Study lines saved");
+      draft.markSaved(savedValue);
       load();
     } catch (e: any) {
       toast.error(e.message || "Failed to save lines");
@@ -204,6 +231,7 @@ export function StudyTab({ styleCardId, sampleCardId, card }: { styleCardId?: st
       {selectedId && (
         <div>
           <div className="flex items-center justify-end gap-2 mb-1.5">
+            {scope && <DraftNotice draft={draft} />}
             <Button variant="outline" size="sm" className="h-7 px-2.5 text-[13px]" onClick={gridColumns.manageColumns.openModal}>
               <ListOrdered className="h-3.5 w-3.5 mr-1" />Manage Columns
             </Button>

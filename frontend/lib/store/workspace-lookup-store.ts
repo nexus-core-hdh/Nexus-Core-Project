@@ -17,6 +17,13 @@ interface WorkspaceLookupState {
   results: Record<string, WorkspaceLookupSelection | undefined>;
   resolve: (requestId: string, selection: WorkspaceLookupSelection) => void;
   consume: (requestId: string) => WorkspaceLookupSelection | undefined;
+  // Requests whose caller is still mounted and waiting for a pick (useMasterLookupField registers
+  // one when it opens the lookup screen and drops it once answered or unmounted). A lookup screen
+  // restored from the saved workspace after a reload — or whose caller tab was closed — carries a
+  // requestId nobody is waiting for; such a screen should behave as its normal screen instead.
+  waiting: Record<string, true | undefined>;
+  wait: (requestId: string) => void;
+  stopWaiting: (requestId: string) => void;
 }
 
 // Purely in-memory pub/sub "mailbox" that lets a Master Lookup tab hand a selected record
@@ -40,4 +47,18 @@ export const useWorkspaceLookupStore = create<WorkspaceLookupState>((set, get) =
     }
     return value;
   },
+  waiting: {},
+  wait: (requestId) => set((state) => ({ waiting: { ...state.waiting, [requestId]: true } })),
+  stopWaiting: (requestId) =>
+    set((state) => {
+      if (!state.waiting[requestId]) return state;
+      const next = { ...state.waiting };
+      delete next[requestId];
+      return { waiting: next };
+    }),
 }));
+
+/** True while a caller is still waiting for `requestId`'s pick (see WorkspaceLookupState.waiting). */
+export function useLookupRequestWaiting(requestId: string | null | undefined): boolean {
+  return useWorkspaceLookupStore((s) => !!requestId && !!s.waiting[requestId]);
+}

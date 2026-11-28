@@ -53,17 +53,26 @@ export function SourceReceiptPicker({ api, accountId, accountName, selected, dis
   const [checked, setChecked] = useState<SourceReceiptRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  // Retry after a failed load (e.g. the API was restarting): reloads what failed. Manual only.
+  const [retryKey, setRetryKey] = useState(0);
   const reqRef = useRef(0);
+  const typesLoadedFor = useRef<Api | null>(null);
 
   // The account the list is limited to: the invoice's, else the receipts already chosen / ticked.
   const filterAccount = accountId || accountOf(selected[0]) || accountOf(checked[0]);
 
   useEffect(() => {
+    if (typesLoadedFor.current === api) return; // a Retry for the receipt list keeps the types
+    let live = true;
+    setError("");
     api.sourceReceiptTypes().then((t: SourceType[]) => {
+      if (!live) return;
+      typesLoadedFor.current = api;
       setTypes(t);
       if (t.length === 1) setSourceType(t[0].receiptType);
-    }).catch((e: any) => setError(e.message || "Could not load the receipt types"));
-  }, [api]);
+    }).catch((e: any) => live && setError(e.message || "Could not load the receipt types"));
+    return () => { live = false; };
+  }, [api, retryKey]);
 
   // Another Current Account: ticks of the previous one no longer apply.
   useEffect(() => {
@@ -82,7 +91,7 @@ export function SourceReceiptPicker({ api, accountId, accountName, selected, dis
         .finally(() => req === reqRef.current && setLoading(false));
     }, term ? 250 : 0);
     return () => clearTimeout(t);
-  }, [api, sourceType, term, filterAccount]);
+  }, [api, sourceType, term, filterAccount, retryKey]);
 
   const isSelected = (r: SourceReceiptRow) => selected.some((s) => s.id === r.id);
   const isChecked = (r: SourceReceiptRow) => checked.some((s) => s.id === r.id);
@@ -201,7 +210,13 @@ export function SourceReceiptPicker({ api, accountId, accountName, selected, dis
           </div>
         </div>
       )}
-      {error && <p className="mt-1 text-[11.5px] text-destructive">{error}</p>}
+      {error && (
+        <p data-testid="source-receipt-error" className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-destructive">
+          <span>{error}</span>
+          <Button type="button" size="sm" variant="outline" className="h-5 px-1.5 text-[11px]" data-testid="source-receipt-retry"
+            onClick={() => { setError(""); setRetryKey((k) => k + 1); }}>Retry</Button>
+        </p>
+      )}
     </fieldset>
   );
 }

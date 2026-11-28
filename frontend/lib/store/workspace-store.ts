@@ -138,6 +138,11 @@ function flushPendingWrite() {
 // stringify/parse a string in between.
 const backendStorage: PersistStorage<WorkspacePersisted> = {
   getItem: async () => {
+    // Next's server render (SSR — NEXT_RUNTIME is set only inside Next's server): the user's tabs live
+    // behind their browser's auth token, and the API URL is relative there — the load can only fail,
+    // and used to retry for ~5 minutes inside the `next dev` process ("Failed to parse URL from
+    // /api/v1/settings"). The browser loads them. (Plain Node — the store's own tests — is unaffected.)
+    if (typeof window === "undefined" && process.env.NEXT_RUNTIME) return null;
     try {
       const settings = await settingsApi.getCurrentSettings();
       const tablePreferences = (settings?.tablePreferences ?? {}) as {

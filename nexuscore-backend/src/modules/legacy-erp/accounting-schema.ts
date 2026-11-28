@@ -1,8 +1,8 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
-// The accounting subledger tables (staged migration
-// prisma/staged-migrations/20261114000000_accounting_subledger) may not be applied to a database
+// The accounting subledger tables (migration
+// prisma/migrations/20261116000000_accounting_subledger) may not be applied to a database
 // yet. Everything that writes or reads them checks first:
 //  - writes (posting, reversal, invoice JV, party tags) are REFUSED with an actionable message —
 //    a voucher must never be posted without its subledger entries;
@@ -10,9 +10,9 @@ import { Prisma } from '@prisma/client';
 // The answer is cached per process for a short while (a database only gains the tables once).
 
 export const ACCOUNTING_TABLES = ['FI_PartyLedgerEntry', 'GL_ReceiptItemParty', 'GL_ReceiptReversal'] as const;
-export const ACCOUNTING_MIGRATION = '20261114000000_accounting_subledger';
+export const ACCOUNTING_MIGRATION = '20261116000000_accounting_subledger';
 export const ACCOUNTING_SCHEMA_MISSING =
-  `The accounting subledger isn't installed in this database yet (migration ${ACCOUNTING_MIGRATION} is staged, not applied). ` +
+  `The accounting subledger isn't installed in this database yet (migration ${ACCOUNTING_MIGRATION} is not applied). ` +
   'Posting is disabled until an administrator applies it.';
 
 type Db = { $queryRaw: <T = unknown>(query: Prisma.Sql) => Promise<T> };

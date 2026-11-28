@@ -1,7 +1,9 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
+import { randomUUID } from 'crypto';
+import { assertPlmLineProcess, plmLineProcessReady } from './plm-template-line-process';
 
 // Translates a Prisma unique-constraint violation (P2002) into a clean, user-facing message
 // instead of letting the raw Prisma error object (full stack trace, internal file paths) reach
@@ -616,20 +618,51 @@ export class PlmDefinitionsService {
     lines: { include: this.templateLineInclude, orderBy: { sequence: 'asc' } },
   } as const;
 
-  async listTemplates(branchId?: string, type?: string) {
+  // ── Company scope for PLM Templates ──
+  // PlmTemplate has no companyId — only a nullable branchId (Branch belongs to a Company) and createdBy.
+  // A template is the company's when its branch is one of the company's branches, or (saved by a user
+  // without a branch) when it has no branch and its creator is one of the company's users. Another
+  // company's templates are never listed, opened, changed or deleted.
+  private async templateCompanyScope(companyId: string): Promise<Prisma.PlmTemplateWhereInput> {
+    const [branches, users] = await Promise.all([
+      this.prisma.branch.findMany({ where: { companyId }, select: { id: true } }),
+      this.prisma.user.findMany({ where: { companyId }, select: { id: true } }),
+    ]);
+    return { OR: [{ branchId: { in: branches.map((b) => b.id) } }, { branchId: null, createdBy: { in: users.map((u) => u.id) } }] };
+  }
+
+  /** The template, if it belongs to the user's company — else 404 (never reveals another company's). */
+  async assertTemplateInCompany(id: string, user: { companyId: string }) {
+    const found = await this.prisma.plmTemplate.findFirst({ where: { id, ...(await this.templateCompanyScope(user.companyId)) }, select: { id: true } });
+    if (!found) throw new NotFoundException('PlmTemplate not found');
+  }
+
+  /**
+   * Saved templates the user may see. As before, a user with a branch sees their branch's templates —
+   * plus their company's templates saved without a branch (by a branchless user), which no branch filter
+   * could ever match. A user without a branch sees the company's templates (was: every company's). A
+   * requested `branchId` is honoured only for a branch of the user's own company.
+   */
+  async listTemplates(user: { companyId: string; branchId?: string | null }, requestedBranchId?: string, type?: string) {
+    const company = await this.templateCompanyScope(user.companyId);
+    let scope: Prisma.PlmTemplateWhereInput = company;
+    const branchId = requestedBranchId || user.branchId || null;
+    if (branchId) {
+      const own = await this.prisma.branch.findFirst({ where: { id: branchId, companyId: user.companyId }, select: { id: true } });
+      if (!own) throw new ForbiddenException('That branch is not one of your company\'s branches.');
+      const branchless = (company.OR as Prisma.PlmTemplateWhereInput[])[1];
+      scope = { OR: [{ branchId }, branchless] };
+    }
     return this.prisma.plmTemplate.findMany({
-      where: {
-        ...(branchId ? { branchId } : {}),
-        ...(type ? { type } : {}),
-        isActive: true,
-      },
+      where: { AND: [scope, { isActive: true }, ...(type ? [{ type }] : [])] },
       orderBy: { name: 'asc' },
     });
   }
-  async createTemplate(dto: any, createdBy: string) {
-    const { lines, ...data } = dto;
+  /** `branchId` is the signed-in user's own branch (server-side), never one sent by the browser. */
+  async createTemplate(dto: any, createdBy: string, branchId?: string | null) {
+    const { lines, branchId: _ignored, ...data } = dto;
     try {
-      return await this.prisma.plmTemplate.create({ data: { ...data, createdBy }, include: this.templateInclude });
+      return await this.prisma.plmTemplate.create({ data: { ...data, branchId: branchId ?? null, createdBy }, include: this.templateInclude });
     } catch (e: any) {
       return rethrowFriendlyUniqueError(e, `Template No "${data.code}" is already in use.`);
     }
@@ -637,11 +670,46 @@ export class PlmDefinitionsService {
   async getTemplate(id: string) {
     const r = await this.prisma.plmTemplate.findUnique({ where: { id }, include: this.templateInclude });
     if (!r) throw new NotFoundException('PlmTemplate not found');
-    return r;
+    return this.withLineProcesses(r);
+  }
+
+  // ── Detail line Process (PlmTemplateLine.processId → ProcessCard) ──
+  // Read / written through raw SQL behind plmLineProcessReady — see plm-template-line-process.ts (a
+  // database the migration has not reached yet degrades safely). Each line gains `processId` and `process` ({ id, code, name } of
+  // its ProcessCard, or null); without the column every line reads as "no process of its own".
+  async templateLineProcessStatus() {
+    return { available: await plmLineProcessReady(this.prisma) };
+  }
+  private async withLineProcesses<T extends { id: string; lines?: any[] }>(t: T): Promise<T> {
+    const lines = t.lines ?? [];
+    const byLine = new Map<string, { processId: string; code: string | null; name: string | null }>();
+    if (lines.length && (await plmLineProcessReady(this.prisma))) {
+      const rows = await this.prisma.$queryRaw<{ id: string; processId: string; code: string | null; name: string | null }[]>(Prisma.sql`
+        SELECT l."id", l."processId", p."code", p."name" FROM "PlmTemplateLine" l
+        JOIN "ProcessCard" p ON p."id" = l."processId"
+        WHERE l."templateId" = ${t.id}`);
+      for (const r of rows) byLine.set(r.id, r);
+    }
+    return {
+      ...t,
+      lines: lines.map((l) => {
+        const p = byLine.get(l.id);
+        return { ...l, processId: p?.processId ?? null, process: p ? { id: p.processId, code: p.code, name: p.name } : null };
+      }),
+    };
+  }
+  /** Every submitted line process must be a real ProcessCard (and the column must exist), checked before anything is written. */
+  private async assertLineProcesses(lines: any[]) {
+    const ids = [...new Set(lines.map((l) => (l?.processId ? String(l.processId) : '')).filter(Boolean))];
+    if (!ids.length) return;
+    await assertPlmLineProcess(this.prisma);
+    const found = await this.prisma.processCard.findMany({ where: { id: { in: ids } }, select: { id: true } });
+    if (found.length !== ids.length) throw new BadRequestException('A selected Process no longer exists. Choose the Process again.');
   }
   async updateTemplate(id: string, dto: any) {
     await this.getTemplate(id);
-    const { lines, ...data } = dto;
+    // A template keeps its own branch (company scope) — a branchId sent by the browser is ignored.
+    const { lines, branchId: _branch, ...data } = dto;
     try {
       return await this.prisma.plmTemplate.update({ where: { id }, data, include: this.templateInclude });
     } catch (e: any) {
@@ -655,7 +723,8 @@ export class PlmDefinitionsService {
   }
   async duplicateTemplate(id: string, createdBy: string) {
     const t = await this.getTemplate(id);
-    return this.prisma.plmTemplate.create({
+    const newIds = ((t as any).lines as any[]).map(() => randomUUID());
+    const copy = await this.prisma.plmTemplate.create({
       data: {
         name: `${t.name} (Copy)`,
         code: null,
@@ -674,7 +743,8 @@ export class PlmDefinitionsService {
         styleSpecialCode: t.styleSpecialCode,
         createdBy,
         lines: {
-          create: (t as any).lines.map((l: any) => ({
+          create: (t as any).lines.map((l: any, i: number) => ({
+            id: newIds[i],
             sequence: l.sequence,
             previousOrderNo: l.previousOrderNo,
             sampleTypeId: l.sampleTypeId,
@@ -692,6 +762,11 @@ export class PlmDefinitionsService {
       },
       include: this.templateInclude,
     });
+    // The copy keeps each line's own Process (only present once the column exists — see withLineProcesses).
+    for (const [i, l] of ((t as any).lines as any[]).entries()) {
+      if (l.processId) await this.prisma.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "processId" = ${l.processId} WHERE "id" = ${newIds[i]}`);
+    }
+    return this.getTemplate(copy.id);
   }
 
   // Detail grid — same replace-the-whole-set convention as Study Template lines
@@ -700,10 +775,17 @@ export class PlmDefinitionsService {
   // the grid's current row order, even if the caller omitted it.
   async upsertTemplateLines(templateId: string, lines: any[]) {
     await this.getTemplate(templateId);
-    await this.prisma.plmTemplateLine.deleteMany({ where: { templateId } });
-    if (lines.length) {
-      await this.prisma.plmTemplateLine.createMany({
+    // Refuse a line process the database can't keep (or an unknown one) BEFORE touching the saved lines.
+    await this.assertLineProcesses(lines);
+    // Explicit ids, so each new line's process can be set right after createMany — one transaction:
+    // the lines are never left replaced without their processes.
+    const ids = lines.map(() => randomUUID());
+    await this.prisma.$transaction(async (tx) => {
+      await tx.plmTemplateLine.deleteMany({ where: { templateId } });
+      if (!lines.length) return;
+      await tx.plmTemplateLine.createMany({
         data: lines.map((l, i) => ({
+          id: ids[i],
           templateId,
           sequence: l.sequence ?? i,
           previousOrderNo: l.previousOrderNo || null,
@@ -719,7 +801,10 @@ export class PlmDefinitionsService {
           inUse: l.inUse ?? true,
         })),
       });
-    }
+      for (const [i, l] of lines.entries()) {
+        if (l?.processId) await tx.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "processId" = ${String(l.processId)} WHERE "id" = ${ids[i]}`);
+      }
+    });
     return this.getTemplate(templateId);
   }
   async deleteTemplateLine(templateId: string, lineId: string) {

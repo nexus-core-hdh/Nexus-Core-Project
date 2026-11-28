@@ -26,8 +26,10 @@ const DB = {
     1: receipt(1, 2, "IR-1", true),
     2: receipt(2, 122, "PRN-1", true),
     3: receipt(3, 16, "CS-1", false),
+    // Submitted by the logged-in user, self-approval not allowed (the backend status says so).
+    4: receipt(4, 16, "CS-2", false),
   },
-  approvalRequests: { 3: { status: "pending_approval" } },
+  approvalRequests: { 3: { status: "pending_approval" }, 4: { status: "pending_approval", submittedByCurrentUser: true, selfDecisionBlocked: true } },
   configs: [{ screenKey: "/legacy-erp/inventory-receipts-list?receiptType=16", approvalRequired: true }],
 };
 
@@ -83,7 +85,7 @@ const STUBS = {
   "./_components/customized-fields-tab": `exports.CustomizedFieldsTab = () => null;`,
   "@/components/legacy-erp/attachments-tab": `exports.AttachmentsTab = () => null;`,
   "@/components/legacy-erp/master-autocomplete-field": `exports.MasterAutocompleteField = () => null;`,
-  "@/components/legacy-erp/inward-gate-pass": `exports.inwardGatePassAction = () => ({ key: "print", label: "Print" });`,
+  "@/components/legacy-erp/inward-gate-pass": `const { Printer } = require("lucide-react"); exports.gatePassAction = () => ({ key: "print", label: "Print", icon: Printer, onSelect() {} }); exports.gatePassKind = () => "inward";`,
   "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/inventory-receipts";`,
   "@/lib/workspace/navigate": `exports.navigateOrOpenTab = () => {};`,
   "@/hooks/use-workspace-search-params": `exports.useWorkspaceSearchParams = () => { const p = window.__params || {}; return { get: (k) => (p[k] ?? null) }; };`,
@@ -192,5 +194,21 @@ describe("Inventory Receipts: Approve / Unapprove in a real browser", { skip: br
     s = await state();
     assert.ok(s.badges.includes("Pending Approval"));
     assert.equal(s.gridReadOnly, "false");
+  });
+
+  it("its own submitter (self-approval not allowed): no Approve / Reject offered anywhere, and the screen says another user must approve it", async () => {
+    await page.evaluate(`window.__calls = []`);
+    await open({ id: "4", mode: "edit", receiptType: "16" }, `document.querySelector("[data-self-submitted]")`);
+    const s = await state();
+    assert.ok(s.badges.includes("Pending Approval"), "still pending");
+    assert.deepEqual(s.buttons, ["New", "Save"], "no Approve / Reject buttons");
+    assert.match(await page.evaluate(`document.querySelector("[data-self-submitted]").textContent`), /You submitted this Counting Stock Receipt, so you cannot approve or reject it. Another user with approval permission must approve or reject it./);
+    await page.click(`document.querySelector("#line-grid")`, { button: "right" });
+    await page.waitFor(`document.querySelectorAll("[role=menuitem]").length > 0`, { label: "context menu open" });
+    const menu = await page.evaluate(`[...document.querySelectorAll("[role=menu] > [role=menuitem]")].map((e) => e.textContent.trim())`);
+    assert.ok(!menu.includes("Approve") && !menu.includes("Disapprove"), JSON.stringify(menu));
+    await page.press("Escape");
+    assert.deepEqual((await calls()).filter((c) => c[0] === "approve"), [], "nothing approved");
+    // Another user (no block) on the same kind of receipt still gets the pair — see the test above.
   });
 });

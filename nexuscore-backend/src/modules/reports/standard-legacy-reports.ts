@@ -4,7 +4,9 @@
 // `ask(...)` filters take their value when the report is opened (blank = no restriction).
 import type { ReportDefinitionInput, ReportFilter } from './report-builder.service';
 import { ORDER_FORM_SECTIONS, ORDER_FORM_SOURCE_KEY, ORDER_FORM_WORK_ORDER_FIELD } from './work-order-order-form.report';
+import { ORDER_SUMMARY_REPORT_NAME, ORDER_SUMMARY_SECTIONS, ORDER_SUMMARY_SOURCE_KEY, ORDER_SUMMARY_WORK_ORDER_FIELD } from './work-order-summary.report';
 import { GATE_PASS_RECEIPT_FIELD, GATE_PASS_SECTIONS, GATE_PASS_SOURCE_KEY } from './inward-gate-pass.report';
+import { OUTWARD_GATE_PASS_RECEIPT_FIELD, OUTWARD_GATE_PASS_REPORT_NAME, OUTWARD_GATE_PASS_SECTIONS, OUTWARD_GATE_PASS_SOURCE_KEY } from './outward-gate-pass.report';
 import { PACKING_LIST_FIELD, PACKING_LIST_REPORT_NAME, PACKING_LIST_SECTIONS, PACKING_LIST_SOURCE_KEY } from './packing-list.report';
 import { DYEING_FIELDS, DYEING_REPORT_NAME, DYEING_SECTIONS, DYEING_SOURCE_KEY } from './dyeing-follow-up.report';
 import {
@@ -582,12 +584,29 @@ const DOCUMENTS: Def[] = [
     filters: [ask(ORDER_FORM_WORK_ORDER_FIELD, 'eq')],
   },
   {
+    // Opened from the Work Orders list: right-click / ⋮ → Order Summary (the right-clicked order).
+    name: ORDER_SUMMARY_REPORT_NAME,
+    description: 'A Work Order\'s summary: Order / Will be Cut / Cut per color, Manufacturing, Shipment, Yarn / Fabric / Trim requirements with Order, Received and balances, and Subcontracting. Read only.',
+    dataSource: ORDER_SUMMARY_SOURCE_KEY,
+    columns: cols(...ORDER_SUMMARY_SECTIONS.map(([key]) => key)),
+    filters: [ask(ORDER_SUMMARY_WORK_ORDER_FIELD, 'eq')],
+  },
+  {
     // Opened from an inward Inventory Receipt: right-click / ⋮ → Print → Inward Gate Pass.
     name: 'Inward Gate Pass',
     description: 'An inward receipt printed as the Inward Gate Pass: supplier, IGP #, warehouse, driver, vehicle, party OGP, received items with totals, and signatures.',
     dataSource: GATE_PASS_SOURCE_KEY,
     columns: cols(...GATE_PASS_SECTIONS.map(([key]) => key)),
     filters: [ask(GATE_PASS_RECEIPT_FIELD, 'eq')],
+  },
+  {
+    // Opened from an outward Inventory Receipt (Purchase Return, Outside Process Sent / Return,
+    // Manufacture Send): right-click / ⋮ → Print → Outward Gate Pass.
+    name: OUTWARD_GATE_PASS_REPORT_NAME,
+    description: 'An outward receipt printed as the Outward Gate Pass: party, OGP #, receipt type, warehouse, driver, vehicle, document, dispatched items with totals, and signatures.',
+    dataSource: OUTWARD_GATE_PASS_SOURCE_KEY,
+    columns: cols(...OUTWARD_GATE_PASS_SECTIONS.map(([key]) => key)),
+    filters: [ask(OUTWARD_GATE_PASS_RECEIPT_FIELD, 'eq')],
   },
   {
     // Run from Manage Reports (choose the Packing List), or from the Packing List screen's Print

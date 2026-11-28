@@ -18,7 +18,8 @@ const bankView = (b: any) => ({ ...b, accountCount: db().accounts.filter((a: any
 const accountView = (a: any) => { const b = db().banks.find((x: any) => x.id === a.bankId); return { ...a, bankCode: b?.bankCode, bankName: b?.bankName }; };
 
 w.__api = {
-  lookupTable: (key: string) => out(key === "forex" ? db().forex : []),
+  lookupTable: (key: string) => out(key === "forex" ? db().forex : key === "cost-center" ? db().costCenters : []),
+  glAccounts: { list: () => out(db().gl) },
   bankCards: {
     list: (search?: string, paging?: any) => { log(["banks", search ?? null, paging]); return out({ rows: db().banks.map(bankView), total: db().banks.length }); },
     get: (id: number) => { const b = db().banks.find((x: any) => x.id === id); return b ? out(bankView(b)) : fail("Bank not found"); },
@@ -36,10 +37,29 @@ w.__api = {
     create: (d: any) => { log(["createAccount", d]); const a = { id: 91, ...d, readOnly: false }; db().accounts.push(a); return out(accountView(a)); },
     update: (id: number, d: any) => { log(["updateAccount", id, d]); const a = db().accounts.find((x: any) => x.id === id); Object.assign(a, d); return out(accountView(a)); },
     delete: () => out({}),
-    integration: () => out(db().integration),
-    totalsMeta: () => out({ years: [2026], types: [1] }),
-    status: (id: number, q: any) => { log(["status", id, q]); return out(db().status); },
-    monthly: (id: number, q: any) => { log(["monthly", id, q]); return out(db().monthly); },
+    integration: () => out({ typesConfirmed: db().iaConfirmed, unconfirmedLabels: db().iaConfirmed ? [] : db().unconfirmed, rows: db().integration }),
+    updateIntegration: (id: number, typeNo: number, d: any) => {
+      log(["updateIntegration", id, typeNo, d]);
+      const row = db().integration.find((r: any) => r.typeNo === typeNo);
+      if ("glAccountId" in d) { const g = db().gl.find((x: any) => x.id === d.glAccountId); Object.assign(row, { glAccountId: d.glAccountId, glAccountCode: g?.accountCode ?? null, glAccountName: g?.accountName ?? null }); }
+      if ("costCenterId" in d) { const c = db().costCenters.find((x: any) => x.id === d.costCenterId); Object.assign(row, { costCenterId: d.costCenterId, costCenterCode: c?.code ?? null, costCenterName: c?.name ?? null }); }
+      if ("inUse" in d) row.inUse = d.inUse;
+      if (row.id == null) row.id = 500 + typeNo;
+      return out({ typesConfirmed: db().iaConfirmed, unconfirmedLabels: db().iaConfirmed ? [] : db().unconfirmed, rows: db().integration });
+    },
+    totalsMeta: (id: number) => out(db().meta?.[id] ?? { years: [2025, 2026], types: [1, 2], typeLabels: { 1: null, 2: null } }),
+    // Monthly tab's own filters (bank-card.service.ts monthlyMeta): the same per-account years / types, plus
+    // the Integration GL account(s) its posted totals come from.
+    monthlyMeta: (id: number) => out({
+      ...(db().meta?.[id] ?? { years: [2025, 2026], types: [1, 2], typeLabels: { 1: null, 2: null } }),
+      accounts: db().monthlyAccounts?.[id] ?? [{ typeNo: 1, glAccountCode: "02-01-01", glAccountName: "Meezan current Account", sharedWith: [] }],
+    }),
+    status: (id: number, q: any) => { log(["status", id, q]); return out(db().status.filter((r: any) => (!q.year || r.year === q.year) && (!q.forexId || r.forexId === q.forexId))); },
+    monthly: (id: number, q: any) => {
+      log(["monthly", id, q]);
+      if (db().monthlyFail) return fail("Server unavailable");
+      return out(db().monthly.filter((r: any) => (r.accountId ?? 11) === id && r.year === q.year && (!q.type || (r.type ?? 1) === q.type)).map(({ year: _y, accountId: _a, type: _t, ...r }: any) => r));
+    },
     forexBreakdown: (id: number, q: any) => { log(["accountForex", id, q]); return out(q.yearBased ? db().accountForexYears : db().accountForex); },
   },
 };

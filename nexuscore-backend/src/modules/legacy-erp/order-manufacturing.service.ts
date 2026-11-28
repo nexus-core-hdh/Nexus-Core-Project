@@ -322,9 +322,10 @@ export class OrderManufacturingService {
     for (const color of colors) {
       const cells: Record<string, { code: string | null; name: string | null; hex: string | null }> = {};
       for (const g of ordered) {
-        const own = g.lines.find((l) => ck(String(l.variant2 || '')) === ck(color));
-        const common = g.lines.find((l) => !String(l.variant2 || '').trim());
-        const line = own ?? common;
+        // Explicit Production Color mapping only (Variant-2 = this color). A line without Variant-2
+        // is either unmapped (has a Material Color — applies to no color) or a no-colour common
+        // line (no colour to show either way), so neither supplies this cell's colour.
+        const line = ck(color) ? g.lines.find((l) => ck(String(l.variant2 || '')) === ck(color)) : undefined;
         const card = line?.colorCardId ? cardById.get(line.colorCardId) : undefined;
         cells[g.key] = card ? { code: card.code, name: card.name, hex: toHex(card.color) } : { code: null, name: null, hex: null };
       }

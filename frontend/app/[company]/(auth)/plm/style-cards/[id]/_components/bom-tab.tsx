@@ -8,13 +8,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
-import { Plus, Save, Trash2, ListOrdered, Search, Scissors } from "lucide-react";
+import { Plus, Save, Trash2, ListOrdered, Search, Scissors, AlertTriangle } from "lucide-react";
 import { plmApi, legacyErpApi, fetchAllPages } from "@/lib/nexuscore-api";
 import { getCurrentUser } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { GridInput, GridCheckbox, uid, num } from "./grid-input";
 import { replaceTransferredRows, workOrderLineToBomRow, workOrderRowToRecipeLine } from "./work-order-bom-lines";
-import { AutocompleteTextCell, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
+import { AutocompleteTextCell, type AutocompleteColumn, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
 import { CardLookupDialog, type CardLookupRow } from "@/components/legacy-erp/card-lookup-dialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -31,6 +31,11 @@ import { normalizeNonNegative } from "@/lib/numeric-guards";
 import { effectiveRouteCode, routeCodeAfterRouteChange } from "@/lib/plm/route-code";
 
 import { OptionSelect } from "@/components/ui/option-select";
+import { groupStyleBomRows } from "@/lib/plm/style-bom-rows";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey, readUiState, writeUiState } from "@/lib/drafts/record-drafts";
+import { STYLE_CARD_ENTITY, styleCardDraftScope } from "./draft-scope";
 export type BomRow = {
   id: string;
   lineType: string;
@@ -439,6 +444,9 @@ const COLUMNS: ColumnDef[] = [
 ];
 const COLUMN_BY_KEY = new Map(COLUMNS.map((c) => [c.key, c]));
 
+/** Style Card BOM Variant-1 choices (F1–F10). Stored as-is in StyleBomLine.variant. */
+const BOM_VARIANT_OPTIONS = Array.from({ length: 10 }, (_, i) => `F${i + 1}`);
+
 // Every newly-added column above stays hidden until a user opts in via Manage Columns — this
 // only seeds a grid that has never saved a preference (useGridColumns' own `defaultHidden`
 // contract), so the "practical default visible set" every existing user already sees is
@@ -607,6 +615,74 @@ interface WorkOrderBomAdapter {
   registerSave?: (save: (() => Promise<boolean>) | null) => void;
 }
 
+/**
+ * Fabric / Trim row's Code cell: shows the linked card's Code and takes a pasted or typed Code. An exact
+ * Code of exactly one card (surrounding spaces ignored) links that card through `onSelect` — the row's
+ * normal card selection (applyCardSelection) — right after the paste or on Enter / Tab / leaving the cell.
+ * The list (the same card list as the Name lookup, searched locally — no request per keystroke, so no
+ * stale response) can be used to pick as well. The row's Code only ever changes through a card selection:
+ * an unknown Code is never written to the row nor creates a card — it stays in the cell, marked, until
+ * corrected; Escape or an empty cell shows the linked card's Code again.
+ */
+function CardCodeCell({ code, linkedId, options, columns, cardLabel, onSelect }: {
+  code: string;
+  linkedId: number | null;
+  options: AutocompleteOption[];
+  columns: AutocompleteColumn[];
+  cardLabel: "Fabric" | "Trim";
+  onSelect: (option: AutocompleteOption) => void;
+}) {
+  const [text, setText] = useState(code);
+  const [unknown, setUnknown] = useState<string | null>(null);
+  // The row's card changed (a selection here, in the Name cell or the search dialog, a reload): show its Code.
+  useEffect(() => { setText(code); setUnknown(null); }, [code]);
+  return (
+    <div className="flex h-full w-full items-stretch">
+      <div className="min-w-0 flex-1">
+        <AutocompleteTextCell
+          value={text}
+          options={options}
+          placeholder="—"
+          columns={columns}
+          listLabel={`${cardLabel} Cards`}
+          maxResults={200}
+          startOpen={false}
+          autoSelectExact
+          selectedId={linkedId}
+          onChange={(v) => { setText(v); setUnknown(null); }}
+          onCancel={() => { setText(code); setUnknown(null); }}
+          onCommit={(finalValue) => {
+            const typed = finalValue.trim();
+            // Empty, or still the linked card's own Code: nothing to resolve.
+            if (!typed || typed.toLowerCase() === (code || "").trim().toLowerCase()) { setText(code); setUnknown(null); return; }
+            setUnknown(typed);
+            toast.info(`No single ${cardLabel} Card has the Code "${typed}" — nothing was linked. Check the Code, or pick the card from the list.`);
+          }}
+          onSelectOption={onSelect}
+        />
+      </div>
+      {unknown && (
+        <span className="flex w-6 shrink-0 items-center justify-center text-amber-600 dark:text-amber-400" title={`No single ${cardLabel} Card has the Code "${unknown}" — nothing was linked.`} data-testid="code-not-found">
+          <AlertTriangle className="h-3.5 w-3.5" />
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The BOM header strip (StyleCard.bomXxx) as the card holds it. */
+function bomHeaderOf(card: any) {
+  return {
+    bomRouteCode: card?.bomRouteCode || "",
+    bomEmbroideryRoute: card?.bomEmbroideryRoute || "",
+    bomCmtPrice: card?.bomCmtPrice ?? 0,
+    bomRunningQuantity: card?.bomRunningQuantity ?? 0,
+    // "Route" — an existing RouteCard selected by name, id stored here. Distinct from the
+    // free-text Route Code/Embroidery Route above; no Route Processes involved.
+    bomRouteCardId: card?.bomRouteCardId || "",
+  };
+}
+
 export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrder }: {
   styleCardId?: string;
   /** Presence (and no workOrder) switches persistence to SampleBomLine — exact mirror of
@@ -654,6 +730,22 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   // {id,code,name}; this lets it also pull the selected card's own Width/Weight/Dia/Gauge/
   // Finish Width into the BOM row.
   const fabricCardCacheRef = useRef<Record<string, any>>({});
+  // Columns of the Fabric / Trim Name lookup (AutocompleteTextCell's table layout) — only fields the
+  // card list actually returns; a card without Width/Weight shows them blank.
+  const cardField = (o: AutocompleteOption, field: string) => {
+    const v = fabricCardCacheRef.current[o.id]?.[field];
+    return v === null || v === undefined || v === "" ? "" : String(v);
+  };
+  const fabricLookupColumns: AutocompleteColumn[] = [
+    { key: "code", label: "Fabric Code", width: "8.5rem" },
+    { key: "name", label: "Fabric Name / Specification", width: "minmax(0,1fr)" },
+    { key: "fWidth", label: "Width", width: "4.5rem", align: "right", render: (o) => cardField(o, "fWidth") },
+    { key: "fWeight", label: "Weight", width: "4.5rem", align: "right", render: (o) => cardField(o, "fWeight") },
+  ];
+  const trimLookupColumns: AutocompleteColumn[] = [
+    { key: "code", label: "Code", width: "8.5rem" },
+    { key: "name", label: "Name", width: "minmax(0,1fr)" },
+  ];
   // Per-card configured-Unit list — legacyErpApi.lookupItemUnits(cardId) is the exact same
   // per-item Unit source purchase-order-line-grid.tsx's own Unit cell already resolves through
   // (IM_ItemUnitItemSize joined to MD_UnitSetItem, ordered Main Unit first server-side), reused
@@ -732,19 +824,38 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   // the selected Style) and CMT Price (Detail tab, MA_WorkOrder.CmtPrice) elsewhere, so this
   // strip is simply hidden in Work Order mode rather than duplicated or forced onto a schema
   // that doesn't support it.
-  const [header, setHeader] = useState({
-    bomRouteCode: card?.bomRouteCode || "",
-    bomEmbroideryRoute: card?.bomEmbroideryRoute || "",
-    bomCmtPrice: card?.bomCmtPrice ?? 0,
-    bomRunningQuantity: card?.bomRunningQuantity ?? 0,
-    // "Route" — an existing RouteCard selected by name, id stored here. Distinct from the
-    // free-text Route Code/Embroidery Route above; no Route Processes involved.
-    bomRouteCardId: card?.bomRouteCardId || "",
-  });
+  const [header, setHeader] = useState(() => bomHeaderOf(card));
   // Route master (RouteCard) — loaded once in load() below, alongside Swatch/Process/Fabric/
   // Trim. Name-only picker: the <select>'s own visible text is always the Route's `name`, never
   // its id or code.
   const [routeCards, setRouteCards] = useState<any[]>([]);
+  // ── Unsaved-draft preservation (Style Card mode only — lib/drafts/record-drafts.ts) ──────────────
+  // This record page unmounts whenever the user switches to another workspace tab or another inner
+  // tab of the card; the grid rows (Fabric/Trim/Ornament/Process, incl. added/removed/copied rows) and
+  // the header strip are kept as a draft per Style Card and restored on the way back. Loaded server
+  // rows go through useRecordDraft, which never lets a reload overwrite unsaved edits and ignores a late
+  // response for another card. Work Order and Sample Card modes keep their previous behaviour.
+  const bomScope = useMemo(() => styleCardDraftScope(styleCardId, "bom", !isWorkOrderMode && !isSampleMode), [styleCardId, isWorkOrderMode, isSampleMode]);
+  const bomScopeKey = bomScope ? draftKey(bomScope) : "";
+  const [serverRows, setServerRows] = useState<{ key: string; rows: BomRow[] } | null>(null);
+  const bomServer = useMemo(
+    () => (bomScope && serverRows ? { key: serverRows.key, value: { rows: serverRows.rows, header: bomHeaderOf(card) } } : null),
+    [bomScope, serverRows, card],
+  );
+  const bomValue = useMemo(() => ({ rows, header }), [rows, header]);
+  const bomDraft = useRecordDraft(bomScope, bomServer, bomValue, (v) => {
+    setRows(v.rows);
+    setHeader(v.header);
+    // Restored rows may use cards the saved rows did not — load their Unit lists too.
+    new Set(v.rows.map((r) => r.fabricInventoryId).filter((id): id is number => id != null)).forEach((id) => { ensureItemUnits(id); });
+  });
+  // Fabric / Trim / Ornament / Process sub-tab — remembered per Style Card for this session.
+  const [lineTab, setLineTab] = useState<string>(() => (bomScope ? readUiState(STYLE_CARD_ENTITY, bomScope.recordId, "bom-line-tab") : null) || "fabric");
+  const changeLineTab = (v: string) => {
+    setLineTab(v);
+    if (bomScope) writeUiState(STYLE_CARD_ENTITY, bomScope.recordId, "bom-line-tab", v);
+  };
+  const loadSeqRef = useRef(0);
   // Production Colors — Work Order mode only, the SAME Manufacturing Quantities data the
   // Fabric/Trim/Yarn Requirements screen's own "Production Quantities" strip and
   // resolveApplicableQuantity() already read (legacyErpApi.workOrders.requirements.
@@ -759,7 +870,11 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   const workOrderLineToRow = (l: any): BomRow => workOrderLineToBomRow(l, fabricCardCacheRef.current);
 
   const load = async () => {
+    // Only the latest load may apply its result (a slower earlier one — e.g. for another card — is dropped).
+    const seq = ++loadSeqRef.current;
+    const loadKey = bomScopeKey;
     setLoading(true);
+    if (bomScope) setServerRows(null);
     try {
       const [lines, colorList, pc, fab, trim, routes, fabTypes, forexList, mfgQty] = await Promise.all([
         isWorkOrderMode
@@ -777,14 +892,17 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
         legacyErpApi.masterLookup.list('forex').catch(() => []),
         isWorkOrderMode ? legacyErpApi.workOrders.requirements.getManufacturingQuantity(workOrder!.workOrderId).catch(() => null) : Promise.resolve(null),
       ]);
+      if (seq !== loadSeqRef.current) return;
       const fabList = Array.isArray(fab) ? fab : [];
       const trimList = Array.isArray(trim) ? trim : [];
       fabList.forEach((row: any) => { fabricCardCacheRef.current[String(row.id)] = row; });
       trimList.forEach((row: any) => { fabricCardCacheRef.current[String(row.id)] = row; });
-      // Style/Sample Card mode: GROUP raw lines sharing the same material identity (Variant-1
-      // text, falling back to the linked Fabric/Trim Card when Variant-1 is blank — the same key
-      // materialKeyFor uses below) into ONE BomRow, collapsing every sibling color-only line's
-      // colorCardId into extraColorCardIds. This is the load-side half of the "one row, colours
+      // Style/Sample Card mode: collapse the colour-sibling lines save()'s expandMultiColorRows
+      // wrote back into ONE BomRow, their colorCardIds going to extraColorCardIds. A sibling is
+      // exactly what that expansion produces: the line right after its row (lines come back in
+      // sortOrder), identical in every field but id / colour, with a colour the row doesn't have
+      // yet. Distinct lines are never merged — two different Fabric lines sharing Variant-1 (e.g.
+      // both F1) stay two rows with all their own values (grouping by Variant-1 alone merged them). This is the load-side half of the "one row, colours
       // listed together" round trip — save() below does the matching expansion back into real
       // rows on write. Work Order mode is completely unaffected: each MA_RecipeItem row stays its
       // own BomRow, exactly as before (its own multi-color mechanism is the existing Material x
@@ -792,17 +910,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
       const rawLines = Array.isArray(lines) ? lines : [];
       let loadedRows: BomRow[];
       if (!isWorkOrderMode) {
-        const rawMaterialKey = (l: any) => {
-          const v1 = String(l.variant || "").trim();
-          return v1 ? `${l.lineType}:variant:${v1.toLowerCase()}` : `${l.lineType}:card:${l.fabricInventoryId}`;
-        };
-        const groups = new Map<string, any[]>();
-        for (const l of rawLines) {
-          const key = rawMaterialKey(l);
-          if (!groups.has(key)) groups.set(key, []);
-          groups.get(key)!.push(l);
-        }
-        loadedRows = Array.from(groups.values()).map((groupLines): BomRow => {
+        loadedRows = groupStyleBomRows(rawLines).map((groupLines): BomRow => {
           const l = groupLines[0];
           const extraColorCardIds = groupLines.slice(1).map((x) => x.colorCardId).filter(Boolean);
           return {
@@ -828,7 +936,8 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
         loadedRows = rawLines.map(workOrderLineToRow);
       }
       persistedIdsRef.current = isWorkOrderMode ? new Set() : new Set(loadedRows.map((r) => r.id));
-      setRows(loadedRows);
+      if (bomScope) setServerRows({ key: loadKey, rows: loadedRows });
+      else setRows(loadedRows);
       if (isWorkOrderMode) savedSnapshotRef.current = persistedSnapshot(loadedRows);
       setProductionColors(Array.isArray((mfgQty as any)?.byColor) ? (mfgQty as any).byColor : []);
       setColors(Array.isArray(colorList) ? colorList : (colorList as any)?.data || []);
@@ -844,9 +953,9 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
       const cardIds = new Set(loadedRows.map((r) => r.fabricInventoryId).filter((id): id is number => id != null));
       cardIds.forEach((id) => { ensureItemUnits(id); });
     } catch (e: any) {
-      toast.error(e.message || "Failed to load BOM");
+      if (seq === loadSeqRef.current) toast.error(e.message || "Failed to load BOM");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -876,15 +985,10 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
       return match ? { ...r, color: match.code || match.name || "" } : r;
     }));
   }, [isWorkOrderMode, colors]);
+  // Header strip from the card — in Style Card mode through the draft (bomServer above), never over unsaved edits.
   useEffect(() => {
-    setHeader({
-      bomRouteCode: card?.bomRouteCode || "",
-      bomEmbroideryRoute: card?.bomEmbroideryRoute || "",
-      bomCmtPrice: card?.bomCmtPrice ?? 0,
-      bomRunningQuantity: card?.bomRunningQuantity ?? 0,
-      bomRouteCardId: card?.bomRouteCardId || "",
-    });
-  }, [card]);
+    if (!bomScope) setHeader(bomHeaderOf(card));
+  }, [card]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fabric Quantity is the BOM's own editable, stored value. The Market Length/Width/Weight formula
   // (calcFabricQuantity, re-expressed in the row's selected Unit via its item-configured Units) only
@@ -1012,6 +1116,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
     // Grid UDF Required check over the saved rows still on the grid, before anything is written.
     const udfRowIds = isWorkOrderMode ? [] : rows.filter((r) => persistedIdsRef.current.has(r.id)).map((r) => r.id);
     if (!udf.validate(udfRowIds)) return false;
+    const savedValue = bomValue; // what this save writes — edits made while it runs stay a draft
     setSaving(true);
     try {
       // Decimal Parameters rounding happens HERE (not just via each cell's own GridInput
@@ -1041,6 +1146,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
         await udf.save(styleCardId!, udfRowIds);
       }
       toast.success("BOM saved");
+      bomDraft.markSaved(savedValue);
       onReloadCard?.();
       load();
       return true;
@@ -1175,9 +1281,11 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   // Variant-2 (the production-color match key). Variant-1 (this row's own Material Variant/Type,
   // e.g. "Fleece") is passed through completely untouched — see materialGroups' own comment on why
   // a material is never both common AND color-mapped at once.
-  const splitToProductionColor = (group: (typeof materialGroups)[number]) => {
+  // The Production Color is the user's explicit choice — never defaulted to the first one.
+  const splitToProductionColor = (group: (typeof materialGroups)[number], productionColor: string) => {
     if (!productionColors.length) { toast.error("Enter Manufacturing Quantities on this Work Order's C/S Details tab first."); return; }
-    update(group.rows[0].id, { variant2: productionColors[0].color });
+    if (!productionColor.trim()) return;
+    update(group.rows[0].id, { variant2: productionColor });
   };
 
   // Adds one new row for `color`, cloning the group's own material identity (fabricInventoryId/
@@ -1307,8 +1415,18 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
       case "dyeingProcess":
         return <GridInput value={r.dyeingProcess} onChange={(v) => update(r.id, { dyeingProcess: v })} />;
       case "fabricCode":
+        // Fabric / Trim: a pasted or typed Code links that card (the same selection as the Name lookup).
         return r.lineType === "fabric" || r.lineType === "trim"
-          ? <span className="px-2 text-xs text-muted-foreground font-mono">{r.fabricCode || "—"}</span>
+          ? (
+            <CardCodeCell
+              code={r.fabricCode || ""}
+              linkedId={r.fabricInventoryId}
+              options={r.lineType === "fabric" ? fabricOptions : trimOptions}
+              columns={r.lineType === "fabric" ? fabricLookupColumns : trimLookupColumns}
+              cardLabel={r.lineType === "fabric" ? "Fabric" : "Trim"}
+              onSelect={(o) => applyCardSelection(r.id, r.lineType, Number(o.id), String(o.code ?? ""), o.name || "")}
+            />
+          )
           : <GridInput value={r.fabricCode} onChange={(v) => update(r.id, { fabricCode: v })} />;
       case "fabricName":
         return r.lineType === "fabric" || r.lineType === "trim" ? (
@@ -1318,6 +1436,17 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                 value={r.fabricName}
                 options={r.lineType === "fabric" ? fabricOptions : trimOptions}
                 placeholder="Type to Search"
+                // Wide, scrolling table instead of a cell-wide one-line list: the card name IS its full
+                // specification (Fabric Type | GSM | Dye | Composition | Yarns), so it is shown in full,
+                // wrapped; Width/Weight are the Fabric Card's own fields from the list already loaded.
+                columns={r.lineType === "fabric" ? fabricLookupColumns : trimLookupColumns}
+                listLabel={r.lineType === "fabric" ? "Fabric Cards" : "Trim Cards"}
+                maxResults={200}
+                // A pasted / typed complete Name (or Code) of exactly one card links that card — the same
+                // applyCardSelection as picking it from the list (Code, card id, Width/Weight, Unit, ...).
+                // Several cards with that name: the list opens and the user picks; other text stays unlinked.
+                autoSelectExact
+                selectedId={r.fabricInventoryId}
                 // This grid has no separate click-to-edit/static mode (every cell is always
                 // live), unlike the click-to-activate grids AutocompleteTextCell was built for —
                 // startOpen defaults to true there (correct for "just activated"), which here
@@ -1335,6 +1464,17 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                 onSelectOption={(o) => applyCardSelection(r.id, r.lineType, Number(o.id), String(o.code ?? ""), o.name || "")}
               />
             </div>
+            {/* Text that is not linked to a card (no unique match): say so — a selection is required. */}
+            {r.fabricName.trim() !== "" && r.fabricInventoryId == null && (
+              <span
+                className="flex w-6 shrink-0 items-center justify-center text-amber-600 dark:text-amber-400"
+                title={`Not linked to a ${r.lineType === "fabric" ? "Fabric" : "Trim"} Card — pick one from the list or with the search icon (the text alone is not a card selection).`}
+                aria-label={`No ${r.lineType === "fabric" ? "Fabric" : "Trim"} Card selected`}
+                data-testid="card-not-linked"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+              </span>
+            )}
             {/* Opens the full Fabric/Trim Card grid lookup (CardLookupDialog) — a proper
                 searchable, multi-column, multi-row table, for browsing/selecting a card instead
                 of only typing to filter above. Feeds the exact same applyCardSelection. */}
@@ -1374,6 +1514,21 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
           </OptionSelect>
         );
       case "variant":
+        // Style Card BOM: Variant-1 is picked from F1–F10. The picked text IS the stored Variant-1 —
+        // the same free-text field (StyleBomLine.variant) the Work Order already groups its material
+        // columns by and copies to MA_RecipeItem.Variant1, so F1 maps exactly like "PLAIN LSF" did.
+        // A saved value outside F1–F10 (e.g. "PLAIN LSF") stays listed and kept until changed.
+        // Sample Card and Work Order BOMs keep their free-text cell.
+        if (!isWorkOrderMode && !isSampleMode) {
+          const legacy = r.variant && !BOM_VARIANT_OPTIONS.includes(r.variant) ? r.variant : null;
+          return (
+            <OptionSelect value={r.variant} onChange={(e) => update(r.id, { variant: e.target.value })} title="Variant-1" className="h-7 w-full text-xs bg-transparent outline-none rounded focus:bg-accent/50">
+              <option value="">—</option>
+              {legacy && <option value={legacy}>{legacy}</option>}
+              {BOM_VARIANT_OPTIONS.map((v) => <option key={v} value={v}>{v}</option>)}
+            </OptionSelect>
+          );
+        }
         return <GridInput value={r.variant} onChange={(v) => update(r.id, { variant: v })} />;
       case "variant2":
         return <GridInput value={r.variant2} onChange={(v) => update(r.id, { variant2: v })} />;
@@ -1589,7 +1744,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
     ];
   };
 
-  if (loading) return <p className="text-sm text-muted-foreground py-8 text-center">Loading BOM...</p>;
+  if (loading || !bomDraft.ready) return <p className="text-sm text-muted-foreground py-8 text-center">Loading BOM...</p>;
 
   return (
     <div className="space-y-3">
@@ -1640,10 +1795,11 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
         </div>
       )}
 
-      <Tabs defaultValue="fabric">
+      <Tabs value={lineTab} onValueChange={changeLineTab}>
         <div className="flex items-center justify-between">
           <TabsList>{LINE_TYPES.map((t) => <TabsTrigger key={t.value} value={t.value}>{t.label} ({grouped[t.value]?.length ?? 0})</TabsTrigger>)}</TabsList>
           <div className="flex items-center gap-2">
+            {bomScope && <DraftNotice draft={bomDraft} />}
             {workOrder?.toolbarExtra}
             <Button variant="outline" size="sm" className="h-7 px-2.5 text-[13px]" onClick={gridColumns.manageColumns.openModal}>
               <ListOrdered className="h-3.5 w-3.5 mr-1" />Manage Columns
@@ -1690,7 +1846,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                 <div className="mb-2 rounded-md border bg-muted/30 p-2 text-xs">
                   <div className="mb-1.5 flex items-center gap-2">
                     <span className="font-medium">Material x Production Color Mapping</span>
-                    <span className="text-muted-foreground">— each material column can hold a different Material Color per production color row; an unsplit ("Common") material still applies to the Work Order's total quantity, every production color</span>
+                    <span className="text-muted-foreground">— each material column can hold a different Material Color per production color row; a Material Color counts only for the production color it is mapped to (an unmapped one has no requirement), and a material with no Material Color applies to every production color</span>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full border-separate border-spacing-y-1">
@@ -1702,14 +1858,17 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span>{materialLabel}</span>
                                 {!g.isSplit && (
-                                  <Button
-                                    variant="outline" size="sm" className="h-5 px-1.5 text-[10px] font-normal normal-case tracking-normal"
+                                  <select
+                                    aria-label={`Split ${materialLabel} by Production Color`}
+                                    className="h-5 rounded-md border bg-background px-1 text-[10px] font-normal normal-case tracking-normal disabled:opacity-50"
                                     disabled={!productionColors.length}
-                                    title={!productionColors.length ? "Enter Manufacturing Quantities on this Work Order's C/S Details tab first" : "Map this material's own color per production color"}
-                                    onClick={() => splitToProductionColor(g)}
+                                    title={!productionColors.length ? "Enter Manufacturing Quantities on this Work Order's C/S Details tab first" : "Map this material's first line to the Production Color you choose"}
+                                    value=""
+                                    onChange={(e) => splitToProductionColor(g, e.target.value)}
                                   >
-                                    Split by Color
-                                  </Button>
+                                    <option value="">Split by Color…</option>
+                                    {productionColors.map((pc) => <option key={pc.color} value={pc.color}>{pc.color}</option>)}
+                                  </select>
                                 )}
                               </div>
                             </th>
@@ -1723,7 +1882,12 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
                           <tr key={pc.color} className="[&>td]:bg-background [&>td]:p-1 [&>td]:first:rounded-l-md [&>td]:last:rounded-r-md">
                             <td className="align-top font-medium">{pc.color}</td>
                             {groupMeta.map(({ g, rowFor }) => {
-                              if (!g.isSplit) return <td key={g.key} className="align-top text-muted-foreground">— common —</td>;
+                              // Unsplit: a no-colour material is common (every production color); a
+                              // material with a Material Color but no mapping applies to none.
+                              if (!g.isSplit) {
+                                const coloured = g.rows.some((r) => !!r.colorCardId);
+                                return <td key={g.key} className={`align-top ${coloured ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>{coloured ? "— not mapped —" : "— common —"}</td>;
+                              }
                               const row = rowFor(pc.color);
                               return (
                                 <td key={g.key} className="align-top">
@@ -1889,6 +2053,10 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
           open={!!lookupTarget}
           onOpenChange={(open) => !open && setLookupTarget(null)}
           title={lookupTarget.lineType === "fabric" ? "Select Fabric Card" : "Select Trim Card"}
+          // Near-full-screen grid: complete card names (the full specification) wrapped, single-click select.
+          size="large"
+          codeLabel={lookupTarget.lineType === "fabric" ? "Fabric Code" : "Code"}
+          nameLabel={lookupTarget.lineType === "fabric" ? "Fabric Name / Specification" : "Name"}
           fetchOptions={lookupTarget.lineType === "fabric" ? legacyErpApi.fabricCards.list : legacyErpApi.trimInventoryCards.list}
           onSelect={(row: any) => {
             // Cache the full raw row (Width/Weight/Dia/Gauge/Finish Width, etc.) — the dialog's

@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FormTextField, FormSelectField, FieldLabel } from "@/components/forms/form-field";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
@@ -125,7 +126,7 @@ export default function ReceiptFormPage() {
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={ArrowDownToLine} size="lg" title={isEdit ? `Receipt ${receiptNumber ?? ""}` : "New Receipt"} subtitle="Record goods received against a purchase order (GRN)"
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={ArrowDownToLine} size="lg" title={isEdit ? `Receipt ${receiptNumber ?? ""}` : "New Receipt"} subtitle="Record goods received against a purchase order (GRN)"
         badges={isEdit ? <span className="text-xs text-muted-foreground">Status: {status}</span> : undefined} />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -138,7 +139,7 @@ export default function ReceiptFormPage() {
 
       <div>
         <div className="mb-2 text-sm font-semibold">Items</div>
-        <LineItemsTable columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newReceiptLine()])} onCopyRow={(i) => setItems((p) => insertCopyAfter(p, i, { ...p[i], id: newReceiptLine().id }))} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))}
+        <LineItemsTable boundedScroll columns={columns} rows={items} onAddRow={() => setItems((p) => [...p, newReceiptLine()])} onCopyRow={(i) => setItems((p) => insertCopyAfter(p, i, { ...p[i], id: newReceiptLine().id }))} onRemoveRow={(i) => setItems((p) => p.filter((_, idx) => idx !== i))}
           footer={<span className="text-sm font-semibold">Total: {formatAmount(totalAmount)}</span>} />
       </div>
 

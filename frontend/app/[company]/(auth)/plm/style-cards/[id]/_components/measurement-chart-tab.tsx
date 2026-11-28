@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "@/components/app-link";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -9,6 +9,10 @@ import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { ExternalLink, Save } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey } from "@/lib/drafts/record-drafts";
+import { styleCardDraftScope } from "./draft-scope";
 
 // Link-only tab (the MeasurementChart/lines master is shared/global, never owned by the card) —
 // reused wholesale for Sample Card's own independent `measurementChartId` column via the
@@ -28,23 +32,35 @@ export function MeasurementChartTab({ styleCardId, sampleCardId, card, onReloadC
     })();
   }, []);
 
+  // The chart shown for a selected id: from the chart list, or the card's own linked chart.
+  const chartFor = (id: string) => charts.find((c) => c.id === id) || (id && id === card.measurementChartId ? card.measurementChart : null) || null;
+  // An unsaved chart selection is kept per Style Card while the user is elsewhere (lib/drafts/record-drafts.ts);
+  // a card reload never overwrites it. Sample Card mode: no draft, as before.
+  const scope = useMemo(() => styleCardDraftScope(styleCardId, "measurement-chart", !sampleCardId), [styleCardId, sampleCardId]);
+  const server = useMemo(() => ({ key: scope ? draftKey(scope) : "", value: (card.measurementChartId || "") as string }), [scope, card]);
+  const draft = useRecordDraft(scope, server, selectedId, (id) => {
+    setSelectedId(id);
+    setChart(chartFor(id));
+  });
+  // The chart list loads after a restored selection — show that chart once it is known.
   useEffect(() => {
-    setSelectedId(card.measurementChartId || "");
-    setChart(card.measurementChart || null);
-  }, [card]);
+    if (selectedId && !chart) setChart(chartFor(selectedId));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [charts]);
 
   const onSelect = async (id: string) => {
     setSelectedId(id);
-    const full = charts.find((c) => c.id === id);
-    setChart(full || null);
+    setChart(chartFor(id));
   };
 
   const save = async () => {
+    const savedValue = selectedId;
     setSaving(true);
     try {
       if (sampleCardId) await plmApi.sampleCards.update(sampleCardId, { measurementChartId: selectedId || null });
       else await plmApi.styleCards.update(styleCardId!, { measurementChartId: selectedId || null });
       toast.success("Measurement chart linked");
+      draft.markSaved(savedValue);
       onReloadCard();
     } catch (e: any) {
       toast.error(e.message || "Failed to save");
@@ -65,6 +81,7 @@ export function MeasurementChartTab({ styleCardId, sampleCardId, card, onReloadC
             <SelectContent>{charts.map((c) => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
           </Select>
         </div>
+        {scope && <DraftNotice draft={draft} />}
         <Button size="sm" onClick={save} disabled={saving}><Save className="h-4 w-4 mr-1" />{saving ? "Saving..." : "Save"}</Button>
         <Link href="/plm/general-definitions/measurement-charts">
           <Button variant="outline" size="sm"><ExternalLink className="h-4 w-4 mr-1" />Manage Charts</Button>

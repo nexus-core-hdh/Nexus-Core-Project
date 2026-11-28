@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -432,6 +433,7 @@ export default function PackingListPage() {
           {mode === "view" && !isApproved && <Badge variant="outline" className="text-[11px] font-normal">View</Badge>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <ListButton href={LIST_PATH} />
           <Button size="sm" variant="outline" onClick={newRecord}><FilePlus2 className="mr-1.5 h-3.5 w-3.5" />New</Button>
           {mode === "view" && !isApproved && <Button size="sm" variant="outline" onClick={() => setMode("edit")}>Edit</Button>}
           {id && !isApproved && <Button size="sm" variant="outline" onClick={() => setApproval(true)}><CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />Approve</Button>}

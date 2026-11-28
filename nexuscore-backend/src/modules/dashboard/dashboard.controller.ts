@@ -27,6 +27,26 @@ export class DashboardController {
     return this.svc.orderKpis(start, end);
   }
 
+  // Total Purchases card: NET booked (approved + posted) Purchase invoices minus Purchase Return
+  // invoices, each dated in the range —
+  // see DashboardService.purchaseKpi. Same from/to contract as order-kpis.
+  @Get('purchase-kpi')
+  purchaseKpi(@Query('from') from?: string, @Query('to') to?: string) {
+    const start = from ? new Date(from) : null;
+    const end = to ? new Date(to) : null;
+    if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      throw new BadRequestException('from and to must be ISO dates with from <= to');
+    }
+    return this.svc.purchaseKpi(start, end);
+  }
+
+  // Inventory Value card: today's stock value (Inventory Card's Stock Value, summed) — a snapshot,
+  // so no date range. See DashboardService.inventoryValue.
+  @Get('inventory-value')
+  inventoryValue() {
+    return this.svc.inventoryValue();
+  }
+
   // type = all | sale | purchase | payment | receipt — filtered server-side.
   @Get('recent-transactions')
   recentTransactions(@CurrentUser() u: any, @Query('type') type?: string, @Query('take') take?: string) {

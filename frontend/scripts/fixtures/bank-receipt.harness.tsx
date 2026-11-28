@@ -103,6 +103,32 @@ w.__api = {
       return out(lineView(l));
     },
     removeItem: (id: number, itemId: number) => { log(["removeItem", id, itemId]); receipt(id).lines.find((x: any) => x.id === itemId).deleted = true; return out({ message: "Deleted" }); },
+    // Approval / posting — the server's state changes (bank-receipt.service.ts / bank-receipt-posting.service.ts).
+    approve: (id: number) => { log(["approve", id]); Object.assign(receipt(id), { isApproved: true, readOnlyReason: "approved" }); return out(headerView(receipt(id))); },
+    unapprove: (id: number) => { log(["unapprove", id]); Object.assign(receipt(id), { isApproved: false, readOnlyReason: null }); return out(headerView(receipt(id))); },
+    postingPreview: (id: number) => {
+      log(["postingPreview", id]);
+      const r = receipt(id);
+      const amount = r.lines.filter((l: any) => !l.deleted).reduce((s: number, l: any) => s + (l.credit || 0), 0).toFixed(4);
+      return out(w.__preview ?? {
+        receiptNo: r.receiptNo, postable: true, status: "approved", errors: [], warnings: [],
+        lines: [
+          { receiptLine: 1, side: "opposite", accountCode: "02-01", accountName: "Payable", debit: amount, credit: "0" },
+          { receiptLine: 1, side: "bank", accountCode: "02-01-01", accountName: "Meezan current Account", debit: "0", credit: amount },
+        ],
+        totalDebit: amount, totalCredit: amount,
+      });
+    },
+    post: (id: number) => {
+      log(["post", id]);
+      Object.assign(receipt(id), { glReceiptId: 77, glReceiptNo: "00000012", glReceiptDate: "2026-03-26", isLocked: true, readOnlyReason: "posted to the general ledger" });
+      return out({ receiptNo: receipt(id).receiptNo, glReceiptId: 77, glReceiptNo: "00000012", warnings: (w.__preview?.warnings ?? []) });
+    },
+    reverse: (id: number) => {
+      log(["reverse", id]);
+      Object.assign(receipt(id), { glReceiptId: null, glReceiptNo: null, glReceiptDate: null, isLocked: false, readOnlyReason: "approved" });
+      return out({ receiptNo: receipt(id).receiptNo, reversal: { id: 78, receiptNo: "00000013" } });
+    },
     listAttachments: () => out([]),
     uploadAttachment: () => out({}),
     removeAttachment: () => out({}),

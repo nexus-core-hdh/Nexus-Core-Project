@@ -212,7 +212,7 @@ export class ReportExportService {
             ],
           },
           // The document title (e.g. "Order Form") — left out when the document asks (Inward Gate Pass).
-          info.showTitle ? { text: result.report.name, fontSize: 16, bold: true, alignment: 'center' } : { text: '' },
+          info.showTitle ? { text: info.title || result.report.name, fontSize: 16, bold: true, alignment: 'center' } : { text: '' },
           { text: formatGenerated(result.generatedAt), fontSize: 8, alignment: 'right', margin: [0, 6, 0, 0] },
         ],
       },

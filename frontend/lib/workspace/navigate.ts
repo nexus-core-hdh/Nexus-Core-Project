@@ -3,6 +3,7 @@ import type { useRouter } from "@/lib/app-navigation";
 import { toBrowserPath } from "@/lib/company-path";
 import { useWorkspaceStore } from "@/lib/store/workspace-store";
 import { findWorkspaceModule, isCreateHref, resolveTabKey } from "@/lib/workspace/registry";
+import { requestRouteScreen } from "@/lib/workspace/route-screens";
 
 type Router = ReturnType<typeof useRouter>;
 
@@ -30,6 +31,31 @@ export function navigateOrOpenTab(router: Router, href: string, options?: { titl
 }
 
 /**
+ * The standard "List" action of a card / entry screen: opens or activates its list screen.
+ *
+ * Inactive workspace tabs stay mounted (WorkspaceContentStack hides them with CSS), and openTab keeps
+ * a tab's mount when its href is unchanged — so when the list is already open for the SAME context
+ * (every query param `listHref` carries, e.g. `receiptType=2`, has that value in the open tab's
+ * href), it is re-activated with its own href: its search, filters, sorting and paging are kept.
+ * Otherwise (not open yet, or open for another context such as another receipt type or bank) it is
+ * opened / re-pointed at `listHref`, exactly like navigateOrOpenTab. Navigation only — never saves.
+ */
+export function openListTab(router: Router, listHref: string) {
+  const [pathname, query = ""] = listHref.split("?");
+  const mod = findWorkspaceModule(pathname);
+  if (mod) {
+    const key = resolveTabKey(mod.path, listHref);
+    const existing = useWorkspaceStore.getState().tabs.find((t) => t.key === key);
+    if (existing) {
+      const have = new URLSearchParams(existing.href.split("?")[1] ?? "");
+      const sameContext = [...new URLSearchParams(query)].every(([k, v]) => have.get(k) === v);
+      if (sameContext) { navigateOrOpenTab(router, existing.href); return; }
+    }
+  }
+  navigateOrOpenTab(router, listHref);
+}
+
+/**
  * Points the address bar at `href` after a tab has been opened/activated in the store.
  *
  * A tab's screen is rendered by WorkspaceContentStack straight from the registry, never from the
@@ -42,10 +68,15 @@ export function navigateOrOpenTab(router: Router, href: string, options?: { titl
  * need its route rendered, so it still gets a real navigation.
  */
 export function replaceWorkspaceUrl(router: Router, href: string) {
-  if (!findWorkspaceModule(href.split("?")[0])) {
+  const mod = findWorkspaceModule(href.split("?")[0]);
+  if (!mod) {
     router.replace(href, { scroll: false });
     return;
   }
+  // A route-loaded screen (lib/workspace/route-screens.tsx) that has not registered yet is loaded
+  // through its own route: one real navigation (deduped — no loops), which compiles that route on
+  // first use and registers the screen. From then on it behaves like every other tab (below).
+  if (mod.routeLoaded && requestRouteScreen(router, mod.path, href)) return;
   // `href` is an app path; the address bar carries the company slug (lib/company-path.ts).
   const browserHref = toBrowserPath(href);
   if (window.location.pathname + window.location.search !== browserHref) {

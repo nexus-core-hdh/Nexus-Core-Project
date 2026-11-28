@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
-import { usePathname, useSearchParams } from "@/lib/app-navigation";
+import { useEffect, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "@/lib/app-navigation";
+import { clearRouteScreenFailure, requestRouteScreen, useRouteScreen } from "@/lib/workspace/route-screens";
 
 import { cn } from "@/lib/utils";
 import { useWorkspaceStore } from "@/lib/store/workspace-store";
@@ -22,6 +23,51 @@ import { WorkspaceTabContext } from "./workspace-tab-context";
  * on any other route this renders nothing, so unrelated pages are unaffected and
  * the real `{children}` for that route shows through normally.
  */
+/** After this long without the screen registering, the loading state offers Retry (dev compiles can be slow). */
+export const ROUTE_SCREEN_SLOW_MS = 20_000;
+
+/**
+ * A route-loaded tab (lib/workspace/route-screens.tsx): its registered component, mounted and kept like
+ * any other tab. Until it registers: nothing while inactive (e.g. a tab restored at login — loaded when
+ * first opened), a loading state while active (its route is requested once — no loops), and a
+ * recoverable error / slow-load state with Retry.
+ */
+function RouteLoadedScreen({ path, href, active }: { path: string; href: string; active: boolean }) {
+  const { Component, error } = useRouteScreen(path);
+  const router = useRouter();
+  const [slow, setSlow] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (Component || !active || error) return; // a failed load waits for Retry — never re-requested automatically
+    requestRouteScreen(router, path, href); // deduped: a no-op when navigateOrOpenTab already asked
+    setSlow(false);
+    const t = setTimeout(() => setSlow(true), ROUTE_SCREEN_SLOW_MS);
+    return () => clearTimeout(t);
+  }, [Component, active, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (Component) return <Component />;
+  if (!active) return null;
+  const retry = () => {
+    clearRouteScreenFailure(path);
+    setSlow(false);
+    requestRouteScreen(router, path, href, { force: true });
+    setAttempt((a) => a + 1);
+  };
+  if (error || slow) {
+    return (
+      <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 p-6 text-center" role="alert" data-testid="route-screen-problem">
+        <p className="text-sm font-medium">{error ? "This screen could not be loaded." : "This screen is taking longer than usual to load."}</p>
+        {error && <p className="max-w-lg text-xs text-muted-foreground">{error}</p>}
+        <button type="button" onClick={retry} className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted" data-testid="route-screen-retry">Retry</button>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full min-h-[200px] items-center justify-center p-6 text-sm text-muted-foreground" role="status" data-testid="route-screen-loading">
+      Loading screen…
+    </div>
+  );
+}
+
 export function WorkspaceContentStack() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -46,13 +92,14 @@ export function WorkspaceContentStack() {
         const mount = tab.mount ?? { key: tab.key, href: tab.href };
         const [, query] = mount.href.split("?");
         const Component = mod.Component;
+        const active = tab.key === activeKey;
         return (
-          <div key={mount.key} className={cn("absolute inset-0", tab.key === activeKey ? "block" : "hidden")}>
+          <div key={mount.key} className={cn("absolute inset-0", active ? "block" : "hidden")}>
             <WorkspaceTabContext.Provider
               key={`${mount.key}:${mount.href}`}
               value={{ tabKey: tab.key, params: new URLSearchParams(query ?? "") }}
             >
-              <Component />
+              {Component ? <Component /> : <RouteLoadedScreen path={mod.path} href={tab.href} active={active} />}
             </WorkspaceTabContext.Provider>
           </div>
         );

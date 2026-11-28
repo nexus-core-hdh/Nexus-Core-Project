@@ -14,13 +14,29 @@ export interface LineColumn<T> {
   render: (row: T, rowIndex: number) => React.ReactNode;
 }
 
+/** Bounded-scroll frame for a shared <Table> — the Purchase Order lines grid's pattern
+ *  (purchase-order-line-grid.tsx, `.po-grid`): exactly ONE scrolling element, the shared Table's
+ *  own wrapper (`[data-slot="table-container"]`), given a max height and `overflow: auto`, so the
+ *  rows scroll inside it in both directions and TableHeader's own `sticky top-0` pins the column
+ *  headers to it, aligned with the body. The height is the PO grid's 520px, capped to the visible
+ *  content pane (`--content-full-height`, app/[company]/(auth)/layout.tsx) so on a short window the
+ *  whole grid box (and its header) still fits on screen — the cause of the Invoice Lines bug.
+ *  Spread onto the element that directly wraps the <Table>: `<div {...boundedTableFrame}>`. */
+export const boundedTableFrame = {
+  className: "[&_[data-slot=table-container]]:max-h-(--line-grid-max-h) [&_[data-slot=table-container]]:overflow-auto",
+  style: { "--line-grid-max-h": "min(520px, max(240px, calc(var(--content-full-height, 566px) - 16px)))" } as React.CSSProperties,
+};
+
 /** Generic editable line-items grid used by every Finance document form (Demand, Receipt,
  *  Issuance, Purchase/Sales Order, Invoices, Credit/Debit Notes, Journal Entries). Callers own
  *  their row shape/state and supply per-cell render functions (typically an EditableGridInput or
  *  a Select) — this component only handles the table chrome, add/remove-row affordances, and an
- *  optional totals footer row. */
+ *  optional totals footer row.
+ *
+ *  `boundedScroll` (opt-in; the receipt/invoice screens pass it): rows scroll inside the grid
+ *  under pinned headers — see boundedTableFrame. Omitted, it renders exactly as before. */
 export function LineItemsTable<T>({
-  columns, rows, onAddRow, onRemoveRow, onCopyRow, addLabel = "Add Line", footer, minRows = 1,
+  columns, rows, onAddRow, onRemoveRow, onCopyRow, addLabel = "Add Line", footer, minRows = 1, boundedScroll = false,
 }: {
   columns: LineColumn<T>[];
   rows: T[];
@@ -32,10 +48,12 @@ export function LineItemsTable<T>({
   addLabel?: string;
   footer?: React.ReactNode;
   minRows?: number;
+  boundedScroll?: boolean;
 }) {
   return (
     <div className="overflow-hidden rounded-lg border">
-      <div className="overflow-x-auto">
+      {/* Bounded: no extra overflow-x-auto wrapper — the Table's own wrapper is the one scroller. */}
+      <div {...(boundedScroll ? boundedTableFrame : { className: "overflow-x-auto" })}>
         <Table>
           <TableHeader>
             <TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0">

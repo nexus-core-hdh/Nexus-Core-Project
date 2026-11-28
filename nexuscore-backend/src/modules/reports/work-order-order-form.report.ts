@@ -121,8 +121,13 @@ export const ORDER_FORM_SOURCE: DocumentReportSource = {
 };
 
 const joined = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join(' / ') || null;
-const notSaved = (source: 'saved' | 'calculated') =>
-  source === 'calculated' ? 'Not saved on the Requirements screen yet — calculated from the current BOM and quantities.' : null;
+const notSaved = (section: { source: 'saved' | 'calculated'; staleCount?: number }) => {
+  if (section.source === 'calculated') return 'Not saved on the Requirements screen yet — calculated from the current BOM and quantities.';
+  // Saved records the current calculation no longer produces (e.g. a line not mapped to a
+  // Production Color) are printed as saved — flagged so the figure is reviewed, not trusted blindly.
+  const stale = section.staleCount ?? 0;
+  return stale ? `${stale} saved record${stale === 1 ? ' is' : 's are'} no longer produced by the current calculation (e.g. not mapped to a Production Color) — review, then Save or Delete on the Requirements screen.` : null;
+};
 
 /** "Total (KG)" rows of the requirement sections: Required Quantity summed per unit. */
 const unitTotals = (rows: Record<string, any>[], extra?: (unit: string, list: any[]) => Record<string, unknown>) => totalsPerUnit(rows, ['quantity'], extra);
@@ -158,7 +163,7 @@ export function orderFormSections(d: WorkOrderOrderForm, columns: { field: strin
     'section.fabricRequirement': () => ({
       rows: d.fabricRequirement.rows.map((r: any) => ({ ...r, variants: joined(r.variant, r.materialColor) })),
       footerRows: unitTotals(d.fabricRequirement.rows),
-      note: notSaved(d.fabricRequirement.source), emptyText: 'No Fabric Requirement for this Work Order.',
+      note: notSaved(d.fabricRequirement), emptyText: 'No Fabric Requirement for this Work Order.',
     }),
     'section.yarnRequirement': () => {
       const pct = (v: number[]) => [...new Set(v)].map((x) => `${x}`).join(' / ') || null;
@@ -169,14 +174,14 @@ export function orderFormSections(d: WorkOrderOrderForm, columns: { field: strin
         footerRows: unitTotals(rows, (_unit, list) => ({
           bags: allBags ? Math.round(list.reduce((t: number, r: any) => t + (r.bags ?? 0), 0) * 100) / 100 : null,
         })),
-        note: notSaved(d.yarnRequirement.source), emptyText: 'No Yarn Requirement for this Work Order.',
+        note: notSaved(d.yarnRequirement), emptyText: 'No Yarn Requirement for this Work Order.',
       };
     },
     'section.trimRecipe': () => ({ rows: d.trimRecipe, footerRows: [], note: null, emptyText: 'This Work Order has no Trim BOM lines.' }),
     'section.trimRequirement': () => ({
       rows: d.trimRequirement.rows.map((r: any) => ({ ...r, variants: joined(r.variant, r.materialColor) })),
       footerRows: unitTotals(d.trimRequirement.rows),
-      note: notSaved(d.trimRequirement.source), emptyText: 'No Trim Requirement for this Work Order.',
+      note: notSaved(d.trimRequirement), emptyText: 'No Trim Requirement for this Work Order.',
     }),
     'section.embellishments': () => ({ rows: d.embellishments, footerRows: [], note: null, emptyText: 'No embellishments for this Work Order.' }),
   };

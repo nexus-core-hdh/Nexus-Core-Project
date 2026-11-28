@@ -14,7 +14,7 @@ import { resolveTabKey } from "@/lib/workspace/registry";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { useWorkspaceTabTitle } from "@/hooks/use-workspace-tab-title";
 import { useWorkspaceStore } from "@/lib/store/workspace-store";
-import { useWorkspaceLookupStore } from "@/lib/store/workspace-lookup-store";
+import { useLookupRequestWaiting, useWorkspaceLookupStore } from "@/lib/store/workspace-lookup-store";
 import { useWorkspaceTabContext } from "@/components/layout/workspace/workspace-tab-context";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
 import { GL_RECEIPT_PATH, GL_RECEIPTS_LIST_PATH, glReceiptStatus, showDate, type GlReceiptRow } from "@/lib/finance-erp/general-ledger/gl-receipt";
@@ -30,8 +30,13 @@ const PAGE_SIZE = 50;
 export default function GlReceiptsListPage() {
   const router = useRouter();
   const params = useWorkspaceSearchParams();
-  const lookupMode = params.get("mode") === "lookup";
   const requestId = params.get("requestId") || undefined;
+  // Selection mode only while the GL Receipt that asked is still waiting for the pick. The tab can
+  // keep mode=lookup after its requester is gone (restored from the saved workspace after a reload,
+  // or the requesting tab was closed); acting as a picker then sent the pick nowhere, closed this
+  // list and jumped back to the old receipt — so double-click never opened the clicked receipt.
+  const requesterWaiting = useLookupRequestWaiting(requestId);
+  const lookupMode = params.get("mode") === "lookup" && requesterWaiting;
   const returnTab = params.get("returnTab") ? decodeURIComponent(params.get("returnTab")!) : undefined;
   const tabCtx = useWorkspaceTabContext();
   const closeTab = useWorkspaceStore((s) => s.closeTab);

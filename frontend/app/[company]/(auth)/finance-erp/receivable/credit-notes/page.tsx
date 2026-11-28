@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
@@ -75,7 +76,7 @@ export default function CreditNoteFormPage() {
 
   return (
     <div className="mx-auto max-w-[1200px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={FileX2} title={isEdit ? `Credit Note ${doc.creditNoteNumber ?? ""}` : "New Credit Note"} subtitle="Adjust a customer's balance for returns, price corrections or complaints" />
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={FileX2} title={isEdit ? `Credit Note ${doc.creditNoteNumber ?? ""}` : "New Credit Note"} subtitle="Adjust a customer's balance for returns, price corrections or complaints" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-2"><FieldLabel>Customer *</FieldLabel>
@@ -94,7 +95,7 @@ export default function CreditNoteFormPage() {
         <div className="space-y-2 sm:col-span-2 lg:col-span-1"><FieldLabel>Reason *</FieldLabel><Input value={doc.reason} onChange={(e) => set("reason", e.target.value)} className="h-9 text-sm" /></div>
       </div>
 
-      <LineItemsTable
+      <LineItemsTable boundedScroll
         columns={columns}
         rows={doc.items}
         onAddRow={() => set("items", [...doc.items, emptyLine()])}

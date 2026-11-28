@@ -214,6 +214,53 @@ export class PurchaseOrderService {
       WHERE e."RecId" = ${Number(explanationId)} AND o."CompanyId" = ${await this.cid()}`;
     if (!rows.length) throw new NotFoundException('Explanation not found');
   }
+
+  // ── Purchase Order approval lock ─────────────────────────────────────────────────────────────
+  // A Purchase Order whose approval request (ApprovalService — the source of truth) is PENDING or
+  // APPROVED can't be changed or deleted: header, lines, variant lines, explanations and attachments
+  // all go through this check, so a direct API call can't bypass the screen. Only Draft (no request,
+  // or unapproved back to draft) and Rejected orders are editable / resubmittable; an approved order
+  // is reopened with unapprove(). A Purchase Order that never entered approval has no request row,
+  // so nothing changes while Approval Configuration stays off. Scoped to Purchase Order (type 1) —
+  // Subcontract Order (type 3) shares this service but keeps its current behavior.
+  private static readonly APPROVAL_LOCKED_TYPES = new Set<number>([RECEIPT_TYPE]);
+
+  private async approvalStateOf(orderIdSql: Prisma.Sql) {
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT o."RecId"::int as id, o."ReceiptNo" as "receiptNo", o."ReceiptType"::int as "receiptType"
+      FROM "IM_OrderReceipt" o WHERE o."RecId" = (${orderIdSql}) AND o."CompanyId" = ${await this.cid()}`);
+    const o = rows[0];
+    if (!o || !PurchaseOrderService.APPROVAL_LOCKED_TYPES.has(Number(o.receiptType))) return null;
+    const req = await this.approvalSvc.getStatus(screenKeyFor(Number(o.receiptType)), String(o.id));
+    return { ...o, status: (req?.status ?? 'draft') as string };
+  }
+
+  private async assertUnlockedSql(orderIdSql: Prisma.Sql) {
+    const s = await this.approvalStateOf(orderIdSql);
+    if (!s) return; // not found (the ownership checks report it) or not an approval-locked type
+    if (s.status === 'pending_approval') {
+      throw new ConflictException(`Purchase Order ${s.receiptNo ?? ''} is pending approval — it can't be changed until it is approved or rejected.`);
+    }
+    if (s.status === 'approved') {
+      throw new ConflictException(`Purchase Order ${s.receiptNo ?? ''} is approved — unapprove it before changing it.`);
+    }
+  }
+
+  /** Every write to an order (header, lines, explanations, attachments, delete). */
+  assertEditable(orderReceiptId: number) {
+    return this.assertUnlockedSql(Prisma.sql`SELECT ${Number(orderReceiptId)}::int`);
+  }
+  private assertItemEditable(orderReceiptItemId: number) {
+    return this.assertUnlockedSql(Prisma.sql`SELECT "OrderReceiptId" FROM "IM_OrderReceiptItem" WHERE "RecId" = ${Number(orderReceiptItemId)}`);
+  }
+  private assertVariantEditable(variantLineId: number) {
+    return this.assertUnlockedSql(Prisma.sql`
+      SELECT i."OrderReceiptId" FROM "IM_OrderReceiptItemVariant" v JOIN "IM_OrderReceiptItem" i ON i."RecId" = v."OrderReceiptItemId"
+      WHERE v."RecId" = ${Number(variantLineId)}`);
+  }
+  private assertExplanationEditable(explanationId: number) {
+    return this.assertUnlockedSql(Prisma.sql`SELECT "OrderReceiptId" FROM "IM_OrderReceiptExplanation" WHERE "RecId" = ${Number(explanationId)}`);
+  }
   /** Linked records on an order header / line must be the caller's company's own. */
   private async assertRefs(dto: Record<string, any>) {
     const ctx = await currentLegacyCompany(this.prisma);
@@ -239,7 +286,7 @@ export class PurchaseOrderService {
         ? Prisma.sql`AND ar."status" = 'approved'`
         : approvalStatus === 'rejected'
           ? Prisma.sql`AND ar."status" = 'rejected'`
-          : Prisma.sql`AND (ar."status" IS NULL OR ar."status" = 'pending_approval')`;
+          : Prisma.sql`AND (ar."status" IS NULL OR ar."status" IN ('pending_approval', 'draft'))`; // draft = unapproved back for correction
     const searchFilter = search ? Prisma.sql`AND ("t"."ReceiptNo" ILIKE ${`%${search}%`} OR "t"."DocumentNo" ILIKE ${`%${search}%`})` : Prisma.sql``;
     return runLegacyList(this.prisma, {
       select: Prisma.sql`${Prisma.raw(['t."RecId" as id', ...HEADER_COLUMNS.map((c) => `t."${c}" as "${camel(c)}"`)].join(', '))},
@@ -534,6 +581,7 @@ export class PurchaseOrderService {
 
   async update(id: number, dto: Record<string, any>, userId: number, receiptType: number = RECEIPT_TYPE, currentUserId?: string, companyId?: string) {
     const before = await this.get(id, receiptType);
+    await this.assertEditable(id);
     await this.assertNoDirectApprovalWrite(dto, receiptType);
     await this.assertRefs(dto);
     const toDb = await this.headerToDb();
@@ -582,6 +630,7 @@ export class PurchaseOrderService {
 
   async remove(id: number, userId: number, receiptType: number = RECEIPT_TYPE, currentUserId?: string, companyId?: string) {
     await this.get(id, receiptType);
+    await this.assertEditable(id);
     // Full document snapshot (header + items + variants, FK-enriched) captured BEFORE the
     // soft-delete, per Section 2's "DELETE -> last valid complete document snapshot" — mirrors
     // inventory-receipt.service.ts's own remove() exactly.
@@ -613,6 +662,9 @@ export class PurchaseOrderService {
 
   async submitForApproval(id: number, userId: string, receiptType: number = RECEIPT_TYPE, companyId?: string) {
     const header = await this.get(id, receiptType);
+    // Purchase Order: only a Draft or Rejected order is (re)submitted — a pending one is already in
+    // the queue and an approved one must be unapproved first (the lock above).
+    await this.assertEditable(id);
     return this.approvalSvc.submit(screenKeyFor(receiptType), String(id), userId, undefined, this.approvalCtx(header, receiptType, companyId));
   }
 
@@ -650,6 +702,24 @@ export class PurchaseOrderService {
       return tx.$queryRaw<any[]>(Prisma.sql`
         UPDATE "IM_OrderReceipt" SET
           "IsRejected" = 1, "RejectedAt" = now(), "RejectedBy" = ${Number(userId) || 1}, "RejectedExplanation" = ${remarks},
+          "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL,
+          "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
+        WHERE "RecId" = ${id}
+        RETURNING ${HEADER_SELECT}
+      `);
+    });
+    return sanitizeRawRow(rows[0]);
+  }
+
+  // Approved -> Draft: reopens an approved Purchase Order for correction (the next Save resubmits
+  // it). ApprovalService.unapprove moves the request (approved-only, race-guarded, audited) and the
+  // header's approval columns are cleared in the same transaction — the counterpart of approve().
+  async unapprove(id: number, userId: string, receiptType: number = RECEIPT_TYPE, companyId?: string) {
+    const header = await this.get(id, receiptType);
+    const rows = await this.prisma.$transaction(async (tx) => {
+      await this.approvalSvc.unapprove(screenKeyFor(receiptType), String(id), userId, tx, this.approvalCtx(header, receiptType, companyId));
+      return tx.$queryRaw<any[]>(Prisma.sql`
+        UPDATE "IM_OrderReceipt" SET
           "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL,
           "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
         WHERE "RecId" = ${id}
@@ -697,7 +767,7 @@ export class PurchaseOrderService {
   }
 
   async createItem(orderReceiptId: number, dto: Record<string, any>, userId: number, receiptType: number = RECEIPT_TYPE, currentUserId?: string, companyId?: string) {
-    await this.assertOrderOwned(orderReceiptId); await this.assertRefs(dto);
+    await this.assertOrderOwned(orderReceiptId); await this.assertEditable(orderReceiptId); await this.assertRefs(dto);
     // Required-field check branches by Type: Service lines identify by ServiceCardId, every
     // other type (Inventory, Fixed Asset) is an IM_Item row identified by InventoryId.
     if (Number(dto.itemType) === ITEM_TYPE_SERVICE) {
@@ -748,7 +818,7 @@ export class PurchaseOrderService {
   }
 
   async updateItem(itemId: number, dto: Record<string, any>, userId: number, currentUserId?: string, companyId?: string) {
-    await this.assertItemOwned(itemId); await this.assertRefs(dto);
+    await this.assertItemOwned(itemId); await this.assertItemEditable(itemId); await this.assertRefs(dto);
     const beforeRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT ${ITEM_SELECT} FROM "IM_OrderReceiptItem" WHERE "RecId" = ${itemId} AND "IsDeleted" = 0`);
     if (!beforeRows.length) throw new NotFoundException('Line not found');
     const before = sanitizeRawRow(beforeRows[0]);
@@ -801,6 +871,7 @@ export class PurchaseOrderService {
 
   async removeItem(itemId: number, userId: number, currentUserId?: string, companyId?: string) {
     await this.assertItemOwned(itemId);
+    await this.assertItemEditable(itemId);
     const beforeRows = currentUserId && companyId
       ? await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT ${ITEM_SELECT} FROM "IM_OrderReceiptItem" WHERE "RecId" = ${itemId} AND "IsDeleted" = 0`)
       : [];
@@ -871,6 +942,7 @@ export class PurchaseOrderService {
 
   async createItemVariantLine(orderReceiptItemId: number, dto: Record<string, any>, userId: number, receiptType: number = RECEIPT_TYPE, currentUserId?: string, companyId?: string) {
     await this.assertItemOwned(orderReceiptItemId);
+    await this.assertItemEditable(orderReceiptItemId);
     if (!dto.inventoryVariantId) throw new BadRequestException('A variant is required');
     const toDb = await this.itemVariantToDb();
     assertAllNonNegative({ Quantity: dto.quantity, 'Net Unit Price': dto.netUnitPrice, 'Received Quantity': dto.receivedQuantity });
@@ -901,6 +973,7 @@ export class PurchaseOrderService {
 
   async updateItemVariantLine(variantLineId: number, dto: Record<string, any>, userId: number, currentUserId?: string, companyId?: string) {
     await this.assertVariantOwned(variantLineId);
+    await this.assertVariantEditable(variantLineId);
     const toDb = await this.itemVariantToDb();
     assertAllNonNegative({ Quantity: dto.quantity, 'Net Unit Price': dto.netUnitPrice, 'Received Quantity': dto.receivedQuantity });
     const beforeRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT ${ITEM_VARIANT_SELECT} FROM "IM_OrderReceiptItemVariant" WHERE "RecId" = ${variantLineId}`);
@@ -936,6 +1009,7 @@ export class PurchaseOrderService {
 
   async removeItemVariantLine(variantLineId: number, userId: number, currentUserId?: string, companyId?: string) {
     await this.assertVariantOwned(variantLineId);
+    await this.assertVariantEditable(variantLineId);
     const beforeRows = currentUserId && companyId
       ? await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT ${ITEM_VARIANT_SELECT} FROM "IM_OrderReceiptItemVariant" WHERE "RecId" = ${variantLineId}`)
       : [];
@@ -974,6 +1048,7 @@ export class PurchaseOrderService {
 
   async createExplanation(orderReceiptId: number, dto: { explanationText: string; explanationDate?: string }, userId: number) {
     await this.assertOrderOwned(orderReceiptId);
+    await this.assertEditable(orderReceiptId);
     const text = String(dto.explanationText ?? '').trim();
     if (!text) throw new BadRequestException('Explanation text is required');
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
@@ -986,6 +1061,7 @@ export class PurchaseOrderService {
 
   async removeExplanation(explanationId: number, userId: number) {
     await this.assertExplanationOwned(explanationId);
+    await this.assertExplanationEditable(explanationId);
     const result = await this.prisma.$executeRaw`
       UPDATE "IM_OrderReceiptExplanation" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${explanationId}
     `;

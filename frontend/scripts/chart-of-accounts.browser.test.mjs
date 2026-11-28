@@ -3,7 +3,7 @@
 // behaves like gl-account.service.ts (list sorted by code; create/update; delete refused while the
 // account is in use). Checks the grid layout (columns, code-derived indentation, group shading, blank
 // balance columns), search / column filters / Status filter, the toolbar, right-click menu and Details
-// panel actions (Add, Edit, Activate/Deactivate, Delete with confirmation, cancel, blocked delete), and
+// panel actions (Add / Edit / double-click open the Account Card, Activate/Deactivate, Delete with confirmation, cancel, blocked delete), and
 // lookup mode (opened from a Current Account GL field): Select / double-click return {id, code, name}.
 // No database is used.
 //   Run: npm run test:chart-of-accounts-browser
@@ -76,7 +76,8 @@ const STUBS = {
   "@/lib/store/workspace-lookup-store": `const s = { resolve: (id, sel) => (window.__resolved = window.__resolved || []).push([id, sel]) };
     exports.useWorkspaceLookupStore = (sel) => sel(s);`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => ({ tabKey: "/finance-erp/general-ledger/chart-of-accounts" });`,
-  "@/lib/workspace/navigate": `exports.replaceWorkspaceUrl = (_r, href) => (window.__nav = window.__nav || []).push("url:" + href);`,
+  "@/lib/workspace/navigate": `exports.replaceWorkspaceUrl = (_r, href) => (window.__nav = window.__nav || []).push("url:" + href);
+    exports.navigateOrOpenTab = (_r, href) => (window.__nav = window.__nav || []).push("open:" + href);`,
   "@/lib/workspace/registry": `exports.resolveTabKey = (p) => p;`,
   sonner: `const t = (kind) => (m) => (window.__toasts = window.__toasts || []).push([kind, String(m)]);
     const toast = Object.assign(t("default"), { success: t("success"), error: t("error"), info: t("info"), warning: t("warning"), message: t("message") });
@@ -158,34 +159,25 @@ describe("Chart of Accounts in a real browser", { skip: browser ? false : "no Ch
     assert.equal((await rows()).length, 8);
   });
 
-  it("toolbar actions need a selected row; Edit saves through the existing update call", async () => {
+  it("toolbar actions need a selected row; Edit and double-click open that account's Account Card (no dialog, nothing saved here)", async () => {
     await reset();
     assert.equal(await page.evaluate(`(${toolbar("Edit")}).disabled`), true);
     await page.click(row("01-02"));
     assert.equal(await page.evaluate(`(${row("01-02")}).getAttribute('aria-selected')`), "true");
     assert.equal(await page.evaluate(`[...document.querySelectorAll('#screen tbody tr[aria-selected=true]')].length`), 1);
     await page.click(toolbar("Edit"));
-    await page.waitFor(`!!document.querySelector('[role=dialog]')`);
-    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role=dialog] input')].map((i) => i.value)`), ["01-02", "Reserves", "2", "", "Retained", "", ""]);
-    await setInput(`document.querySelectorAll('[role=dialog] input')[1]`, "Reserves and Surplus");
-    await page.click(`[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === 'Save Account')`);
-    await page.waitFor(`!document.querySelector('[role=dialog]') && /Reserves and Surplus/.test(document.querySelector('#screen tbody').textContent)`);
-    const upd = (await page.evaluate(`window.__calls`)).find((c) => c[0] === "update");
-    assert.equal(upd[1], 4);
-    assert.equal(upd[2].accountName, "Reserves and Surplus");
-    assert.equal(upd[2].accountType, 2);
+    assert.deepEqual(await page.evaluate(`window.__nav`), ["open:/finance-erp/general-ledger/account-card?id=4"]);
+    assert.equal(await page.evaluate(`!!document.querySelector('[role=dialog]')`), false, "the old Add/Edit dialog is gone");
+    await page.evaluate(`(${row("02-01")}).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    assert.equal((await page.evaluate(`window.__nav`)).at(-1), "open:/finance-erp/general-ledger/account-card?id=6");
+    assert.ok(!(await page.evaluate(`window.__calls`)).some((c) => c[0] === "create" || c[0] === "update"));
   });
 
-  it("Add creates through the existing create call", async () => {
+  it("Add opens a new Account Card (which creates through the existing create call)", async () => {
     await reset();
     await page.click(toolbar("Add"));
-    await page.waitFor(`!!document.querySelector('[role=dialog]')`);
-    await setInput(`document.querySelectorAll('[role=dialog] input')[0]`, "04");
-    await setInput(`document.querySelectorAll('[role=dialog] input')[1]`, "Income");
-    await page.click(`[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === 'Save Account')`);
-    await page.waitFor(`!!(${row("04")})`);
-    const c = (await page.evaluate(`window.__calls`)).find((x) => x[0] === "create");
-    assert.deepEqual([c[1].accountCode, c[1].accountName, c[1].inUse], ["04", "Income", true]);
+    assert.deepEqual(await page.evaluate(`window.__nav`), ["open:/finance-erp/general-ledger/account-card?mode=create"]);
+    assert.ok(!(await page.evaluate(`window.__calls`)).some((c) => c[0] === "create"));
   });
 
   it("Activate/Deactivate toggles through the existing update call", async () => {

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { FilePlus2, List, Lock, RefreshCw, Save, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -162,7 +163,7 @@ export default function BankCardPage() {
       <div className="flex flex-wrap items-center gap-1">
         {readOnly && <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal"><Lock className="h-2.5 w-2.5" />Shared legacy bank — read only</Badge>}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, BANK_CARDS_LIST_PATH)}><List className="mr-1 h-3.5 w-3.5" />List</Button>
+          <ListButton href={BANK_CARDS_LIST_PATH} className={btn} />
           <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${BANK_CARD_PATH}?mode=create`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>
           {!readOnly && <Button size="sm" className={btn} onClick={save} disabled={saving || loading} data-testid="bc-save"><Save className="mr-1 h-3.5 w-3.5" />{saving ? "Saving..." : "Save"}</Button>}
           {id && !readOnly && <Button variant="outline" size="sm" className={cn(btn, "text-destructive hover:text-destructive")} onClick={() => setConfirmDelete(true)}><Trash2 className="mr-1 h-3.5 w-3.5" />Delete</Button>}

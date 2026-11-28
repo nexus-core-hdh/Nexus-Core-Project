@@ -22,6 +22,15 @@ export class GlAccountController {
     return this.svc.get(id);
   }
 
+  // Account Card tabs — read-only, posted vouchers only (GlBalanceService).
+  @Get(':id/monthly') monthly(@Param('id', ParseIntPipe) id: number, @Query('year') year?: string, @Query('forexId') forexId?: string) {
+    return this.svc.monthly(id, { year, forexId });
+  }
+
+  @Get(':id/forex-breakdown') forexBreakdown(@Param('id', ParseIntPipe) id: number, @Query('yearBased') yearBased?: string) {
+    return this.svc.forexBreakdown(id, { yearBased });
+  }
+
   @Post() create(@Body() dto: CreateGlAccountDto, @CurrentUser('id') userId: string) {
     return this.svc.create(dto, Number(userId) || 1);
   }

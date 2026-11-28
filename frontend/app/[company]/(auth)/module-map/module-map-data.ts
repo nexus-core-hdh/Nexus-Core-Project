@@ -221,7 +221,6 @@ export const coreErpModules: MapSection = {
           items: [
             { label: "Contracts", href: "/legacy-erp/contracts-list" },
             { label: "Financial Settings", href: "#" },
-            { label: "General Settings", href: "/legacy-erp/general-settings" },
           ],
         },
       ],

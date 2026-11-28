@@ -1,12 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { Save } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey } from "@/lib/drafts/record-drafts";
+import { styleCardDraftScope } from "./draft-scope";
 
 const WASH_CARE_OPTIONS: Record<string, string[]> = {
   washing: ["Machine Wash Cold", "Machine Wash Warm", "Machine Wash Hot", "Hand Wash Only", "Do Not Wash"],
@@ -34,31 +38,41 @@ export function WashCareTab({ styleCardId, sampleCardId }: { styleCardId?: strin
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Record<string, string>>({});
+  // Unsaved selections are kept per Style Card while the user is elsewhere (lib/drafts/record-drafts.ts).
+  const scope = useMemo(() => styleCardDraftScope(styleCardId, "wash-care", !sampleCardId), [styleCardId, sampleCardId]);
+  const [server, setServer] = useState<{ key: string; value: Record<string, string> } | null>(null);
+  const draft = useRecordDraft(scope, server, form, setForm);
 
   useEffect(() => {
+    let stale = false;
+    const key = scope ? draftKey(scope) : "";
     (async () => {
       setLoading(true);
       try {
         const r = sampleCardId ? await plmApi.sampleWashCare.get(sampleCardId) : await plmApi.styleWashCare.get(styleCardId!);
         const next: Record<string, string> = {};
         FIELDS.forEach((f) => { next[f.key] = r?.[f.key] || ""; });
-        setForm(next);
+        if (!stale) setServer({ key, value: next });
       } catch {
         const next: Record<string, string> = {};
         FIELDS.forEach((f) => { next[f.key] = ""; });
-        setForm(next);
+        if (!stale) setServer({ key, value: next });
       } finally {
-        setLoading(false);
+        if (!stale) setLoading(false);
       }
     })();
+    return () => { stale = true; }; // a late response for a previous card is never applied
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [styleCardId, sampleCardId]);
 
   const save = async () => {
+    const savedValue = form;
     setSaving(true);
     try {
       if (sampleCardId) await plmApi.sampleWashCare.upsert(sampleCardId, form);
       else await plmApi.styleWashCare.upsert(styleCardId!, form);
       toast.success("Wash & Care saved");
+      draft.markSaved(savedValue);
     } catch (e: any) {
       toast.error(e.message || "Failed to save");
     } finally {
@@ -66,7 +80,7 @@ export function WashCareTab({ styleCardId, sampleCardId }: { styleCardId?: strin
     }
   };
 
-  if (loading) return <p className="text-sm text-muted-foreground py-8 text-center">Loading...</p>;
+  if (loading || !draft.ready) return <p className="text-sm text-muted-foreground py-8 text-center">Loading...</p>;
 
   return (
     <div className="rounded-md border p-4 max-w-xl space-y-3">
@@ -81,7 +95,8 @@ export function WashCareTab({ styleCardId, sampleCardId }: { styleCardId?: strin
           </div>
         </div>
       ))}
-      <div className="flex justify-end pt-2">
+      <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+        {scope && <DraftNotice draft={draft} />}
         <Button size="sm" onClick={save} disabled={saving}><Save className="h-4 w-4 mr-1" />{saving ? "Saving..." : "Save"}</Button>
       </div>
     </div>

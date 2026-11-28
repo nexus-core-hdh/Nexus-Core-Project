@@ -21,12 +21,14 @@ import { LEGACY_REPORT_SOURCES } from './legacy-report-sources';
 import { TABLE_SECTION_TITLES } from './legacy-schema-catalog';
 import { ORDER_FORM_SOURCE } from './work-order-order-form.report';
 import { GATE_PASS_SOURCE } from './inward-gate-pass.report';
+import { OUTWARD_GATE_PASS_SOURCE } from './outward-gate-pass.report';
 import { FABRIC_REPORT_SOURCE, TRIM_REPORT_SOURCE, YARN_REPORT_SOURCE } from './yarn-requirement.report';
 import { DYEING_SOURCE } from './dyeing-follow-up.report';
 import { PROCESS_FOLLOW_UP_SOURCE } from './process-follow-up.report';
 import { OM_ENTRY_SOURCE } from './order-manufacturing-entry.report';
 import { COSTING_FORM_SOURCE } from './costing-form.report';
 import { PACKING_LIST_SOURCE } from './packing-list.report';
+import { ORDER_SUMMARY_SOURCE } from './work-order-summary.report';
 import type { SectionColumnDef } from './work-order-order-form.report';
 
 export type ReportFieldType = 'string' | 'number' | 'date' | 'boolean';
@@ -715,6 +717,7 @@ export const REPORT_SOURCES: ReportSource[] = [
   ...DOCKET_SOURCES,
   ORDER_FORM_SOURCE,
   GATE_PASS_SOURCE,
+  OUTWARD_GATE_PASS_SOURCE,
   YARN_REPORT_SOURCE,
   FABRIC_REPORT_SOURCE,
   TRIM_REPORT_SOURCE,
@@ -723,6 +726,7 @@ export const REPORT_SOURCES: ReportSource[] = [
   OM_ENTRY_SOURCE,
   COSTING_FORM_SOURCE,
   PACKING_LIST_SOURCE,
+  ORDER_SUMMARY_SOURCE,
 ];
 
 export function findReportSource(key: string, module?: string): ReportSource | undefined {

@@ -5,7 +5,8 @@ import { PurchaseOrderService } from '../legacy-erp/purchase-order.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
 import { FiReceiptService } from '../legacy-erp/fi-receipt.service';
 import { InventoryReceiptService } from '../legacy-erp/inventory-receipt.service';
-import { getReceiptTypeConfig, RECEIPT_TYPES } from '../legacy-erp/receipt-types.config';
+import { getReceiptTypeConfig, RECEIPT_TYPES, STOCK_IN_RECEIPT_TYPES, STOCK_OUT_RECEIPT_TYPES } from '../legacy-erp/receipt-types.config';
+import { loadStockValuations } from '../legacy-erp/inventory-card.service';
 
 // Dashboard "Recent Activity" — a read-only merge of records that already exist; no activity
 // table of its own and nothing is ever written here.
@@ -134,6 +135,52 @@ const bucketOf = (status: number | null): Exclude<keyof OrderKpiCounts, 'total'>
 // TimeZone setting.
 const utc = (d: Date) => Prisma.sql`(${d.toISOString()}::timestamptz AT TIME ZONE 'UTC')`;
 
+// Dashboard "Total Purchases" — NET purchases the ERP has actually booked:
+//   Σ Purchase invoices (IM_Invoice ReceiptType 2) − Σ Purchase Return invoices (ReceiptType 122)
+// each APPROVED (final; IsApproved) and POSTED (its Journal Voucher exists: IM_Invoice.GLReceiptId, which
+// invoice-journal.service.ts sets on posting and clears on reversal), not cancelled, not deleted, of the
+// caller's legacy company, dated (the document's own ReceiptDate) within the selected range.
+// Amount = the invoice's GrandTotal (Σ line NetItemTotal, VAT included — what the supplier is owed /
+// credited back). Summed in SQL numeric, returned as exact decimal text — never float-summed.
+// Why returns can be subtracted reliably: an invoice covers receipts of ITS OWN type only
+// (receipt-types.config.ts invoiceSourceReceiptTypes(t) = [t]), so a type-2 invoice never nets a
+// return inside it; and invoice-journal.service.ts INVOICE_JOURNAL_RULES posts 122 as the supplier-side
+// RETURN (isReturn: true — the purchase entry reversed). A return invoice's GrandTotal is stored as a
+// positive line sum, so it is subtracted here.
+// Not counted, by design: Purchase Orders (commitments), unapproved / unposted / cancelled documents,
+// and the Service Purchase (22 / 139) and Outside Process (11) invoices — the business has not defined
+// them as purchases for this card.
+// Trend: the same-length period immediately before `from`; sparkline: net per equal slice of the
+// range — the same conventions as orderKpis.
+export const PURCHASE_INVOICE_TYPE = 2;
+export const PURCHASE_RETURN_INVOICE_TYPE = 122;
+export interface PurchaseKpi {
+  from: Date; to: Date; previousFrom: Date; previousTo: Date;
+  total: string; // NET = purchases − returns; exact decimal, base currency (PKR)
+  purchasesTotal: string; // Σ booked Purchase invoices
+  returnsTotal: string; // Σ booked Purchase Return invoices (positive; subtracted in `total`)
+  count: number; // booked Purchase invoices in the range
+  returnCount: number; // booked Purchase Return invoices in the range
+  previousTotal: string; // NET of the previous period
+  previousCount: number; // purchase + return documents in the previous period
+  spark: string[]; // NET per equal slice of the range, oldest → newest
+}
+
+// Dashboard "Inventory Value" — a current snapshot (stock has no as-of-date valuation in the ERP),
+// computed with the ONE existing valuation: Inventory Card's Stock Value (inventory-card.service.ts
+// loadStockValuations) = Stock In Hand (approved receipt lines in Base Units, IN types − OUT types,
+// company-wide, so no warehouse is counted twice) × the item's latest priced stock-IN receipt price.
+// Items: every non-deleted item with stock movements in the caller's company. Zero / negative stock →
+// 0 (as the card shows). Stock with no priced receipt has NO value — it is not invented: those items
+// are counted in `unpricedItems` and the total excludes them, and the screen says so.
+export interface InventoryValueKpi {
+  value: string; // Σ item stock values, exact to the cent, base currency (PKR)
+  valuedItems: number; // items with stock in hand and a price
+  unpricedItems: number; // items with stock in hand but no priced receipt — excluded from `value`
+  negativeStockItems: number; // items whose stock is below zero — valued 0
+  asOf: Date;
+}
+
 const toNum = (v: any): number | null => (v === null || v === undefined || v === '' ? null : Number(v));
 const toDate = (v: any): Date | null => (v ? new Date(v) : null);
 const titleCase = (s: string) => s.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
@@ -188,6 +235,75 @@ export class DashboardService {
       if (b) previous[b] += r.n;
     }
     return { from, to, previousFrom, previousTo, current, previous, delayed: delayedRows[0]?.n ?? 0, spark };
+  }
+
+  async purchaseKpi(from: Date, to: Date): Promise<PurchaseKpi> {
+    const span = to.getTime() - from.getTime() + 1; // inclusive of `to`
+    const previousTo = new Date(from.getTime() - 1);
+    const previousFrom = new Date(from.getTime() - span);
+    const sliceMs = span / SPARK_SLICES;
+    const cid = (await legacyCompanyOrNull(this.prisma))?.legacyCompanyId ?? -1; // no mapping → no rows
+    const P = PURCHASE_INVOICE_TYPE;
+    const R = PURCHASE_RETURN_INVOICE_TYPE;
+    const booked = Prisma.sql`COALESCE("IsDeleted", 0) = 0 AND "CompanyId" = ${cid} AND "ReceiptType" IN (${P}, ${R})
+      AND COALESCE("IsApproved", 0) = 1 AND "GLReceiptId" IS NOT NULL AND COALESCE("IsCancelled", 0) = 0`;
+    const signed = Prisma.sql`CASE WHEN "ReceiptType" = ${R} THEN -"GrandTotal" ELSE "GrandTotal" END`;
+    const sum = (a: Date, b: Date) => this.prisma.$queryRaw<{ net: string; purchases: string; returns: string; np: number; nr: number }[]>(Prisma.sql`
+      SELECT COALESCE(SUM(${signed}), 0)::text AS net,
+             COALESCE(SUM("GrandTotal") FILTER (WHERE "ReceiptType" = ${P}), 0)::text AS purchases,
+             COALESCE(SUM("GrandTotal") FILTER (WHERE "ReceiptType" = ${R}), 0)::text AS returns,
+             COUNT(*) FILTER (WHERE "ReceiptType" = ${P})::int AS np,
+             COUNT(*) FILTER (WHERE "ReceiptType" = ${R})::int AS nr
+      FROM "IM_Invoice" WHERE ${booked} AND "ReceiptDate" >= ${utc(a)} AND "ReceiptDate" <= ${utc(b)}`);
+    const [current, previous, slices] = await Promise.all([
+      sum(from, to),
+      sum(previousFrom, previousTo),
+      this.prisma.$queryRaw<{ slice: number; total: string }[]>(Prisma.sql`
+        SELECT LEAST(FLOOR(EXTRACT(EPOCH FROM ("ReceiptDate" - ${utc(from)})) * 1000 / ${sliceMs}), ${SPARK_SLICES - 1})::int AS slice,
+               COALESCE(SUM(${signed}), 0)::text AS total
+        FROM "IM_Invoice"
+        WHERE ${booked} AND "ReceiptDate" >= ${utc(from)} AND "ReceiptDate" <= ${utc(to)}
+        GROUP BY 1`),
+    ]);
+    const spark = Array(SPARK_SLICES).fill('0');
+    for (const s of slices) spark[s.slice] = s.total;
+    const c = current[0];
+    const p = previous[0];
+    return {
+      from, to, previousFrom, previousTo,
+      total: c?.net ?? '0', purchasesTotal: c?.purchases ?? '0', returnsTotal: c?.returns ?? '0',
+      count: c?.np ?? 0, returnCount: c?.nr ?? 0,
+      previousTotal: p?.net ?? '0', previousCount: (p?.np ?? 0) + (p?.nr ?? 0),
+      spark,
+    };
+  }
+
+  async inventoryValue(): Promise<InventoryValueKpi> {
+    const asOf = new Date();
+    const ctx = await legacyCompanyOrNull(this.prisma);
+    if (!ctx) return { value: '0.00', valuedItems: 0, unpricedItems: 0, negativeStockItems: 0, asOf };
+    const items = await this.prisma.$queryRaw<{ id: number }[]>(Prisma.sql`
+      SELECT DISTINCT ri."InventoryId"::int AS id
+      FROM "IM_ReceiptItem" ri
+      JOIN "IM_Receipt" rec ON rec."RecId" = ri."InventoryReceiptId" AND rec."IsDeleted" = 0
+      JOIN "IM_Item" i ON i."RecId" = ri."InventoryId" AND COALESCE(i."IsDeleted", 0) = 0
+      WHERE ri."IsDeleted" = 0 AND rec."CompanyId" = ${ctx.legacyCompanyId}
+        AND rec."ReceiptType" IN (${Prisma.join([...STOCK_IN_RECEIPT_TYPES, ...STOCK_OUT_RECEIPT_TYPES])})`);
+    const valuations = await loadStockValuations(this.prisma, items.map((r) => r.id));
+    // Each item's value is already rounded to the cent; summing integer cents is exact.
+    let cents = 0;
+    let valuedItems = 0;
+    let unpricedItems = 0;
+    let negativeStockItems = 0;
+    for (const v of valuations.values()) {
+      if (v.stockOnHand < 0) negativeStockItems++;
+      if (v.stockOnHand <= 0) continue;
+      if (v.stockValue === null) { unpricedItems++; continue; }
+      cents += Math.round(v.stockValue * 100);
+      valuedItems++;
+    }
+    const value = `${cents < 0 ? '-' : ''}${Math.floor(Math.abs(cents) / 100)}.${String(Math.abs(cents) % 100).padStart(2, '0')}`;
+    return { value, valuedItems, unpricedItems, negativeStockItems, asOf };
   }
 
   async recentTransactions(companyId: string, branchId: string | undefined, type: TransactionType | 'all', take: number): Promise<RecentTransaction[]> {

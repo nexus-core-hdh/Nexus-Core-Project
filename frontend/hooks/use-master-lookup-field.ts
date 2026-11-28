@@ -37,7 +37,15 @@ export function useMasterLookupField(
   const tabCtx = useWorkspaceTabContext();
   const openTab = useWorkspaceStore((s) => s.openTab);
   const consume = useWorkspaceLookupStore((s) => s.consume);
+  const wait = useWorkspaceLookupStore((s) => s.wait);
+  const stopWaiting = useWorkspaceLookupStore((s) => s.stopWaiting);
   const [requestId, setRequestId] = useState<string | null>(null);
+  // This field waits for its open request until it is answered (requestId reset) or the field
+  // unmounts (its tab closed) — after that a lookup screen holding the id knows nobody is waiting.
+  useEffect(() => {
+    if (!requestId) return;
+    return () => stopWaiting(requestId);
+  }, [requestId, stopWaiting]);
   const onResolvedRef = useRef(onResolved);
   onResolvedRef.current = onResolved;
 
@@ -56,6 +64,7 @@ export function useMasterLookupField(
   // every existing caller keeps working unchanged.
   const openFullScreen = (extraParams?: Record<string, string>) => {
     const id = `${masterKey}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    wait(id); // before the lookup tab mounts, so it sees a live request from its first render
     setRequestId(id);
     const currentTab = tabCtx ? useWorkspaceStore.getState().tabs.find((t) => t.key === tabCtx.tabKey) : undefined;
     const returnHref = currentTab?.href ?? currentAppPath();

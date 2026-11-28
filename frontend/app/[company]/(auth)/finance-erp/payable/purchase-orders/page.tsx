@@ -7,6 +7,7 @@ import { ShoppingCart } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel, FormTextField, FormSelectField } from "@/components/forms/form-field";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
@@ -106,7 +107,7 @@ export default function PurchaseOrderFormPage() {
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={ShoppingCart} size="lg" title={isEdit ? `Purchase Order ${existing?.poNumber ?? ""}` : "New Purchase Order"} subtitle="Vendor, delivery terms and line items" />
+      <ModuleHeader actions={<ListButton href={LIST_PATH} />} icon={ShoppingCart} size="lg" title={isEdit ? `Purchase Order ${existing?.poNumber ?? ""}` : "New Purchase Order"} subtitle="Vendor, delivery terms and line items" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
         <FormSelectField label="Vendor" value={vendorId} onChange={setVendorId} options={VENDORS.map((v) => ({ value: v.id, label: v.name }))} />

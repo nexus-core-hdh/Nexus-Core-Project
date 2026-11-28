@@ -10,7 +10,7 @@ import { register } from "node:module";
 import { after, describe, it } from "node:test";
 
 register("./workspace-test-loader.mjs", import.meta.url);
-const { proxyToBackend, connectionErrorCode, BACKEND_UNAVAILABLE, BACKEND_CONNECTION_LOST } = await import("@/lib/dev-api-proxy");
+const { proxyToBackend, connectionErrorCode, BACKEND_UNAVAILABLE, BACKEND_CONNECTION_LOST, DEFAULT_RETRY_DELAYS_MS, RETRY_WINDOW_MS } = await import("@/lib/dev-api-proxy");
 
 const src = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const servers = [];
@@ -158,5 +158,45 @@ describe("wiring", () => {
     assert.match(route, /handle as GET, handle as HEAD, handle as POST, handle as PUT, handle as PATCH, handle as DELETE, handle as OPTIONS/);
     assert.doesNotMatch(src("next.config.ts"), /rewrites:/);
     assert.match(src("lib/nexuscore-api.ts"), /if \(\[502, 503, 504\]\.includes\(res\.status\)\) \(error as any\)\.isNetworkError = true;/);
+  });
+});
+
+// Regression: "The NexusCore API is temporarily unavailable" on New Purchase Receipt Invoice's Source
+// Receipt. Its GET /legacy-erp/invoices/2/source-receipt-types (a pure in-memory lookup) arrived while
+// Nest watch mode was restarting the API. A restart takes it offline 7 s (median) to 14 s (p90); the
+// proxy used to give up after 3.5 s. Simulated clock; the default retry schedule is the one under test.
+describe("a GET during an ordinary watch-mode restart", () => {
+  const SOURCE_TYPES = "/api/v1/legacy-erp/invoices/2/source-receipt-types";
+  const restartingFor = async (offlineMs) => {
+    const port = await closedPort();
+    const f = counting();
+    let clock = 0;
+    let up = null;
+    const res = await proxyToBackend(req(SOURCE_TYPES), {
+      backendUrl: `http://127.0.0.1:${port}`, fetchImpl: f, log: () => {},
+      sleep: async (ms) => {
+        clock += ms;
+        if (clock >= offlineMs && !up) up = await backend((_q, r) => json(r, 200, { success: true, data: [{ receiptType: 2, label: "Purchase Receipt" }] }), port);
+      },
+    });
+    return { res, clock, calls: f.calls };
+  };
+
+  for (const offlineMs of [7000, 14000]) {
+    it(`API offline ${offlineMs / 1000} s: the request waits and gets the real answer, not 503`, async () => {
+      const { res, clock } = await restartingFor(offlineMs);
+      assert.equal(res.status, 200);
+      assert.deepEqual((await res.json()).data, [{ receiptType: 2, label: "Purchase Receipt" }]);
+      assert.ok(clock >= offlineMs && clock <= RETRY_WINDOW_MS);
+    });
+  }
+
+  it("the wait stays bounded (~15 s): an API that stays down still gets the 503 with its message", async () => {
+    const { res, clock, calls } = await restartingFor(Infinity);
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).errors.code, BACKEND_UNAVAILABLE);
+    assert.equal(clock, RETRY_WINDOW_MS);
+    assert.ok(RETRY_WINDOW_MS >= 14000 && RETRY_WINDOW_MS <= 16000, "covers the p90 restart, no longer");
+    assert.equal(calls, DEFAULT_RETRY_DELAYS_MS.length + 1);
   });
 });

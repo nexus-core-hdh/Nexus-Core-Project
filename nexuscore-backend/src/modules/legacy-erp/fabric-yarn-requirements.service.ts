@@ -118,92 +118,39 @@ export class FabricYarnRequirementsService {
     return { byColor, colorLabels, total, hasAny: variants.length > 0, extraCuttingPercent };
   }
 
-  // Resolves which production quantity applies to one BOM line: match its own Production Color
-  // text against a Manufacturing Quantity Color (case-insensitive/trimmed) — e.g. a "Navy" Main
-  // Fabric row only requires Navy's own produced quantity, never the whole order's. A BOM line
-  // whose Production Color doesn't match any entered Color (blank, or a common/fixed material like
-  // Reflector's "Medium Grey" / Velcro's "Black" that applies to every garment color) falls back to
-  // the Work Order's TOTAL production quantity across every color/size — it still needs to be
-  // sized to the full run, just without a color to narrow it by.
+  // ── Color-Wise Requirement Calculation — explicit Production Color mapping only ─────────────
+  // Which production quantity scope(s) one BOM line is charged against. The Production Color
+  // mapping is `Variant2` (MA_RecipeItem's second variant column — never Variant1, which is the
+  // line's own Material Variant/Type, e.g. "Fleece"), set only by an explicit user choice: C/S
+  // Details, the Work Order BOM tab, or the confirmed "Map matching colours" action. Nothing ever
+  // derives it — not by position, colour count, or by comparing a Material Color's name.
   //
-  // IMPORTANT: this reads `Variant2` (MA_RecipeItem's second variant column), NOT `Variant1`.
-  // Variant1 is this BOM line's own Material Variant/Type (e.g. "Fleece", "Rib", "Twill Tape") —
-  // a completely different, pre-existing concept that must never be overwritten or reinterpreted
-  // as a color. Variant2 had no established meaning anywhere else in this codebase before this
-  // feature (confirmed: blank/unused on every Work Order BOM row, and StyleBomLine/SampleBomLine
-  // have no equivalent column at all — a Style Card fallback line now gets one assigned live via
-  // getStyleCardBomLinesAsWorkOrderShape's own resolveProductionColors/assignProductionColorCycle
-  // reuse, see that method's own comment), which is exactly why it was chosen for this: an
-  // existing, real, currently-empty column on exactly the right table (MA_RecipeItem, Work Order's
-  // own BOM), needing zero schema migration.
-  private resolveApplicableQuantity(
-    productionColor: string | null | undefined,
-    mfgQty: { byColor: Map<string, number>; total: number },
-  ): { quantity: number; matchedColor: string | null } {
-    const key = (productionColor || '').trim().toLowerCase();
-    if (key && mfgQty.byColor.has(key)) return { quantity: mfgQty.byColor.get(key)!, matchedColor: (productionColor as string).trim() };
-    return { quantity: mfgQty.total, matchedColor: null };
-  }
-
-  // ── Color-Wise Requirement Calculation (global rule) ────────────────────────────────────────
-  // A BOM line's color mapping resolves to one OR MORE independent quantity scopes, never a single
-  // blended figure that silently discards color identity:
-  //
-  // - This line has an EXPLICIT color mapping -> exactly one scope: that color's own Will-Be-Cut,
-  //   or the Work Order's total as a documented (buildMappingWarnings-surfaced) fallback when the
-  //   mapped text doesn't match any real Manufacturing Quantity color. A color-specific line NEVER
-  //   expands into other colors — RED-mapped fleece must never also generate a BLACK/ORANGE row.
-  //
-  //   "Explicit color mapping" means EITHER of the two real, existing fields this app lets a user
-  //   set on a BOM line (see the Color Mapping Rule this fix implements — reuse existing fields,
-  //   never invent a new one), Variant-2 taking priority when both happen to be set:
-  //     (a) Variant-2 (this line's own free-text Production-Color match key — see
-  //         resolveApplicableQuantity's own comment), or
-  //     (b) Material Color (colorCardId -> its ColorCard's own code/name — the "Choose Color" cell
-  //         on the BOM grid). THIS is the actual real-world mapping path most BOM lines use in
-  //         practice (Variant-2 has no dedicated single-cell editor anywhere outside the Material x
-  //         Production Color matrix/C-S Details grid — see bom-tab.tsx/work-orders page.tsx's own
-  //         "Choose Color" cells) — a BOM line whose user picked "DEEP LICHEN GREEN" as its Material
-  //         Color, with Variant-2 left blank, previously fell all the way through to the "common
-  //         material" branch below and was wrongly multiplied against EVERY Production Color
-  //         instead of only its own — this is the exact cross-join defect this fix corrects. This
-  //         is the ONLY resolver a single-Material-Color line ever gets: a Style Card fallback line
-  //         belonging to a material with MORE than one distinct Material Color is instead resolved
-  //         earlier, by getStyleCardBomLinesAsWorkOrderShape's own reuse of
-  //         resolveProductionColors/assignProductionColorCycle — the app's existing, already-
-  //         established "Nth Material Color -> Nth Production Color, by position" convention for a
-  //         multi-color Style material whose own color swatches don't share text with any
-  //         Production Color name at all (see that method's own comment) — so this text-match path
-  //         only ever needs to handle the single-color case. A Material Color whose text doesn't
-  //         match any real Manufacturing Quantity color (e.g. a fixed swatch like Reflector's own
-  //         "Medium Grey") is still an explicit mapping, just an unmatched one — same documented
-  //         total-quantity fallback as an unmatched Variant-2, not a silent reclassification as
-  //         "common".
-  // - NEITHER Variant-2 nor Material Color is set (a genuinely COMMON material — applies to every
-  //   garment color, e.g. a shared interlining with no color selection at all) -> one independent
-  //   scope PER real Production Color entered on this Work Order (mfgQty.byColor), each carrying
-  //   that color's own Will-Be-Cut quantity and its own display label — the already-established
-  //   common-material rule, unchanged by this fix. This is the business rule this feature exists to
-  //   enforce: "Fabric | RED | 2x100=200" + "Fabric | BLACK | 2x200=400" + "Fabric | ORANGE |
-  //   2x50=100", never a single "Fabric | Total(350) | 700" row that is numerically equal but has
-  //   silently discarded which color needs how much. A Work Order with exactly one Production Color
-  //   naturally yields exactly one scope here (byColor.size === 1) — no separate single-color branch
-  //   needed, it falls out of the same loop.
-  // - No usable Production Color data at all (byColor empty — a legacy/blank Manufacturing
-  //   Quantities grid) -> the pre-existing safe fallback, one scope against the Work Order's raw
-  //   total (0 when nothing is entered). Never invents a color that was never entered.
+  // - Variant-2 matches one of this Work Order's Manufacturing Quantity colors (case-insensitive,
+  //   trimmed) -> exactly ONE scope: that color's own Will-Be-Cut quantity. A color-specific line
+  //   never expands into other colors.
+  // - Variant-2 set but matching no Manufacturing Quantity color (an INVALID mapping) -> no scope:
+  //   no requirement (buildMappingWarnings says so). Never the Work Order's total.
+  // - No Variant-2 but a Material Color (colorCardId) -> UNMAPPED: no scope, no requirement
+  //   (buildMappingWarnings says so). Never broadcast to every color, never the whole order.
+  // - Neither (a no-colour material, e.g. thread with no color selection) -> the common rule,
+  //   unchanged: one scope PER Production Color entered on this Work Order (each with its own
+  //   Will-Be-Cut quantity and label), or one scope against the Work Order's raw total when no
+  //   Production Color is entered at all (0 when nothing is entered).
   //
   // Called by getMaterialRequirements (Fabric/Trim) and getYarnRequirements (per Fabric BOM line,
-  // BEFORE exploding through the Yarn Recipe — see that method's own comment on why the expansion
-  // must happen upstream of the recipe math, not downstream of it) — the ONE place this resolution
-  // happens, so Fabric/Trim/Yarn can never disagree on which colors a common material expands into.
+  // BEFORE exploding through the Yarn Recipe) — the ONE place this resolution happens, so Fabric,
+  // Trim, Yarn and Planning can never disagree.
   private resolveApplicableQuantityScopes(
     productionColor: string | null | undefined,
-    materialColorName: string | null | undefined,
+    materialColorCardId: string | null | undefined,
     mfgQty: { byColor: Map<string, number>; colorLabels: Map<string, string>; total: number },
   ): { quantity: number; matchedColor: string | null }[] {
-    const explicitColorText = String(productionColor || '').trim() || String(materialColorName || '').trim();
-    if (explicitColorText) return [this.resolveApplicableQuantity(explicitColorText, mfgQty)];
+    const mapped = String(productionColor || '').trim();
+    if (mapped) {
+      const key = mapped.toLowerCase();
+      return mfgQty.byColor.has(key) ? [{ quantity: mfgQty.byColor.get(key)!, matchedColor: mapped }] : [];
+    }
+    if (materialColorCardId) return [];
     if (mfgQty.byColor.size > 0) {
       return Array.from(mfgQty.byColor.entries()).map(([colorKey, quantity]) => ({
         quantity,
@@ -479,8 +426,8 @@ export class FabricYarnRequirementsService {
   }
 
   // ── BOM source resolution — Priority 1: the Work Order's own BOM (MA_Recipe/MA_RecipeItem via
-  // WorkOrderService.listBom — its EFFECTIVE BOM: Style Card values it did not explicitly
-  // override follow the Style Card live, see WorkOrderService.resolveEffectiveBom). Priority 2: ONLY when the Work Order has zero lines of
+  // WorkOrderService.listBom — exactly its saved lines; independent of the Style Card after the
+  // initial transfer, see WorkOrderService.resolveEffectiveBom). Priority 2: ONLY when the Work Order has zero lines of
   // THIS specific lineType, fall back to the linked Style Card's own BOM (StyleBomLine —
   // style-extras.service.ts's real, pre-existing table; queried directly here via the same
   // Prisma model rather than injecting StyleExtrasService, which would create a circular module
@@ -499,6 +446,10 @@ export class FabricYarnRequirementsService {
     await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
     const ownLines = await this.workOrderSvc.listBom(workOrderId, lineType);
     if (ownLines.length) return ownLines;
+    // Initialized but empty (its lines were removed): intentionally empty — the Style Card never
+    // refills it. Only a type the Work Order has NEVER initialized reads the Style Card BOM (a
+    // read-only preview; nothing is written — Transfer from Style Card is what copies it).
+    if (await this.workOrderSvc.isBomInitialized(workOrderId, lineType)) return [];
     const wo = await this.workOrderSvc.get(workOrderId).catch(() => null);
     const styleCardId = (wo as any)?.styleCardId;
     if (!styleCardId) return [];
@@ -543,7 +494,11 @@ export class FabricYarnRequirementsService {
       ? await this.prisma.styleCard.findUnique({ where: { id: styleCardId }, select: { styleNumber: true, updatedAt: true } })
       : null;
     const base = { tab, lineType, styleCardId, styleNumber: styleCard?.styleNumber ?? null, styleCardUpdatedAt: styleCard?.updatedAt ?? null };
-    if (!effective.hasOwnLines) return { ...base, source: styleCardId ? 'style-card' : 'none', inSync: true, differences: [] };
+    if (!effective.hasOwnLines) {
+      // Initialized but empty: the Work Order's own (empty) BOM — not the Style Card's.
+      if (await this.workOrderSvc.isBomInitialized(workOrderId, lineType)) return { ...base, source: 'work-order', inSync: true, differences: [] };
+      return { ...base, source: styleCardId ? 'style-card' : 'none', inSync: true, differences: [] };
+    }
     if (!styleCardId) return { ...base, source: 'work-order', inSync: true, differences: [] };
 
     const { lines, removedOnWorkOrder, removedFromStyleCard } = effective;
@@ -602,28 +557,16 @@ export class FabricYarnRequirementsService {
   // percentage columns (wastePct/dyeWastagePct/otherWastagePct/printWastagePct) — the exact same
   // sum bom-tab.tsx's own applyWaste() already does for these columns, not a new formula.
   //
-  // variant2 — StyleBomLine has no Variant-2 column of its own, so every line starts null here, but
-  // is then run through work-order.service.ts's own resolveProductionColors/
-  // assignProductionColorCycle (the SAME, already-existing, already-persisted-at-transfer-time
-  // resolver transferBomFromStyleCardForType uses the moment one of these fallback lines is
-  // actually promoted into a real Work Order BOM line — see that method's own comment). Reusing it
-  // here, rather than leaving every fallback line's Variant-2 permanently null, is what makes a
-  // material given SEVERAL Material Colors on the Style Card (e.g. two Fabric-00006 lines, one per
-  // color) resolve to its own ordinally-matched Production Color in the LIVE Requirements preview
-  // too — previously only true after the user had already opened the BOM tab and transferred/edited
-  // that line once. A material with only one (or zero) distinct Material Color is left untouched by
-  // the cycle (still null) and instead falls back to resolveApplicableQuantityScopes' own
-  // Material-Color-name match (see that method's own comment) — the two resolvers are complementary,
-  // never duplicated: the cycle only ever acts on genuinely multi-color materials.
-  private async getStyleCardBomLinesAsWorkOrderShape(workOrderId: number, styleCardId: string, lineType: DirectBomTab) {
+  // variant2 — StyleBomLine has no Production Color of its own, so every fallback line is null
+  // (unmapped): a coloured fallback line produces no requirement until a user maps it explicitly on
+  // the Work Order (which promotes the Style lines into the Work Order's own BOM); a no-colour line
+  // keeps the common rule. See resolveApplicableQuantityScopes. One line per Style line, in order.
+  private async getStyleCardBomLinesAsWorkOrderShape(_workOrderId: number, styleCardId: string, lineType: DirectBomTab) {
     // Ordered by StyleBomLine's own sortOrder — must match transferBomFromStyleCardForType's own
     // identical orderBy exactly, since setMaterialColorForLine below matches a clicked Requirements
     // row back to its newly-transferred own BOM line by POSITION in this same list.
-    const [rows, productionColors] = await Promise.all([
-      this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } }),
-      this.workOrderSvc.resolveProductionColors(workOrderId),
-    ]);
-    const mapped = rows.map((r: any) => ({
+    const rows = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } });
+    return rows.map((r: any) => ({
       id: r.id,
       inventoryId: r.fabricInventoryId,
       quantity: Number(r.quantity) || 0,
@@ -645,7 +588,6 @@ export class FabricYarnRequirementsService {
       notForRequirement: r.notForRequirement ? 1 : 0,
       isFixQuantity: r.useFixQuantity ? 1 : 0,
     }));
-    return this.workOrderSvc.assignProductionColorCycle(mapped, productionColors);
   }
 
   // ── Requirements grid — Fabric/Trim tabs: BOM lines resolved per the priority above. Trim
@@ -685,9 +627,9 @@ export class FabricYarnRequirementsService {
       // already applies the same Waste % to the Fabric line before its recipe split.
       const consumption = calculatedBomConsumption(l);
       const color = l.colorCardId ? colors.get(String(l.colorCardId)) : null;
-      // Material Color's own resolved code/name feeds scope resolution as a fallback color-mapping
-      // key when Variant-2 is blank — see resolveApplicableQuantityScopes' own comment on why.
-      const scopes = this.resolveApplicableQuantityScopes(l.variant2, color?.code || color?.name || null, mfgQty);
+      // Explicit Production Color mapping only (Variant-2) — a coloured line with no valid mapping
+      // yields no scope at all; see resolveApplicableQuantityScopes.
+      const scopes = this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
       const requirementUnit = l.inventoryId != null ? requirementUnits.get(Number(l.inventoryId)) ?? null : null;
       return scopes.map((scope) => ({
         // A common line expanded into N rows must still edit back to the SAME one real BOM line —
@@ -822,16 +764,13 @@ export class FabricYarnRequirementsService {
       const updated = ownLines.map((l: any) => (String(l.id) === realLineId ? { ...l, ...patch } : l));
       return this.workOrderSvc.upsertBom(workOrderId, lineType, updated, userId);
     }
-    const wo = await this.workOrderSvc.get(workOrderId);
-    const styleCardId = (wo as any)?.styleCardId;
-    if (!styleCardId) throw new NotFoundException('This Work Order has no linked Style Card to transfer from.');
-    const styleLines = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } });
-    const clickedIndex = styleLines.findIndex((l: any) => l.id === realLineId);
-    if (clickedIndex === -1) throw new NotFoundException('Requirement line not found — reload and try again.');
-    const created = await this.workOrderSvc.transferBomFromStyleCardForType(workOrderId, styleCardId, lineType, userId);
-    if (!created[clickedIndex]) throw new NotFoundException('Failed to transfer this BOM line.');
-    const finalLines = created.map((l: any, i: number) => (i === clickedIndex ? { ...l, ...patch } : l));
-    return this.workOrderSvc.upsertBom(workOrderId, lineType, finalLines, userId);
+    // No own lines: an edit here never copies the Style Card BOM into the Work Order behind the
+    // user's back (it used to transfer the whole type implicitly). Initialized-but-empty → the line
+    // is gone; never initialized → the user transfers explicitly first.
+    if (await this.workOrderSvc.isBomInitialized(workOrderId, lineType)) {
+      throw new NotFoundException('This requirement line no longer exists — reload and try again.');
+    }
+    throw new ConflictException(`This Work Order has no ${lineType} BOM of its own yet — use Transfer from Style Card on the Work Order's BOM tab first, then edit it here.`);
   }
 
   // Manual Material Color selection directly on the Requirements screen (Fabric/Trim only — Yarn
@@ -862,27 +801,36 @@ export class FabricYarnRequirementsService {
   }
 
   // Validation — "if a mapping is required but missing, surface it instead of silently calculating
-  // against the wrong color". Applies ONLY when the Work Order actually has Manufacturing
-  // Quantities entered with more than one distinct color (mfgQty.byColor.size > 1) — a single-color
-  // (or zero-color, legacy) Work Order has no ambiguity to warn about, and a BOM line with NEITHER
-  // Variant-2 nor a Material Color set is the pre-existing, intentional "common material" convention
-  // (falls back to the Work Order's TOTAL quantity — correct, not a missing mapping). Deliberately
-  // non-fatal: returned as warnings, never thrown, so Calculate/Save keep working exactly as before
-  // for every case that isn't this specific new ambiguity (Test 1/Test 13's own "existing behavior
-  // still works"). Resolves each line's own Material Color the same way resolveApplicableQuantityScopes
-  // itself now does (Variant-2 first, Material Color as fallback) so a warning is never missed for a
-  // line whose only color identity comes from "Choose Color" rather than Variant-2.
-  private async buildMappingWarnings(lines: any[], mfgQty: { byColor: Map<string, number>; total: number }): Promise<string[]> {
-    if (mfgQty.byColor.size <= 1) return [];
-    const colors = await this.resolveColorCards(lines.map((l: any) => l.colorCardId));
+  // against the wrong color". Deliberately non-fatal: returned as warnings, never thrown, so
+  // Calculate/Save keep working.
+  //
+  // Explicit Production Color mapping rule (resolveApplicableQuantityScopes): every coloured BOM
+  // line that produces NO requirement is listed, so a missing requirement is never silent —
+  //  - unmapped: it has a Material Color but no Production Color mapping (Variant-2);
+  //  - invalid: its Variant-2 matches none of this Work Order's Manufacturing Quantity colors.
+  // Applies to every Work Order, single-colour ones included. A no-colour line follows the common
+  // rule and is never warned about here.
+  private async buildMappingWarnings(lines: any[], mfgQty: { byColor: Map<string, number>; colorLabels?: Map<string, string> }): Promise<string[]> {
+    const [colors, names] = await Promise.all([
+      this.resolveColorCards(lines.map((l: any) => l.colorCardId)),
+      this.resolveInventoryNames(lines.map((l: any) => l.inventoryId)),
+    ]);
+    const productionColors = Array.from(mfgQty.byColor.keys()).map((k) => mfgQty.colorLabels?.get(k) ?? k);
     const warnings: string[] = [];
     for (const l of lines) {
+      const mapped = String(l.variant2 || '').trim();
+      if (!mapped && !l.colorCardId) continue;
+      if (mapped && mfgQty.byColor.has(mapped.toLowerCase())) continue;
+      const item = l.inventoryId != null ? names.get(Number(l.inventoryId))?.code || `Inventory #${l.inventoryId}` : `BOM line ${l.id}`;
+      const v1 = String(l.variant1 || '').trim();
       const color = l.colorCardId ? colors.get(String(l.colorCardId)) : null;
-      const explicitColorText = String(l.variant2 || '').trim() || String(color?.code || color?.name || '').trim();
-      const key = explicitColorText.toLowerCase();
-      if (key && !mfgQty.byColor.has(key)) {
-        const label = l.inventoryId != null ? `Inventory #${l.inventoryId}` : `BOM line ${l.id}`;
-        warnings.push(`${label}: color mapping "${explicitColorText}" does not match any of this Work Order's Manufacturing Quantity colors (${Array.from(mfgQty.byColor.keys()).join(', ')}) — it is being calculated against the Work Order's TOTAL quantity instead.`);
+      const colorText = color ? ` Material Color "${color.name || color.code}"` : '';
+      const label = `${item}${v1 ? ` (${v1})` : ''}${colorText}`;
+      if (mapped) {
+        const known = productionColors.length ? `this Work Order's Production Colors (${productionColors.join(', ')})` : 'any Production Color — none is entered on this Work Order';
+        warnings.push(`${label}: mapped to "${mapped}", which does not match ${known} — no requirement is calculated for it.`);
+      } else {
+        warnings.push(`${label}: not mapped to a Production Color — no requirement is calculated for it. Map it on the Work Order's C/S Details.`);
       }
     }
     return warnings;
@@ -955,11 +903,6 @@ export class FabricYarnRequirementsService {
       opts.requirements ? this.resolveRequirementBomLines(workOrderId, 'fabric') : this.resolveBomLines(workOrderId, 'fabric'),
       this.getManufacturingQuantityTotals(workOrderId),
     ]);
-    // Resolved up front (same as getMaterialRequirements) so each Fabric line's own Material Color
-    // can feed resolveApplicableQuantityScopes as a fallback color-mapping key when Variant-2 is
-    // blank — this is what makes Yarn inherit the SAME corrected color scope Fabric now resolves
-    // to, instead of re-deriving its own (potentially still cross-joined) scope independently.
-    const fabricColors = await this.resolveColorCards(fabricLines.map((l: any) => l.colorCardId));
     const exploded: { fabricLineId: number; yarnInventoryId: number | null; process: string | null; variant1: string | null; variant2: string | null; quantity: number; recipePercentage: number; sourceColorCardId: string | null; garmentColor: string | null; sourceConsumptionUnitId: number | null }[] = [];
     for (const line of fabricLines) {
       if (line.inventoryId == null) continue;
@@ -985,8 +928,9 @@ export class FabricYarnRequirementsService {
       // before the recipe % even runs and lose color identity from the Yarn side entirely). The
       // recipe percentages/wastage themselves are completely unchanged — only WHICH fabric quantity
       // scope they're applied to, once per scope, changes.
-      const fabricColor = line.colorCardId ? fabricColors.get(String(line.colorCardId)) : null;
-      const scopes = this.resolveApplicableQuantityScopes(line.variant2, fabricColor?.code || fabricColor?.name || null, mfgQty);
+      // Explicit Production Color mapping only — an unmapped/invalid coloured Fabric line produces
+      // no Fabric scope, so no Yarn either (resolveApplicableQuantityScopes).
+      const scopes = this.resolveApplicableQuantityScopes(line.variant2, line.colorCardId, mfgQty);
       for (const scope of scopes) {
         // Same "Applicable Quantity x Consumption" step getMaterialRequirements applies, folded in
         // before the existing Wastage/recipe-% math below so that math is completely unchanged in
@@ -1197,7 +1141,9 @@ export class FabricYarnRequirementsService {
   // ── Order Form report (work-order-order-form.service.ts) — one Requirement Detail section ─────
   // The rows last SAVED for this tab (MA_Requirement) when the tab has any, else the live
   // color-wise calculation the Requirements screen shows before its first Save — `source` says
-  // which. Saved quantities are printed as stored, never recomputed. Read-only.
+  // which. Saved quantities are printed as stored, never recomputed. Read-only. A saved row that no
+  // current calculated line matches (e.g. a line no longer mapped to a Production Color) is kept,
+  // flagged `stale: true` (`staleCount` totals them) — it stays until the user Saves or Deletes.
   async getRequirementDetail(workOrderId: number, tab: RequirementTab) {
     await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
     const requirementType = REQUIREMENT_TYPE[tab];
@@ -1226,6 +1172,7 @@ export class FabricYarnRequirementsService {
           productionColor: match?.productionColor ?? null,
           consumptionUnitCode: match?.consumptionUnitCode ?? null,
           process: match?.process ?? null,
+          stale: !match,
         };
       })
       : live.map((r) => ({
@@ -1236,6 +1183,7 @@ export class FabricYarnRequirementsService {
         productionColor: r.productionColor,
         consumptionUnitCode: r.consumptionUnitCode,
         process: r.process,
+        stale: false,
       }));
 
     const ids = base.map((r) => r.inventoryId);
@@ -1275,6 +1223,7 @@ export class FabricYarnRequirementsService {
         process: r.process,
         unit: unit?.code ?? r.consumptionUnitCode ?? null,
         quantity: Math.round(r.quantity * 10000) / 10000,
+        stale: r.stale,
         ...(tab === 'yarn' ? {
           wastePct: waste ? [...waste.waste] : [],
           dyeWastagePct: waste ? [...waste.dye] : [],
@@ -1284,7 +1233,7 @@ export class FabricYarnRequirementsService {
         } : {}),
       };
     });
-    return { source: saved.length ? ('saved' as const) : ('calculated' as const), rows };
+    return { source: saved.length ? ('saved' as const) : ('calculated' as const), rows, staleCount: rows.filter((r) => r.stale).length };
   }
 
   // ── Total Requirements Table — matches the legacy reference screen exactly: GROUP BY Inventory
@@ -1725,7 +1674,8 @@ export class FabricYarnRequirementsService {
     await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
     const requirementType = REQUIREMENT_TYPE[tab];
     const savedRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT req."RecId" as id, req."RequirementGroup" as "requirementGroup"
+      SELECT req."RecId" as id, req."RequirementGroup" as "requirementGroup", req."InventoryId" as "inventoryId",
+        req."ColorCardId" as "colorCardId", req."Quantity" as quantity
       FROM "MA_Requirement" req
       WHERE req."RequirementType" = ${requirementType}
         AND req."WorkOrderItemId" IN (SELECT "RecId" FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId})
@@ -1741,9 +1691,21 @@ export class FabricYarnRequirementsService {
     }
 
     const liveRows = await this.getRequirementRows(workOrderId, tab);
-    return liveRows.map((r: any) => {
-      const key = this.requirementGroupKey(r).slice(0, 100); // must match the same slice save() persisted
+    // One saved record is one group, and several live lines can belong to it (e.g. two BOM rows
+    // with the same item, Material Color, Variant-1 and Production Color). Each still needs a
+    // unique `id` (the grid's row key / selection): the first line gets the record's own RecId,
+    // every further one `<RecId>::<its live line id>` — the existing `::` convention, so the part
+    // before `::` is always the record. `savedRecordId` is that record (what Delete targets) and
+    // `sharedLineCount` how many live lines it covers. No extra records are created.
+    const keys = liveRows.map((r: any) => this.requirementGroupKey(r).slice(0, 100)); // must match the same slice save() persisted
+    const linesPerRecord = new Map<number, number>();
+    for (const key of keys) {
       const savedId = savedIdByGroup.get(key);
+      if (savedId != null) linesPerRecord.set(savedId, (linesPerRecord.get(savedId) ?? 0) + 1);
+    }
+    const usedRecordIds = new Set<number>();
+    const rows = liveRows.map((r: any, i: number) => {
+      const savedId = savedIdByGroup.get(keys[i]);
       // `lineId` — the real, always-editable BOM line reference (a live row's own id from
       // getMaterialRequirements/getYarnRequirements — either a real MA_RecipeItem.id, a StyleBomLine
       // UUID, or a `::`-suffixed composite for a color-expanded common line), captured BEFORE `id`
@@ -1757,9 +1719,46 @@ export class FabricYarnRequirementsService {
       // which is exactly why Consumption editing had to be disabled entirely once a row was saved.
       // `lineId` fixes that at the root: it always stays the real BOM line reference regardless of
       // `isSaved`, so an edit made on a saved row can still resolve correctly. Purely additive — `id`
-      // itself is completely unchanged, so Delete (which targets a real MA_Requirement.RecId only
       // when isSaved) keeps working exactly as before.
-      return { ...r, lineId: r.id, id: savedId ?? r.id, isSaved: savedId != null };
+      if (savedId == null) return { ...r, lineId: r.id, id: r.id, isSaved: false, savedRecordId: null, sharedLineCount: 0 };
+      const id = usedRecordIds.has(savedId) ? `${savedId}::${r.id}` : savedId;
+      usedRecordIds.add(savedId);
+      return { ...r, lineId: r.id, id, isSaved: true, savedRecordId: savedId, sharedLineCount: linesPerRecord.get(savedId) ?? 1 };
+    });
+    // Saved records no current calculated line matches (e.g. a line that is no longer mapped to a
+    // Production Color, or a BOM change since the last Save) — shown, flagged `isStale`, exactly as
+    // saved, never rewritten or deleted here: the user reviews them and explicitly Saves (which
+    // replaces them) or Deletes them. Read-only on the grid (no BOM line behind them to edit).
+    const stale = clean.filter((s) => !linesPerRecord.has(Number(s.id)));
+    if (!stale.length) return rows;
+    return [...rows, ...(await this.staleRequirementRows(stale))];
+  }
+
+  // A saved MA_Requirement record with no matching calculated line, shaped like a grid row. Its
+  // Variant-1/Production Color come from the record's own RequirementGroup key (stored lowercase).
+  private async staleRequirementRows(records: any[]) {
+    const [names, colors, { units }] = await Promise.all([
+      this.resolveInventoryNames(records.map((s) => (s.inventoryId != null ? Number(s.inventoryId) : null))),
+      this.resolveColorCards(records.map((s) => s.colorCardId)),
+      this.resolveRequirementUnits(records.map((s) => (s.inventoryId != null ? Number(s.inventoryId) : null))),
+    ]);
+    const part = (group: string, prefix: string) => group.split('|').find((p) => p.startsWith(prefix))?.slice(prefix.length) || null;
+    return records.map((s) => {
+      const inventoryId = s.inventoryId != null ? Number(s.inventoryId) : null;
+      const group = String(s.requirementGroup || '');
+      const color = s.colorCardId ? colors.get(String(s.colorCardId)) : null;
+      const unit = inventoryId != null ? units.get(inventoryId) ?? null : null;
+      return {
+        id: Number(s.id), lineId: null, inventoryId,
+        inventoryCode: inventoryId != null ? names.get(inventoryId)?.code ?? null : null,
+        inventoryName: inventoryId != null ? names.get(inventoryId)?.name ?? null : null,
+        process: null, variant1: part(group, 'v1:'), variant1Explanation: null, variant2: part(group, 'v2:'), variant2Explanation: null,
+        consumption: null, applicableQuantity: null, matchedColor: null,
+        quantity: Math.round((Number(s.quantity) || 0) * 10000) / 10000,
+        colorCardId: s.colorCardId ?? null, colorCode: color?.code ?? null, colorName: color?.name ?? null,
+        requirementUnit: unit ? { id: unit.id, code: unit.code, name: unit.name, unitItemId: unit.unitItemId } : null,
+        isSaved: true, isStale: true, savedRecordId: Number(s.id), sharedLineCount: 1,
+      };
     });
   }
 

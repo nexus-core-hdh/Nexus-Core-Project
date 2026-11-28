@@ -10,6 +10,25 @@ export function getAuthHeaders(): HeadersInit {
   };
 }
 
+// Identical GETs started while one is still in flight share that one request. The app shell's
+// sidebar (nav-main, nav-user) and header (user-menu) each load the same user settings / profile /
+// menu items at mount, which sent 3 × /settings/:id, 2 × /users/:id/profile and 2 × /menu-items on
+// every page load (measured from next dev's request trace). In flight ONLY — nothing is kept once the
+// request settles, so a later call always hits the network and nothing can go stale. The key includes
+// the Authorization header, so requests of different sessions are never shared; every caller gets
+// its own copy of the result, so one caller mutating it never affects another.
+const inFlightGets = new Map<string, Promise<unknown>>();
+function sharedGet(endpoint: string): Promise<any> {
+  const auth = String((getAuthHeaders() as Record<string, string>).Authorization ?? '');
+  const key = `${auth}\u0000${endpoint}`;
+  let pending = inFlightGets.get(key);
+  if (!pending) {
+    pending = apiRequest(endpoint, { headers: getAuthHeaders() }).finally(() => inFlightGets.delete(key));
+    inFlightGets.set(key, pending);
+  }
+  return pending.then((value) => (value === undefined || value === null ? value : structuredClone(value)));
+}
+
 // Generic fetch function
 async function apiRequest(endpoint: string, options?: RequestInit) {
   const url = `${API_BASE_URL}${endpoint}`;
@@ -454,9 +473,7 @@ export const usersApi = {
   getUser: (id: number) => apiRequest(`/users/${id}`),
 
   // Get user profile with enriched data
-  getUserProfile: (id: number) => apiRequest(`/users/${id}/profile`, {
-    headers: getAuthHeaders(),
-  }),
+  getUserProfile: (id: number) => sharedGet(`/users/${id}/profile`),
 
   // Create user
   createUser: (user: any) => apiRequest('/users', {
@@ -2365,9 +2382,7 @@ export const entityApi = {
 
 export const settingsApi = {
   // Get user settings
-  getUserSettings: (userId: number) => apiRequest(`/settings/${userId}`, {
-    headers: getAuthHeaders(),
-  }),
+  getUserSettings: (userId: number) => sharedGet(`/settings/${userId}`),
 
   // Get the current (authenticated) user's settings — matches the backend's
   // `GET /settings` (CurrentUser-scoped, backend/src/modules/user-settings).
@@ -4155,9 +4170,7 @@ export const menuItemsApi = {
     const params = new URLSearchParams();
     if (companyId) params.append('companyId', companyId.toString());
     if (branchId) params.append('branchId', branchId.toString());
-    return apiRequest(`/menu-items?${params.toString()}`, {
-      headers: getAuthHeaders(),
-    });
+    return sharedGet(`/menu-items?${params.toString()}`);
   },
 
   // Create a menu item

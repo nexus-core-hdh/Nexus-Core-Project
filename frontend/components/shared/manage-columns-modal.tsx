@@ -48,7 +48,8 @@ export function ManageColumnsModal<K extends string>({
 
   return (
     <Dialog open={state.open} onOpenChange={(open) => !open && state.closeModal()}>
-      <DialogContent className="flex max-h-[85vh] max-w-md flex-col gap-0 p-0">
+      {/* Wide enough for the four footer buttons on one row (they overflowed the default width). */}
+      <DialogContent className="flex max-h-[85vh] max-w-md flex-col gap-0 p-0 sm:max-w-[560px]">
         <DialogHeader className="shrink-0 border-b border-border px-5 py-4">
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
@@ -144,12 +145,13 @@ export function ManageColumnsModal<K extends string>({
           })}
         </div>
 
-        <DialogFooter className="shrink-0 flex-row items-center justify-between gap-2 border-t border-border px-5 py-3 sm:justify-between">
+        {/* Wraps instead of overflowing when the screen is narrower than the buttons. */}
+        <DialogFooter className="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border px-5 py-3 sm:justify-between">
           <div className="flex gap-2">
             <Button variant="ghost" size="sm" onClick={state.closeModal}>Cancel</Button>
             <Button variant="ghost" size="sm" onClick={state.resetToDefault}>Reset Default</Button>
           </div>
-          <div className="flex gap-2">
+          <div className="ml-auto flex gap-2">
             <Button variant="outline" size="sm" onClick={state.saveForSession}>Save for This Session</Button>
             <Button size="sm" onClick={state.savePermanently} disabled={state.saving}>
               {state.saving ? "Saving..." : "Save Permanently"}

@@ -147,8 +147,10 @@ const permWidthsKey = (storageKey: string) => `${storageKey}ColumnWidths`;
 // Grid-level User Defined Field columns (`udf:<field code>`, hooks/use-grid-udf.ts) are declared
 // only once their definitions load — after this hook has already restored the saved preference.
 // Their saved position/visibility/width is kept instead of being dropped as unknown;
-// displayColumnDefs still renders only columns that are actually declared.
-const isLateColumn = (k: unknown) => typeof k === "string" && k.startsWith("udf:");
+// displayColumnDefs still renders only columns that are actually declared. Same for `dyn:<id>`
+// keys — a grid's data-driven columns declared once its data loads (e.g. Work Order C/S Details'
+// BOM material and size columns: `dyn:mat:<material>`, `dyn:size:<size>`).
+const isLateColumn = (k: unknown) => typeof k === "string" && (k.startsWith("udf:") || k.startsWith("dyn:"));
 
 export function sanitizeOrder<K extends string>(saved: unknown, reorderableDefault: K[]): K[] {
   if (!Array.isArray(saved)) return reorderableDefault;

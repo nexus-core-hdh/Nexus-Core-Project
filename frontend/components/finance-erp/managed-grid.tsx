@@ -46,12 +46,15 @@ interface Props<R> {
 
 export function ManagedGrid<R>({ storageKey, columns, rows, rowKey, required, loading, empty, selectedKey, onSelect, onOpen, sort, footer, testId, toolbar, className }: Props<R>) {
   const byKey = useMemo(() => new Map(columns.map((c) => [c.key, c])), [columns]);
-  const defs = useMemo(() => columns.map((c) => ({ key: c.key, label: c.label, defaultWidth: c.width, minWidth: 40 })), [columns]);
+  // Column definitions depend on keys / labels / widths only — not on the cell renderers, which may change
+  // every render (editable cells) — so the Column Manager's state is never reset by a re-render.
+  const sig = columns.map((c) => `${c.key}|${c.label}|${c.width}|${c.defaultHidden ? 1 : 0}`).join(",");
+  const defs = useMemo(() => columns.map((c) => ({ key: c.key, label: c.label, defaultWidth: c.width, minWidth: 40 })), [sig]); // eslint-disable-line react-hooks/exhaustive-deps
   const grid = useGridColumns<string>({
     storageKey,
     columns: defs,
     fixedColumns: required ? [required] : [],
-    defaultHidden: columns.filter((c) => c.defaultHidden).map((c) => c.key),
+    defaultHidden: useMemo(() => columns.filter((c) => c.defaultHidden).map((c) => c.key), [sig]), // eslint-disable-line react-hooks/exhaustive-deps
     hideNewDefaultHiddenColumns: true,
   });
   const display = grid.displayColumnDefs;

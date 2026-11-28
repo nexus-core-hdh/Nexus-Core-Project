@@ -156,6 +156,9 @@ function netForWarehouse(row: RawMovementRow, warehouseId: number | null): { bas
   return match ? { baseQtyIn: match.baseQtyIn, baseQtyOut: match.baseQtyOut } : { baseQtyIn: 0, baseQtyOut: 0 };
 }
 
+/** Counting Stockovers Receipt — its stock-out warehouse falls back to the receipt header (fetchMovementRows). */
+const COUNTING_STOCKOVERS = 101;
+
 @Injectable()
 export class ItemStatementService {
   constructor(
@@ -208,8 +211,15 @@ export class ItemStatementService {
     const dateToSql = filters.dateTo ? Prisma.sql`AND r."ReceiptDate" <= ${new Date(filters.dateTo)}` : Prisma.sql``;
     const colorSql = filters.colorCardId ? Prisma.sql`AND ri."ColorCardId" = ${filters.colorCardId}` : Prisma.sql``;
     const lotSql = filters.lotBatch ? Prisma.sql`AND ri."PartyNo" = ${filters.lotBatch}` : Prisma.sql``;
+    // The warehouse a line's stock-OUT is attributed to. For Counting Stockovers (101) the receipt screen
+    // saves its one Warehouse on the HEADER (IM_Receipt.InWarehouseId — the same field for every type) and
+    // leaves the line's warehouse empty, so the line's own OutWarehouseId wins, else the header's
+    // OutWarehouseId (migrated rows), else the screen's Warehouse; none → unassigned (never invented).
+    // Every other type keeps its line-level warehouse unchanged. Used for both the attribution and the
+    // warehouse filter, so the decrease is counted in exactly one warehouse.
+    const outWarehouse = Prisma.sql`(CASE WHEN r."ReceiptType" = ${COUNTING_STOCKOVERS} THEN COALESCE(ri."OutWarehouseId", r."OutWarehouseId", r."InWarehouseId") ELSE ri."OutWarehouseId" END)`;
     const warehouseSql = filters.warehouseId != null
-      ? Prisma.sql`AND (ri."InWarehouseId" = ${filters.warehouseId} OR ri."OutWarehouseId" = ${filters.warehouseId})`
+      ? Prisma.sql`AND (ri."InWarehouseId" = ${filters.warehouseId} OR ${outWarehouse} = ${filters.warehouseId})`
       : Prisma.sql``;
 
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
@@ -226,14 +236,14 @@ export class ItemStatementService {
         ri."PartyNo" as "lotBatch",
         ri."Explanation" as "remarks",
         ri."InWarehouseId" as "inWarehouseId", inwh."WarehouseCode" as "inWarehouseCode", inwh."WarehouseName" as "inWarehouseName",
-        ri."OutWarehouseId" as "outWarehouseId", outwh."WarehouseCode" as "outWarehouseCode", outwh."WarehouseName" as "outWarehouseName"
+        ${outWarehouse} as "outWarehouseId", outwh."WarehouseCode" as "outWarehouseCode", outwh."WarehouseName" as "outWarehouseName"
       FROM "IM_ReceiptItem" ri
       JOIN "IM_Receipt" r ON r."RecId" = ri."InventoryReceiptId" AND r."IsDeleted" = 0 AND r."CompanyId" = ${cid}
       JOIN "IM_Item" i ON i."RecId" = ri."InventoryId" AND i."IsDeleted" = 0
       LEFT JOIN "MD_UnitSetItem" usi ON usi."RecId" = ri."UnitId"
       LEFT JOIN "ColorCard" cc ON cc."id" = ri."ColorCardId"
       LEFT JOIN "IM_Warehouse" inwh ON inwh."RecId" = ri."InWarehouseId" AND inwh."IsDeleted" = 0
-      LEFT JOIN "IM_Warehouse" outwh ON outwh."RecId" = ri."OutWarehouseId" AND outwh."IsDeleted" = 0
+      LEFT JOIN "IM_Warehouse" outwh ON outwh."RecId" = ${outWarehouse} AND outwh."IsDeleted" = 0
       LEFT JOIN "FI_Account" acc ON acc."RecId" = r."CurrentAccountId" AND acc."IsDeleted" = 0
       ${baseQuantityJoinSql(Prisma.sql`ri."InventoryId"`, Prisma.sql`ri."UnitId"`, 'ri')}
       LEFT JOIN LATERAL (

@@ -55,7 +55,7 @@ const STUBS = {
   "@/hooks/use-workspace-search-params": `exports.useWorkspaceSearchParams = () => { const p = window.__params || {}; return { get: (k) => (p[k] ?? null) }; };`,
   "@/lib/store/workspace-store": `const s = { closeTab: (k) => (window.__nav = window.__nav || []).push("close:" + k), activateTab: (k) => (window.__nav = window.__nav || []).push("activate:" + k), tabs: [] };
     exports.useWorkspaceStore = Object.assign((sel) => sel(s), { getState: () => s });`,
-  "@/lib/store/workspace-lookup-store": `const s = { resolve: (id, sel) => (window.__resolved = window.__resolved || []).push([id, sel]) };
+  "@/lib/store/workspace-lookup-store": `const s = { resolve: (id, sel) => (window.__resolved = window.__resolved || []).push([id, sel]), wait: () => {}, stopWaiting: () => {} };
     exports.useWorkspaceLookupStore = (sel) => sel(s);`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => ({ tabKey: "/finance-erp/general-ledger/cost-centers" });`,
   "@/lib/workspace/navigate": `exports.replaceWorkspaceUrl = (_r, href) => (window.__nav = window.__nav || []).push("url:" + href);`,

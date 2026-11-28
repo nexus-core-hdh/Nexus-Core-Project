@@ -20,6 +20,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { cn } from "@/lib/utils";
 import { useWorkspaceTabTitle } from "@/hooks/use-workspace-tab-title";
 import { styleCardTabTitle } from "@/lib/workspace/resolve-tab-title";
+import { readUiState, writeUiState } from "@/lib/drafts/record-drafts";
+import { STYLE_CARD_ENTITY } from "./_components/draft-scope";
 
 import { GeneralTab } from "./_components/general-tab";
 import { CARD_TAB_ICONS } from "./_components/tab-icons";
@@ -60,7 +62,14 @@ export default function StyleCardDetailPage() {
   const [nameDraft, setNameDraft] = useState('');
   const [nameError, setNameError] = useState('');
   const [codePreview, setCodePreview] = useState('');
-  const [activeTab, setActiveTab] = useState("General");
+  // The selected card tab is remembered per Style Card for this session, so returning to the card from
+  // another workspace tab lands on the same section. Each section keeps its own unsaved edits as a draft
+  // (lib/drafts/record-drafts.ts) — this page unmounts whenever another workspace screen is opened.
+  const [activeTab, setActiveTabState] = useState(() => (!isNew && TABS.includes(readUiState(STYLE_CARD_ENTITY, routeId, "card-tab") ?? "") ? readUiState(STYLE_CARD_ENTITY, routeId, "card-tab")! : "General"));
+  const setActiveTab = (tab: string) => {
+    setActiveTabState(tab);
+    if (recordId) writeUiState(STYLE_CARD_ENTITY, recordId, "card-tab", tab);
+  };
   // Tab label "Style Card | {Code} | {Name}" from the loaded record (refreshed by every setCard,
   // e.g. after a save renames it); a new Style Card's tab resolves to "New Style Card" meanwhile.
   useWorkspaceTabTitle(styleCardTabTitle(recordId ? card : null));

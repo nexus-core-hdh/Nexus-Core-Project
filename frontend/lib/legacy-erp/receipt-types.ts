@@ -37,6 +37,11 @@ export const RECEIPT_TYPES: ReceiptTypeConfig[] = [
  *  Offers Print → Inward Gate Pass; the backend refuses any other type for that report. */
 export const INWARD_RECEIPT_TYPES: readonly number[] = [2, 11, 133];
 export const isInwardReceiptType = (receiptType: number) => INWARD_RECEIPT_TYPES.includes(Number(receiptType));
+/** Outward receipt types — goods leaving the company — mirroring the backend's DIRECTION_CLASS 'OUT'
+ *  (Purchase Return, Outside Process Sent, Outside Process Return, Manufacture Send).
+ *  Offers Print → Outward Gate Pass; the backend refuses any other type for that report. */
+export const OUTWARD_RECEIPT_TYPES: readonly number[] = [122, 134, 12, 140];
+export const isOutwardReceiptType = (receiptType: number) => OUTWARD_RECEIPT_TYPES.includes(Number(receiptType));
 
 export const getReceiptTypeConfig = (receiptType: number): ReceiptTypeConfig =>
   RECEIPT_TYPES.find((t) => t.receiptType === receiptType) ?? RECEIPT_TYPES[0];

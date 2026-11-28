@@ -8,7 +8,8 @@
 // Product, GlanceStat) is what a real endpoint would return, and every
 // consuming component only reads through these types. (Recent Activity and
 // Recent Transactions are real data — dashboardApi, see recent-activity.tsx /
-// recent-transactions-table.tsx.)
+// recent-transactions-table.tsx. So are the Total Purchases and Inventory Value cards —
+// purchase-inventory-kpi-data.ts; only Total Sales and Total Profit below are still placeholders.)
 
 export type Trend = "up" | "down";
 
@@ -24,9 +25,7 @@ export interface Kpi {
 
 export const kpis: Kpi[] = [
   { key: "sales", label: "Total Sales", value: "PKR 24.85M", change: "12.5%", trend: "up", icon: "sales", spark: [8, 11, 9, 13, 15, 14, 18, 17, 21, 24] },
-  { key: "purchases", label: "Total Purchases", value: "PKR 18.42M", change: "8.7%", trend: "up", icon: "purchases", spark: [10, 9, 12, 11, 13, 12, 15, 14, 16, 18] },
-  { key: "profit", label: "Total Profit", value: "PKR 6.42M", change: "15.3%", trend: "up", icon: "profit", spark: [3, 4, 3.5, 5, 4.5, 6, 5.5, 6.5, 6, 6.4] },
-  { key: "inventory", label: "Inventory Value", value: "PKR 52.18M", change: "3.1%", trend: "down", icon: "inventory", spark: [55, 54, 56, 53, 54, 52, 53, 51, 52.5, 52.2] }
+  { key: "profit", label: "Total Profit", value: "PKR 6.42M", change: "15.3%", trend: "up", icon: "profit", spark: [3, 4, 3.5, 5, 4.5, 6, 5.5, 6.5, 6, 6.4] }
 ];
 
 export interface SalesPoint {

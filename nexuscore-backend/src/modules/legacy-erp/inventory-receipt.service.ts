@@ -787,9 +787,11 @@ export class InventoryReceiptService {
     return { companyId, entityType: 'IM_Receipt', documentNo: header?.receiptNo ?? null };
   }
 
-  async getApprovalStatus(id: number, receiptType: number = RECEIPT_TYPE) {
+  /** The receipt's approval status; with `userId` (the logged-in user) it also says whether that user is
+   *  blocked from deciding it as its own submitter (ApprovalService.getStatusFor). */
+  async getApprovalStatus(id: number, receiptType: number = RECEIPT_TYPE, userId?: string) {
     await this.get(id, receiptType); // company isolation: another company's receipt is "not found"
-    return this.approvalSvc.getStatus(screenKeyFor(receiptType), String(id));
+    return this.approvalSvc.getStatusFor(screenKeyFor(receiptType), String(id), userId);
   }
 
   // Universal Action Menu -> "Return / Purchase Receipt" submenu, from the Receipt/Return/

@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
@@ -88,7 +89,7 @@ export default function SalesOrderFormPage() {
 
   return (
     <div className="mx-auto max-w-[1300px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={ClipboardCheck} title={isEdit ? `Sales Order ${doc.soNumber ?? ""}` : "New Sales Order"} subtitle="Capture customer demand before invoicing" />
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={ClipboardCheck} title={isEdit ? `Sales Order ${doc.soNumber ?? ""}` : "New Sales Order"} subtitle="Capture customer demand before invoicing" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-2"><FieldLabel>Customer *</FieldLabel>

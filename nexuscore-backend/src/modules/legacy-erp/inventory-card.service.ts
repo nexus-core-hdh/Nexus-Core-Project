@@ -9,24 +9,25 @@ import { baseQuantitySql, baseQuantityJoinSql, fromBaseQuantitySql, unitConversi
 import { STOCK_IN_RECEIPT_TYPES, STOCK_OUT_RECEIPT_TYPES } from './receipt-types.config';
 import { currentLegacyCompany } from './legacy-company-scope';
 
+/** Receipt types whose approval workflow is wired to stock (see stockApprovalGateSql). */
+export const STOCK_APPROVAL_GATED_TYPES = [2, 122, 16, 101] as const;
+
 // Approval gate for every stock figure (Stock on Hand here, Item Statement's ledger) — moved here
-// unchanged from item-statement.service.ts's own inline filter. Only Purchase Receipt/Return
-// (2/122) have an approval workflow wired to stock; a receipt of either type sitting at
+// unchanged from item-statement.service.ts's own inline filter. Purchase Receipt/Return (2/122),
+// Counting Stock Receipt (16 — adds stock) and Counting Stockovers Receipt (101 — takes stock out),
+// both user decisions 2026-11-28, have an approval workflow wired to stock; a receipt of one of these types sitting at
 // pending_approval/rejected (an ApprovalRequest row with status <> 'approved') doesn't move stock
 // yet. A receipt with no ApprovalRequest row at all always counts (see stockSumSql's APPROVAL
 // GATE comment). Every other type passes through ungated.
 export function stockApprovalGateSql(recAlias: string): Prisma.Sql {
   const rec = Prisma.raw(`"${recAlias}"`);
+  const gated = STOCK_APPROVAL_GATED_TYPES.map((t) => Prisma.sql`(${rec}."ReceiptType" = ${t} AND NOT EXISTS (
+      SELECT 1 FROM "ApprovalRequest" ar
+      WHERE ar."screenKey" = ${screenKeyFor(t)} AND ar."transactionId" = ${rec}."RecId"::text AND ar."status" <> 'approved'
+    ))`);
   return Prisma.sql`(
-    ${rec}."ReceiptType" NOT IN (2, 122)
-    OR (${rec}."ReceiptType" = 2 AND NOT EXISTS (
-      SELECT 1 FROM "ApprovalRequest" ar
-      WHERE ar."screenKey" = ${screenKeyFor(2)} AND ar."transactionId" = ${rec}."RecId"::text AND ar."status" <> 'approved'
-    ))
-    OR (${rec}."ReceiptType" = 122 AND NOT EXISTS (
-      SELECT 1 FROM "ApprovalRequest" ar
-      WHERE ar."screenKey" = ${screenKeyFor(122)} AND ar."transactionId" = ${rec}."RecId"::text AND ar."status" <> 'approved'
-    ))
+    ${rec}."ReceiptType" NOT IN (${Prisma.join([...STOCK_APPROVAL_GATED_TYPES])})
+    OR ${Prisma.join(gated, ' OR ')}
   )`;
 }
 

@@ -3,8 +3,9 @@ import { IsBoolean, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'cla
 
 // Lengths/ranges are GL_Account's real column domains (pg_catalog): AccountCode UdtCode varchar(25),
 // AccountName UdtName varchar(250), Explanation UdtExpLong varchar(100), SpecialCode/AccessCode
-// UdtSpecial varchar(15), AccountType/CDType UdtType smallint. AccountType/CDType have no documented
-// value meanings anywhere in the migrated schema or code, so they are accepted as plain numbers.
+// UdtSpecial varchar(15), AccountType/CDType UdtType smallint, ForexId int -> MD_Forex (FK_GL_Account_MD_Forex).
+// AccountType/CDType are stored as plain numbers; only AccountType 1 = "Financial" and CDType 3 =
+// "Debit+Credit" are verified (legacy data — see frontend lib/finance-erp/general-ledger/account-card.ts).
 const SMALLINT_MIN = -32768;
 const SMALLINT_MAX = 32767;
 
@@ -17,6 +18,8 @@ export class CreateGlAccountDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(15) specialCode?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(15) accessCode?: string;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() inUse?: boolean;
+  /** MD_Forex.RecId, or null to clear. */
+  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1) forexId?: number | null;
 }
 
 export class UpdateGlAccountDto extends PartialType(CreateGlAccountDto) {}

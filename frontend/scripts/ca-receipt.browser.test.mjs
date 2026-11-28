@@ -10,6 +10,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bundle, findBrowser, openPage } from "./browser-harness.mjs";
+import { assertGridScrollsUnderPinnedHeader, compileAppCss } from "./grid-scroll-probe.mjs";
 import { registerColumnManagerTests, registerWorklistTests } from "./finance-receipt-grid-shared.mjs";
 
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -147,5 +148,27 @@ describe("Current Account Receipts list and screen in a real browser", { skip: b
     assert.equal(create[1].receiptType, 1);
     const [item] = await calls("createItem");
     assert.deepEqual([item[2].currentAccountId, item[2].debit, item[2].credit], [42, 750, 0]);
+  });
+});
+
+describe("Current Account Receipt lines grid with the app's real CSS: 30 lines scroll under pinned headers", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  let lp;
+  const many = Array.from({ length: 30 }, (_, i) => ({ id: 200 + i, itemOrderNo: i + 1, currentAccountId: 41, debit: 100 + i, credit: 0, forexId: 61, forexRate: 0, forexDebit: 0, forexCredit: 0, explanation: `line ${i + 1}`, termDate: null }));
+  before(async () => {
+    const css = await compileAppCss(FRONTEND);
+    const js = bundle(path.join(FRONTEND, "scripts", "fixtures", "ca-receipt.harness.tsx"), { stubs: STUBS });
+    lp = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(DB)};</script><script>${js.replace(/<\/script/g, "<\/script")}</script></body>`);
+    await lp.waitFor(`typeof window.__open === 'function'`, { timeout: 20000, label: "harness mounted" });
+  });
+  after(async () => { if (lp) await lp.close(); });
+
+  it("scrolled to the last row and right edge, the column headers stay pinned, on top and aligned", async () => {
+    const db = { ...DB, receipts: [{ ...DB.receipts[0], lines: many }, ...DB.receipts.slice(1)] };
+    const gen = await lp.evaluate(`window.__db = ${JSON.stringify(db)}; window.__calls = []; window.__open(${JSON.stringify({ screen: "form", params: { id: "5", mode: "edit" } })})`);
+    await lp.waitFor(`document.querySelector('#screen').dataset.gen === '${gen}' && document.querySelectorAll('[data-testid=car-grid] tbody tr[data-line]').length >= 30`, { timeout: 10000, label: "30 lines" });
+    // A narrower pane than the harness default, so the grid also scrolls sideways.
+    await lp.evaluate(`document.querySelector('#screen').style.width = '760px'`);
+    await assertGridScrollsUnderPinnedHeader(lp, "[data-testid=car-grid] table", "Current Account Receipt 30 lines");
+    assert.deepEqual(lp.consoleErrors, []);
   });
 });

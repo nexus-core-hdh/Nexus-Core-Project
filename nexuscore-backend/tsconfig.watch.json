@@ -1,0 +1,10 @@
+{
+  "//": "Dev watch mode only (npm run start:dev / start:debug). Nest restarts the API after every successful compile, so the watch build covers only what the API runs: src/. Saving a seed or a one-off script under prisma/ or scripts/ no longer restarts the API (each restart takes it offline for roughly 7-14 s). nest build still uses tsconfig.build.json, which compiles prisma/ and scripts/ for db:setup. rootDir keeps the output at dist/src/main.js, as before.",
+  "extends": "./tsconfig.build.json",
+  "compilerOptions": {
+    "rootDir": "./",
+    "extendedDiagnostics": true
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
+}

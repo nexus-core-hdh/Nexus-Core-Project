@@ -48,8 +48,8 @@ export class InventoryReceiptController {
 
   // Approval (General Settings -> Approval Configuration) — no-op (existing workflow
   // unchanged) whenever approval isn't configured/required for this screen.
-  @Get(':id/approval-status') getApprovalStatus(@Param('id', ParseIntPipe) id: number) {
-    return this.svc.getApprovalStatus(id);
+  @Get(':id/approval-status') getApprovalStatus(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string) {
+    return this.svc.getApprovalStatus(id, undefined, userId);
   }
 
   @Post(':id/submit-for-approval') submitForApproval(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {

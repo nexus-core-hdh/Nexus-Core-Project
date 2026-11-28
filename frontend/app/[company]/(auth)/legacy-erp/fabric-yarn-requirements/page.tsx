@@ -43,6 +43,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ReportGrid, type ReportColumn } from "./_components/report-grid";
+import { savedRecordIdOf } from "@/lib/legacy-erp/requirement-record";
 import { openTransactionReceipt, buildTransactionRowActions } from "./_components/transaction-row-actions";
 
 interface StyleCardLookupRow extends CardLookupRow { raw: any }
@@ -102,7 +103,18 @@ interface RequirementRow {
   // Falls back to `id` when absent (the never-saved getGrid() fallback path, where `id` already IS
   // the real BOM line id — see loadGrids' own comment).
   lineId?: string | number;
+  // The saved MA_Requirement record this row belongs to (null when not saved) — what Delete
+  // targets. Several live lines can share one record (same item, Material Color, Variant-1 and
+  // Production Color): then only the first carries the bare RecId as `id`, the others
+  // `<RecId>::<line id>` (getSavedRequirements), and `sharedLineCount` says how many share it.
+  savedRecordId?: number | null;
+  sharedLineCount?: number;
+  // A saved record no current calculated line matches (getSavedRequirements) — e.g. a line no
+  // longer mapped to a Production Color. Shown as saved, read-only, until the user Saves (which
+  // replaces it) or Deletes it; never rewritten automatically. No BOM line behind it to edit.
+  isStale?: boolean;
 }
+
 
 // Matches the legacy reference screen's own "Total Requirements Table" exactly: GROUP BY
 // Inventory Code, SUM(Required), one row per material — no Material Color/Production Color
@@ -139,7 +151,7 @@ interface TransactionRow {
 
 const fmtDate = (d: any) => (d ? new Date(d).toLocaleDateString() : "—");
 
-// Backend getBomSource — the Effective BOM (Style Card + this Work Order's explicit overrides).
+// Backend getBomSource — the Work Order's own BOM and how it differs from its Style Card's current BOM.
 // ignoredByRequirements: "fix-quantity" — the override stays on the Work Order BOM, but Requirements
 // take this line's quantity from the Style Card (Use Fix Quantity).
 interface BomOverrideField { field: string; workOrder: any; styleCard: any; ignoredByRequirements?: "fix-quantity" | null }
@@ -162,7 +174,7 @@ const describeBomDifference = (d: BomDifference) => {
   const item = [d.inventoryCode, d.inventoryName].filter(Boolean).join(" — ") || `Item ${d.inventoryId ?? "?"}`;
   const label = [item, d.variant, d.productionColor].filter(Boolean).join(" · ");
   if (d.change === "added-on-work-order") return `${label}: added on this Work Order only`;
-  if (d.change === "removed-on-work-order") return `${label}: on the Style Card but removed from this Work Order`;
+  if (d.change === "removed-on-work-order") return `${label}: on the Style Card but not on this Work Order`;
   const parts = d.fields.map((f) =>
     (f.field === "colorCardId" || f.field === "unitId"
       ? `${BOM_FIELD_LABELS[f.field]} changed`
@@ -460,7 +472,9 @@ export default function FabricYarnRequirementsPage() {
     if (!workOrderId || !pendingDeleteRow) return;
     setDeleteBusy(true);
     try {
-      await legacyErpApi.workOrders.requirements.deleteRecord(workOrderId, type, pendingDeleteRow.id);
+      const recordId = savedRecordIdOf(pendingDeleteRow);
+      if (recordId == null) throw new Error("This row has no saved record to delete.");
+      await legacyErpApi.workOrders.requirements.deleteRecord(workOrderId, type, recordId);
       toast.success("Requirement record deleted");
       setPendingDeleteRow(null);
       await Promise.all([loadGrids(workOrderId), loadLockStatus(workOrderId)]);
@@ -563,7 +577,8 @@ export default function FabricYarnRequirementsPage() {
     if (!workOrderId || type === "yarn") return;
     setSettingColorRowId(row.id);
     try {
-      await legacyErpApi.workOrders.requirements.setMaterialColor(workOrderId, type, row.id, colorCardId);
+      // The BOM line (lineId), never `id` — on a saved row `id` is the saved record (see RequirementRow).
+      await legacyErpApi.workOrders.requirements.setMaterialColor(workOrderId, type, row.lineId ?? row.id, colorCardId);
       toast.success("Material Color saved");
       await loadGrids(workOrderId);
     } catch (e: any) {
@@ -766,10 +781,12 @@ export default function FabricYarnRequirementsPage() {
         );
       },
     },
-    { key: "variant2", label: "Variant-2", defaultWidth: 130, render: (r) => r.variant2 || <span className="text-muted-foreground">All Colors</span> },
+    { key: "variant2", label: "Variant-2", defaultWidth: 130, render: (r) => r.variant2 || <span className="text-muted-foreground">{r.isStale ? "—" : "All Colors"}</span> },
     {
       key: "consumption", label: "Consumption", defaultWidth: 110, align: "right",
       render: (r) => {
+        // A stale saved record has no BOM line behind it — nothing to edit or recompute.
+        if (r.isStale) return <span className="text-muted-foreground">—</span>;
         // Yarn has no Consumption BOM field of its own — a Yarn row's real Requirement is Fabric
         // Requirement x its resolved Yarn Recipe %, not a per-unit Quantity anyone types (see
         // getYarnRequirements' own comment). This column shows that real, resolved recipe %
@@ -829,8 +846,8 @@ export default function FabricYarnRequirementsPage() {
     },
     {
       key: "applicableQuantity", label: "Applicable Qty", defaultWidth: 150, align: "right",
-      render: (r) => (
-        <span title={r.matchedColor ? `Matched Manufacturing Quantity Color "${r.matchedColor}"` : "No matching Color — using the Work Order's total production quantity across every Color/Size"}>
+      render: (r) => r.isStale ? <span className="text-muted-foreground">—</span> : (
+        <span title={r.matchedColor ? `Matched Manufacturing Quantity Color "${r.matchedColor}"` : "No Production Color entered — using the Work Order's total production quantity across every Size"}>
           {round(r.applicableQuantity, "quantity").toLocaleString()}
           <span className="ml-1 text-[10px] text-muted-foreground">{r.matchedColor || "All Colors"}</span>
         </span>
@@ -859,7 +876,9 @@ export default function FabricYarnRequirementsPage() {
       // live re-fetch), just with zero visible change. "Not Saved" also correctly, honestly covers
       // a genuinely new row that has never been saved yet — the same real state either way.
       key: "isSaved", label: "Status", defaultWidth: 100,
-      render: (r) => r.isSaved
+      render: (r) => r.isStale
+        ? <Badge variant="outline" className="border-amber-500/60 text-[11px] font-normal text-amber-700 dark:text-amber-400" title="Saved, but the current calculation no longer produces this requirement (e.g. its line is not mapped to a Production Color). Review it, then Save to replace it or Delete it.">Saved · Stale</Badge>
+        : r.isSaved
         ? <Badge variant="secondary" className="text-[11px] font-normal">Saved</Badge>
         : <Badge variant="outline" className="text-[11px] font-normal text-muted-foreground" title="No current saved record for this row — Save to persist it.">Not Saved</Badge>,
     },
@@ -939,12 +958,23 @@ export default function FabricYarnRequirementsPage() {
         </div>
       )}
 
+      {/* Saved records the current calculation no longer produces (getSavedRequirements' isStale) —
+          kept and shown as saved, never rewritten; the user decides to Save or Delete them. */}
+      {requirementRows.some((r) => r.isStale) && (
+        <div className="space-y-1 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          <p className="font-medium">
+            {requirementRows.filter((r) => r.isStale).length} saved requirement record{requirementRows.filter((r) => r.isStale).length > 1 ? "s are" : " is"} no longer produced by the current calculation (marked “Saved · Stale”).
+          </p>
+          <p>They are still included in the saved totals below. Review them before acting: <span className="font-medium">Calculate and Save both replace every saved record</span> for this tab with the current calculation (Calculate saves automatically once it succeeds); Delete removes one record. Nothing is replaced until you choose one of these.</p>
+        </div>
+      )}
+
       {/* Non-fatal Requirements warnings (see the backend's own getMappingWarnings comment) — two
-          kinds share this one banner: (1) a BOM line's Garment Color doesn't match any of this
-          Work Order's own Manufacturing Quantity colors, so it fell back to the Work Order's
-          TOTAL quantity instead of one color's own share; (2) a material's Unit tab has no Unit
-          flagged "Requirement Calculation" (or has more than one), so its Unit column above reads
-          "—" / used a deterministic-but-ambiguous pick. Neither ever blocks Calculate/Save. */}
+          kinds share this one banner: (1) a coloured BOM line with no valid Production Color
+          mapping (unmapped, or mapped to a color this Work Order doesn't have), which produces no
+          requirement; (2) a material's Unit tab has no Unit flagged "Requirement Calculation" (or
+          has more than one), so its Unit column above reads "—" / used a deterministic-but-
+          ambiguous pick. Neither ever blocks Calculate/Save. */}
       {mappingWarnings.length > 0 && (
         <div className="space-y-1 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
           <p className="font-medium">Requirement warning{mappingWarnings.length > 1 ? "s" : ""} — verify before relying on these totals:</p>
@@ -952,15 +982,15 @@ export default function FabricYarnRequirementsPage() {
         </div>
       )}
 
-      {/* BOM source — which BOM Calculate/Save use: the Style Card's live BOM plus this Work
-          Order's explicit overrides (the Effective BOM). Every override is listed so nothing that
-          changes the result differs from the Style Card without the user seeing it. */}
+      {/* BOM source — which BOM Calculate/Save use: this Work Order's own saved BOM (independent of
+          the Style Card after its initial transfer). Every difference from the Style Card's current
+          BOM is listed for information; Style Card changes apply only via Reset/Transfer. */}
       {workOrderId && bomSource && bomSource.source !== "none" && (
         bomSource.source === "effective" && !bomSource.inSync ? (
           <div className="space-y-1 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
             <div className="flex items-start gap-2">
               <p className="font-medium">
-                Calculate uses Style Card {bomSource.styleNumber}&apos;s current {bomSource.lineType} BOM with {bomSource.differences.length} Work Order override{bomSource.differences.length === 1 ? "" : "s"}:
+                Calculate uses this Work Order&apos;s own {bomSource.lineType} BOM, which differs from Style Card {bomSource.styleNumber}&apos;s current BOM in {bomSource.differences.length} place{bomSource.differences.length === 1 ? "" : "s"} (Style Card changes are not applied unless you Reset/Transfer):
               </p>
               <Button size="sm" variant="outline" className="ml-auto h-6 shrink-0 text-[11px]" disabled={mutationBlocked || refreshingBom} title={mutationBlocked ? "Locked — Unlock first" : undefined} onClick={() => setRefreshBomDialogOpen(true)}>
                 Reset to Style Card
@@ -972,7 +1002,9 @@ export default function FabricYarnRequirementsPage() {
           <p className="text-[11px] text-muted-foreground">
             BOM used by Calculate: {bomSource.source === "work-order"
               ? `this Work Order's own ${bomSource.lineType} BOM (no Style Card linked)`
-              : `Style Card ${bomSource.styleNumber ?? ""} ${bomSource.lineType} BOM (live${bomSource.source === "effective" ? ", no Work Order overrides" : ""})`}
+              : bomSource.source === "effective"
+                ? `this Work Order's own ${bomSource.lineType} BOM (same as Style Card ${bomSource.styleNumber ?? ""})`
+                : `Style Card ${bomSource.styleNumber ?? ""} ${bomSource.lineType} BOM (this Work Order has no ${bomSource.lineType} BOM of its own yet)`}
           </p>
         )
       )}
@@ -1196,6 +1228,11 @@ export default function FabricYarnRequirementsPage() {
             <AlertDialogDescription>
               Are you sure you want to delete this requirement
               {pendingDeleteRow?.inventoryCode ? <> ({pendingDeleteRow.inventoryCode}{pendingDeleteRow.inventoryName ? ` — ${pendingDeleteRow.inventoryName}` : ""})</> : null}?
+              {(pendingDeleteRow?.sharedLineCount ?? 0) > 1 && (
+                <span className="mt-2 block" data-testid="shared-record-warning">
+                  This saved requirement record is shared by {pendingDeleteRow!.sharedLineCount} lines. Deleting it removes the saved record for all {pendingDeleteRow!.sharedLineCount} linked lines.
+                </span>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

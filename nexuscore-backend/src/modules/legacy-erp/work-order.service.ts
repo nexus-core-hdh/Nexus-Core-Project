@@ -432,10 +432,54 @@ export class WorkOrderService {
   // style-extras.service.ts's own upsertBomLines already uses for StyleBomLine.
   async listItems(workOrderId: number) {
     await this.assertOwned(workOrderId);
+    // Each Style row's own linked Style Card (staged migration 20261127000000_work_order_item_style_card);
+    // `styleCardId` is only present on the rows once that column exists.
+    const linkCol = (await this.hasItemStyleCardColumn()) ? Prisma.sql`, "StyleCardId" as "styleCardId"` : Prisma.empty;
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT ${ITEM_SELECT} FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId} AND "IsDeleted" = 0 ORDER BY "ItemOrderNo", "RecId"
+      SELECT ${ITEM_SELECT}${linkCol} FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId} AND "IsDeleted" = 0 ORDER BY "ItemOrderNo", "RecId"
     `);
     return sanitizeRawRow(rows);
+  }
+
+  // MA_WorkOrderItem."StyleCardId" — added by a STAGED migration, so it may not exist yet. Checked live
+  // (not the cached column-type map) so applying the migration takes effect without a restart; a found
+  // column is remembered.
+  private itemStyleCardColumn = false;
+  async hasItemStyleCardColumn(): Promise<boolean> {
+    if (this.itemStyleCardColumn) return true;
+    const rows = await this.prisma.$queryRaw<any[]>`
+      SELECT 1 FROM information_schema.columns WHERE table_name = 'MA_WorkOrderItem' AND column_name = 'StyleCardId' AND table_schema = current_schema()`;
+    this.itemStyleCardColumn = rows.length > 0;
+    return this.itemStyleCardColumn;
+  }
+
+  /**
+   * Each Style row's Style Card link, validated BEFORE anything is written: every id must be one of the
+   * caller's company's Style Cards. Without the column (migration not applied yet) row 1's link still
+   * lives on the Work Order header, but a link on a later row cannot be stored — refused with a clear
+   * message rather than silently dropped (the row would come back unlinked on reopen).
+   */
+  private async itemStyleCardIds(lines: any[]): Promise<{ column: boolean; ids: (string | null)[] }> {
+    const ids = (lines || []).map((l) => (l?.styleCardId != null && String(l.styleCardId).trim() !== '' ? String(l.styleCardId).trim() : null));
+    const distinct = [...new Set(ids.filter((v): v is string => !!v))];
+    if (distinct.length) {
+      const ctx = await currentLegacyCompany(this.prisma);
+      const ok = await this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT s.id FROM "StyleCard" s JOIN "Branch" b ON b.id = s."branchId" WHERE s.id IN (${Prisma.join(distinct)}) AND b."companyId" = ${ctx.companyId}`;
+      const found = new Set(ok.map((r) => r.id));
+      const bad = ids.findIndex((v) => v && !found.has(v));
+      if (bad >= 0) throw new BadRequestException(`Style row ${bad + 1}: the Style Card is not one of your company's Style Cards`);
+    }
+    const column = await this.hasItemStyleCardColumn();
+    if (!column) {
+      const later = ids.findIndex((v, i) => i > 0 && !!v);
+      if (later >= 0) {
+        throw new BadRequestException(
+          `Style row ${later + 1} can't be linked to its Style Card yet: the database update "20261127000000_work_order_item_style_card" ` +
+          `(one Style Card column per Style row) has not been applied. Only the first Style row's Style Card can be saved until then.`);
+      }
+    }
+    return { column, ids };
   }
 
   // Bulk "replace the whole line set" save — audited as ONE UPDATE event per call (not per row),
@@ -445,16 +489,19 @@ export class WorkOrderService {
     const header = await this.get(workOrderId);
     const inventoryIds = (lines || []).map((l) => l?.inventoryId).filter((v) => v != null).map(Number);
     if (inventoryIds.length) await assertSameCompany(this.prisma, await currentLegacyCompany(this.prisma), 'IM_Item', inventoryIds, 'Item', { badRequest: true });
+    const styleLinks = await this.itemStyleCardIds(lines || []);
     const before = currentUserId && companyId ? await this.listItems(workOrderId) : null;
     const toDb = await this.itemToDb();
     await this.prisma.$executeRaw`UPDATE "MA_WorkOrderItem" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "WorkOrderId" = ${workOrderId} AND "IsDeleted" = 0`;
     for (const [i, line] of (lines || []).entries()) {
       const effective = { ...line, itemOrderNo: line.itemOrderNo ?? i + 1 };
       assertAllNonNegative({ 'Unit Price': effective.unitPrice, 'Forex Unit Price': effective.forexUnitPrice, 'Packaging': effective.packageQuantity });
-      const cols = ITEM_COLUMNS.filter((c) => toDb(c, effective[camel(c)]) !== undefined);
+      const cols: string[] = ITEM_COLUMNS.filter((c) => toDb(c, effective[camel(c)]) !== undefined);
       if (!cols.length) continue;
-      const colList = Prisma.raw(['"WorkOrderId"', ...cols.map((c) => `"${c}"`), '"InsertedAt"', '"InsertedBy"', '"IsDeleted"', '"UUID"'].join(', '));
       const values = cols.map((c) => toDb(c, effective[camel(c)]));
+      // The row's own Style Card link (validated above) — written only once its column exists.
+      if (styleLinks.column && styleLinks.ids[i]) { cols.push('StyleCardId'); values.push(styleLinks.ids[i]); }
+      const colList = Prisma.raw(['"WorkOrderId"', ...cols.map((c) => `"${c}"`), '"InsertedAt"', '"InsertedBy"', '"IsDeleted"', '"UUID"'].join(', '));
       await this.prisma.$executeRaw(Prisma.sql`
         INSERT INTO "MA_WorkOrderItem" (${colList}) VALUES (${workOrderId}, ${Prisma.join(values)}, now(), ${userId}, 0, gen_random_uuid())
       `);
@@ -565,6 +612,31 @@ export class WorkOrderService {
     return (await this.resolveEffectiveBom(workOrderId, lineType)).lines;
   }
 
+  // Has this Work Order's BOM of `lineType` been INITIALIZED (an MA_Recipe header exists)? The header
+  // is created by the first write that carries lines (a Transfer from Style Card, a BOM-tab Save
+  // with lines) and kept when every line is later removed. So:
+  //  - header + lines      → the Work Order's own BOM (authoritative);
+  //  - header, no lines    → intentionally EMPTY (still authoritative — never refilled from the Style Card);
+  //  - no header           → UNINITIALIZED: only reads may show the Style Card BOM as a preview;
+  //                          nothing writes it unless the user runs Transfer from Style Card.
+  async isBomInitialized(workOrderId: number, lineType: BomLineType): Promise<boolean> {
+    return (await this.findRecipeHeader(workOrderId, lineType)) != null;
+  }
+
+  // READ ONLY — per BOM type: initialized? and how many saved lines (see isBomInitialized).
+  async getBomStatus(workOrderId: number) {
+    await this.assertOwned(workOrderId);
+    const out: Record<string, { initialized: boolean; lines: number }> = {};
+    for (const lt of BOM_LINE_TYPES) {
+      const recipeId = await this.findRecipeHeader(workOrderId, lt);
+      const n = recipeId
+        ? Number((await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int AS n FROM "MA_RecipeItem" WHERE "RecipeId" = ${recipeId} AND "IsDeleted" = 0`))[0]?.n ?? 0)
+        : 0;
+      out[lt] = { initialized: recipeId != null, lines: n };
+    }
+    return out;
+  }
+
   // The rows physically stored in MA_RecipeItem, with no Style Card inheritance applied.
   async listStoredBom(workOrderId: number, lineType: BomLineType) {
     await this.assertOwned(workOrderId);
@@ -572,6 +644,24 @@ export class WorkOrderService {
     if (!recipeId) return [];
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT ${RECIPE_ITEM_SELECT} FROM "MA_RecipeItem" WHERE "RecipeId" = ${recipeId} AND "IsDeleted" = 0 ORDER BY "RecId"
+    `);
+    return sanitizeRawRow(rows);
+  }
+
+  // READ ONLY. Every (material, Material Color) of this Work Order's BOM type that has EVER been saved
+  // with a Production Color (Variant2) — over every saved generation: upsertBom soft-deletes the
+  // previous rows (IsDeleted = 1) on each write, so that history is all here. A line that is blank
+  // NOW but appears here was cleared by a user; one that never appears was simply never mapped.
+  // The Work Order screen's automatic Style-Card mapping uses this to fill only never-mapped
+  // colours, so a user's Clear is never undone (explicit Work Order values > Style Card defaults).
+  async listBomMappingHistory(workOrderId: number, lineType: BomLineType) {
+    await this.assertOwned(workOrderId);
+    const recipeId = await this.findRecipeHeader(workOrderId, lineType);
+    if (!recipeId) return [];
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT DISTINCT "InventoryId" as "inventoryId", "Variant1" as "variant1", "ColorCardId" as "colorCardId"
+      FROM "MA_RecipeItem"
+      WHERE "RecipeId" = ${recipeId} AND COALESCE(TRIM("Variant2"), '') <> '' AND "ColorCardId" IS NOT NULL
     `);
     return sanitizeRawRow(rows);
   }
@@ -631,73 +721,57 @@ export class WorkOrderService {
     `);
   }
 
-  // Effective BOM = linked Style Card's current BOM + this Work Order's explicit overrides.
-  // Decided per material (bomMaterialKey) and per field (BOM_INHERITED_FIELDS), for every lineType:
-  //  - a stored line whose field still equals its baseline takes the Style Card's current value;
-  //    a field that differs is an override and keeps the Work Order's value;
-  //  - a material only on the Work Order (not in its baseline) is a Work Order addition, kept as is;
-  //  - a material in the baseline but no longer stored was removed on the Work Order — stays out;
-  //  - a material added to the Style Card since the baseline is included;
-  //  - a material since removed from the Style Card drops out unless the Work Order overrode it.
-  // Line structure (how many lines, Production Color mapping, Marker fields) stays the Work
-  // Order's own. No Style Card linked, or none stored: the stored lines are returned unchanged.
+  // The Work Order's BOM of one lineType — what every screen and calculation reads. Business rule
+  // (approved 2026-11-22): the Style Card BOM is copied into a Work Order only by creating it /
+  // "Transfer from Style Card" (an explicit action); after that the Work Order's OWN saved BOM is
+  // authoritative and independent. So `lines` are EXACTLY the stored lines — no Style Card value is
+  // merged in, no Style Card material is added, no Work Order line is dropped because the Style
+  // Card changed (before, untouched fields followed the Style Card live and the next normal Save
+  // persisted them).
+  // The linked Style Card's CURRENT BOM is only compared, for information (Requirements' BOM
+  // source notice) and for "Use Fix Quantity" (Requirements take that line's Style Card quantity —
+  // never written to the BOM): per line, `styleCardValues` and the fields that differ
+  // (`overriddenFields`), matched per material (bomMaterialKey) by occurrence; `removedOnWorkOrder`
+  // = Style Card materials this Work Order does not have. No Style Card linked, or nothing stored:
+  // the stored lines as they are.
   async resolveEffectiveBom(workOrderId: number, lineType: BomLineType) {
     const stored = await this.listStoredBom(workOrderId, lineType);
     const styleCardId = stored.length ? await this.styleCardIdOf(workOrderId) : null;
     const none = { lines: stored as any[], styleCardId, hasOwnLines: stored.length > 0, removedOnWorkOrder: [] as any[], removedFromStyleCard: [] as any[] };
     if (!styleCardId) return none;
-    const [baseline, style] = await Promise.all([
-      this.readBomBaseline(workOrderId, lineType, styleCardId, stored),
-      this.styleLinesAsRecipe(styleCardId, lineType),
-    ]);
-    if (!baseline) return none;
-    const baseByKey = groupByMaterial(baseline);
+    const style = await this.styleLinesAsRecipe(styleCardId, lineType);
     const styleByKey = groupByMaterial(style);
     const occurrence = new Map<string, number>();
     const lines: any[] = [];
-    const removedFromStyleCard: any[] = [];
     for (const own of stored) {
       const key = bomMaterialKey(own);
       const i = occurrence.get(key) ?? 0;
       occurrence.set(key, i + 1);
-      const baseLines = baseByKey.get(key);
-      if (!baseLines?.length) { lines.push({ ...own, bomSource: 'work-order', overriddenFields: [] }); continue; }
+      const styleLines = styleByKey.get(key);
+      // Not (or no longer) on the Style Card: the Work Order's own line, kept as it is.
+      if (!styleLines?.length) { lines.push({ ...own, bomSource: 'work-order', overriddenFields: [] }); continue; }
       // Extra lines the Work Order split a material into (e.g. one per Production Color) compare
-      // against that material's last baseline/Style line.
-      const base = baseLines[Math.min(i, baseLines.length - 1)];
+      // against that material's last Style line.
+      const current = styleLines[Math.min(i, styleLines.length - 1)];
       const changed = BOM_INHERITED_FIELDS.filter((f) =>
-        !(BOM_OPTIONAL_FLAG_FIELDS.has(f) && own[f] == null) && !sameBomValue(f, own[f], base[f]));
+        !(BOM_OPTIONAL_FLAG_FIELDS.has(f) && own[f] == null) && !sameBomValue(f, own[f], current[f]));
       const overriddenFields = BOM_INHERITED_FIELDS.filter((f) =>
         changed.includes(f) || ((BOM_CONSUMPTION_FIELDS as readonly string[]).includes(f) && BOM_CONSUMPTION_FIELDS.some((c) => changed.includes(c))));
-      const styleLines = styleByKey.get(key);
-      if (!styleLines?.length) {
-        if (overriddenFields.length) lines.push({ ...own, bomSource: 'work-order', overriddenFields });
-        else removedFromStyleCard.push(own);
-        continue;
-      }
-      const current = styleLines[Math.min(i, styleLines.length - 1)];
-      const merged: any = { ...own };
       const styleCardValues: Record<string, any> = {};
-      for (const f of BOM_INHERITED_FIELDS) {
-        styleCardValues[f] = current[f] ?? null;
-        if (!overriddenFields.includes(f)) merged[f] = current[f] ?? null;
-      }
-      lines.push({ ...merged, bomSource: 'style-card', overriddenFields, styleCardValues });
+      for (const f of BOM_INHERITED_FIELDS) styleCardValues[f] = current[f] ?? null;
+      lines.push({ ...own, bomSource: 'style-card', overriddenFields, styleCardValues });
     }
     const storedKeys = new Set(stored.map(bomMaterialKey));
-    const added = style.filter((l) => !baseByKey.has(bomMaterialKey(l)) && !storedKeys.has(bomMaterialKey(l)));
-    if (added.length) {
-      const productionColors = await this.resolveProductionColors(workOrderId);
-      for (const l of this.assignProductionColorCycle(added.map((l) => ({ ...l })), productionColors)) {
-        lines.push({ ...l, bomSource: 'style-card', overriddenFields: [], newOnStyleCard: true });
-      }
-    }
-    const removedOnWorkOrder = style.filter((l) => baseByKey.has(bomMaterialKey(l)) && !storedKeys.has(bomMaterialKey(l)));
-    return { lines, styleCardId, hasOwnLines: true, removedOnWorkOrder, removedFromStyleCard };
+    const removedOnWorkOrder = style.filter((l) => !storedKeys.has(bomMaterialKey(l)));
+    return { lines, styleCardId, hasOwnLines: true, removedOnWorkOrder, removedFromStyleCard: [] as any[] };
   }
 
   async upsertBom(workOrderId: number, lineType: BomLineType, lines: any[], userId: number, currentUserId?: string, companyId?: string) {
     const header = await this.get(workOrderId);
+    // Writing NO lines to a type that was never initialized changes nothing: it must not create the
+    // header and so turn "never initialized" into "intentionally empty" (the BOM tab saves all four
+    // types, including ones the user never touched). Emptying an INITIALIZED type still writes.
+    if (!(lines || []).length && !(await this.isBomInitialized(workOrderId, lineType))) return [];
     const before = currentUserId && companyId ? await this.listStoredBom(workOrderId, lineType) : null;
     const recipeId = await this.getOrCreateRecipeHeader(workOrderId, lineType, userId);
     const toDb = await this.recipeItemToDb();
@@ -782,16 +856,7 @@ export class WorkOrderService {
   private static readonly COLOR_SIZE_SEP = '‖';
 
   // This Work Order's own real, saved Production Colors (Manufacturing Quantities), in the order
-  // each first appears — never invented, never a Style Card colorway. Used to CYCLE a multi-color
-  // Style BOM material's own colors across those rows both at transfer time (see
-  // assignProductionColorCycle below) AND, not private, by
-  // fabric-yarn-requirements.service.ts's own getStyleCardBomLinesAsWorkOrderShape() — the exact
-  // same formula work-orders/page.tsx's own loadBomMaterialGroups already uses for its C/S Details
-  // material-column DISPLAY cycling, reused (never re-implemented a second time) so the LIVE
-  // Requirements preview (before any Style Card line has actually been promoted/saved into the
-  // Work Order's own BOM) resolves each line to the exact same Production Color scope the real,
-  // persisted line would carry the moment a user edits/transfers it — see that method's own
-  // comment for the full reasoning.
+  // each first appears — never invented, never a Style Card colorway.
   async resolveProductionColors(workOrderId: number): Promise<string[]> {
     const items = await this.listItems(workOrderId);
     const primaryItemId = items[0]?.id;
@@ -807,41 +872,10 @@ export class WorkOrderService {
     return colors;
   }
 
-  // A Style BOM material that was given several Material Colors (bom-tab.tsx's own multi-select —
-  // saved as several sibling StyleBomLine rows sharing the same Variant-1/material identity, one
-  // per color) has, until now, transferred into the Work Order with every one of those lines'
-  // own Variant-2 left null — meaning Requirements calculation had no way to attribute each
-  // color-specific line to its own Production Color, and fell back to the WHOLE Work Order's
-  // total for all of them (the existing, correct "no Variant-2 = applies to every color" rule —
-  // just triggered here by missing data, not a real "common material"). Fixes that at the moment
-  // of transfer: within each material (grouped the same way loadBomMaterialGroups groups C/S
-  // Details' own material columns — Variant-1 text, or the linked Fabric/Trim Card id when
-  // Variant-1 is blank), a material with MORE THAN ONE distinct Material Color gets each of its
-  // own lines' Variant-2 cycled across this Work Order's real Production Colors by position
-  // (Nth distinct color -> Nth Production Color, wrapping if there are more colors than rows) —
-  // the identical rule already used for display-only cycling, now actually persisted. A material
-  // with only one color (or none) is untouched — it stays a genuine "common" line applying to
-  // every color, exactly as before. Not private — see resolveProductionColors' own comment on the
-  // other reuse site (fabric-yarn-requirements.service.ts's live Style-Card-fallback preview).
-  assignProductionColorCycle(lines: any[], productionColors: string[]): any[] {
-    if (!productionColors.length) return lines;
-    const byMaterial = new Map<string, any[]>();
-    for (const l of lines) {
-      const v1 = String(l.variant1 || '').trim();
-      const key = v1 ? `variant:${v1.toLowerCase()}` : `card:${l.inventoryId ?? 'none'}`;
-      (byMaterial.get(key) ?? byMaterial.set(key, []).get(key)!).push(l);
-    }
-    for (const groupLines of byMaterial.values()) {
-      const distinctColorCount = new Set(groupLines.map((l) => l.colorCardId).filter(Boolean)).size;
-      if (distinctColorCount <= 1) continue; // genuine common material — leave Variant-2 as-is (null)
-      groupLines.forEach((l, idx) => { l.variant2 = productionColors[idx % productionColors.length]; });
-    }
-    return lines;
-  }
-
   // "Transfer from Style Card" — READ ONLY. Returns the Style Card's BOM already mapped into this
-  // Work Order's own MA_RecipeItem line shape (the same styleLineToRecipeLine field mapping and
-  // Production Color cycling the transfer has always applied), keyed by lineType, and writes
+  // Work Order's own MA_RecipeItem line shape (the same styleLineToRecipeLine field mapping the
+  // transfer has always applied — one Work Order line per Style line, in sortOrder, Variant-2
+  // blank: a Production Color mapping is only ever set explicitly), keyed by lineType, and writes
   // NOTHING. The Work Order screen loads these lines into its BOM grid as an unsaved edit; they are
   // persisted only by the Work Order's own Save (BomTab's save → upsertBom), exactly like any other
   // BOM change — so closing without Save leaves the saved BOM untouched. `lineType` narrows the
@@ -851,16 +885,10 @@ export class WorkOrderService {
     if (lineType && !BOM_LINE_TYPES.includes(lineType)) throw new BadRequestException(`Unknown BOM line type "${lineType}"`);
     await this.get(workOrderId);
     const lineTypes = lineType ? [lineType] : [...BOM_LINE_TYPES];
-    const [styleLines, productionColors] = await Promise.all([
-      this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType: { in: lineTypes } }, orderBy: { sortOrder: 'asc' } }),
-      this.resolveProductionColors(workOrderId),
-    ]);
+    const styleLines = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType: { in: lineTypes } }, orderBy: { sortOrder: 'asc' } });
     const lines: Record<string, any[]> = {};
     for (const lt of lineTypes) {
-      lines[lt] = this.assignProductionColorCycle(
-        styleLines.filter((l) => l.lineType === lt).map((l) => this.styleLineToRecipeLine(l)),
-        productionColors,
-      );
+      lines[lt] = styleLines.filter((l) => l.lineType === lt).map((l) => this.styleLineToRecipeLine(l));
     }
     return { styleCardId, lineTypes, lines };
   }
@@ -878,14 +906,10 @@ export class WorkOrderService {
   // position.
   async transferBomFromStyleCardForType(workOrderId: number, styleCardId: string, lineType: BomLineType, userId: number) {
     await this.get(workOrderId);
-    const [styleLines, productionColors] = await Promise.all([
-      this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } }),
-      this.resolveProductionColors(workOrderId),
-    ]);
-    // assignProductionColorCycle only ever mutates each line's own `variant2` in place — array
-    // order (and therefore position, which the caller's own implicit-promotion matching depends
-    // on) is completely unchanged.
-    const lines = this.assignProductionColorCycle(styleLines.map((l) => this.styleLineToRecipeLine(l)), productionColors);
+    const styleLines = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } });
+    // One line per Style line, in the same order (the caller's implicit-promotion matching depends
+    // on position), Variant-2 blank — no Production Color is ever assigned here.
+    const lines = styleLines.map((l) => this.styleLineToRecipeLine(l));
     return this.upsertBom(workOrderId, lineType, lines, userId);
   }
 }

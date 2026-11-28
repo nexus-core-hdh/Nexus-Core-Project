@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { ScrollableTabsList } from "@/components/shared/scrollable-tabs-list";
@@ -19,7 +20,7 @@ import { legacyErpApi, approvalConfigApi } from "@/lib/nexuscore-api";
 import { currentAccountLabel } from "@/lib/legacy-erp/saved-line-refs";
 import { useDraftForm } from "@/hooks/legacy-erp/use-draft-form";
 import { toast } from "sonner";
-import { Search, Save, FilePlus2, ShoppingCart, Lock, Trash2, Plus, BadgeCheck, XCircle, ShieldAlert } from "lucide-react";
+import { Search, Save, FilePlus2, ShoppingCart, Lock, Trash2, Plus, BadgeCheck, XCircle, ShieldAlert, RotateCcw } from "lucide-react";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { useWorkspaceRecordId } from "@/hooks/use-workspace-record-id";
 import { useWorkspaceDirty } from "@/hooks/use-workspace-dirty";
@@ -103,7 +104,7 @@ export default function PurchaseOrderPage() {
   const [searching, setSearching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mode, setMode] = useState<"view" | "edit" | "create">(initialMode);
-  const readOnly = mode === "view";
+  const viewOnly = mode === "view";
   const [activeTab, setActiveTab] = useState("General");
 
   const lastSavedRef = useRef<Record<string, any>>(emptyForm);
@@ -135,6 +136,12 @@ export default function PurchaseOrderPage() {
   const [approving, setApproving] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectRemarks, setRejectRemarks] = useState("");
+  // Approval lock (purchase-order.service.ts assertEditable — enforced there for every write): a
+  // Pending Approval or Approved order is read-only and can't be deleted; only Draft (incl. after
+  // Unapprove) and Rejected orders are edited and resubmitted by Save. An order that never entered
+  // approval has no status, so nothing changes while approval isn't configured.
+  const approvalLocked = !!poId && (approvalStatus?.status === "pending_approval" || approvalStatus?.status === "approved");
+  const readOnly = viewOnly || approvalLocked;
 
   useEffect(() => {
     approvalConfigApi.list()
@@ -169,6 +176,23 @@ export default function PurchaseOrderPage() {
       await refreshApprovalStatus(poId);
     } catch (e: any) {
       toast.error(e.message || "Approval failed");
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  // Approved -> Draft: reopens the order for correction; the next Save resubmits it. The server
+  // checks the approval:approve permission and that the order is still approved.
+  const runUnapprovePo = async () => {
+    if (!poId) return;
+    setApproving(true);
+    try {
+      const r: any = await legacyErpApi.purchaseOrders.unapprove(poId);
+      setForm((p) => ({ ...p, isApproved: r.isApproved }));
+      toast.success("Unapproved — the order can be edited and resubmitted");
+      await refreshApprovalStatus(poId);
+    } catch (e: any) {
+      toast.error(e.message || "Unapprove failed");
     } finally {
       setApproving(false);
     }
@@ -377,9 +401,10 @@ export default function PurchaseOrderPage() {
     approvalRequired, approvalStatus, approving,
     onApprove: runApprovePo,
     onReject: () => { setRejectRemarks(""); setRejectOpen(true); },
+    onUnapprove: approvalStatus?.status === "approved" ? runUnapprovePo : undefined,
     relatedReceipts,
     onOpenRelatedReceipt: openRelatedReceipt,
-    onDelete: poId ? () => setDeleteConfirmOpen(true) : undefined,
+    onDelete: poId && !approvalLocked ? () => setDeleteConfirmOpen(true) : undefined,
   });
   useUniversalActionShortcuts(universalActions);
 
@@ -409,7 +434,9 @@ export default function PurchaseOrderPage() {
               <p className="text-xs text-muted-foreground">Purchase Order</p>
               {/* Do not show approval controls when Approval Required = No — nothing else about
                   this screen's identity block changes in that case. */}
-              {poId && approvalRequired && (
+              {/* Also shown for an order that already has an approval status (e.g. approved while
+                  approval was on), so its lock is never unexplained. */}
+              {poId && (approvalRequired || !!approvalStatus) && (
                 <Badge
                   variant={approvalStatus?.status === "approved" ? "default" : approvalStatus?.status === "rejected" ? "destructive" : "secondary"}
                   className="h-5 text-[11px] font-normal"
@@ -422,8 +449,9 @@ export default function PurchaseOrderPage() {
                 </Badge>
               )}
               {readOnly && (
-                <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal">
-                  <Lock className="h-2.5 w-2.5" />View Only
+                <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal" data-testid="po-lock-badge"
+                  title={viewOnly ? undefined : approvalStatus?.status === "approved" ? "Approved orders are locked — Unapprove to edit." : "Locked until the order is approved or rejected."}>
+                  <Lock className="h-2.5 w-2.5" />{viewOnly ? "View Only" : "Locked"}
                 </Badge>
               )}
             </div>
@@ -449,6 +477,7 @@ export default function PurchaseOrderPage() {
             </InputGroupAddon>
           </InputGroup>
           <div className="hidden h-6 w-px bg-border sm:block" />
+          <ListButton href={"/legacy-erp/purchase-orders-list"} />
           <Button variant="outline" size="sm" onClick={newRecord}><FilePlus2 className="h-3.5 w-3.5 mr-2" />New</Button>
           {!readOnly && <Button size="sm" onClick={save} disabled={saving}><Save className="h-3.5 w-3.5 mr-2" />{saving ? "Saving..." : "Save"}</Button>}
           {/* Backend (approval:approve/reject permission + pending-state + self-approval check)
@@ -462,6 +491,16 @@ export default function PurchaseOrderPage() {
               </Button>
               <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => { setRejectRemarks(""); setRejectOpen(true); }} disabled={approving}>
                 <XCircle className="h-3.5 w-3.5 mr-2" />Reject
+              </Button>
+            </>
+          )}
+          {/* Approved -> Draft, same permission as Approve (server-checked; an unauthorized click
+              just surfaces a toast, like Approve / Reject). */}
+          {poId && approvalStatus?.status === "approved" && (
+            <>
+              <div className="hidden h-6 w-px bg-border sm:block" />
+              <Button variant="outline" size="sm" onClick={runUnapprovePo} disabled={approving} data-testid="po-unapprove">
+                <RotateCcw className="h-3.5 w-3.5 mr-2" />Unapprove
               </Button>
             </>
           )}

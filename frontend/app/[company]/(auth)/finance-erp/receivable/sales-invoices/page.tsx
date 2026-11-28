@@ -14,6 +14,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
@@ -85,7 +86,7 @@ export default function SalesInvoiceFormPage() {
 
   return (
     <div className="mx-auto max-w-[1300px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={FileSpreadsheet} title={isEdit ? `Sales Invoice ${doc.invoiceNumber ?? ""}` : "New Sales Invoice"} subtitle="Bill the customer for delivered goods" />
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={FileSpreadsheet} title={isEdit ? `Sales Invoice ${doc.invoiceNumber ?? ""}` : "New Sales Invoice"} subtitle="Bill the customer for delivered goods" />
 
       <Tabs defaultValue="edit">
         <TabsList>
@@ -108,7 +109,7 @@ export default function SalesInvoiceFormPage() {
             <div className="space-y-2 sm:col-span-2"><FieldLabel>Shipping Address</FieldLabel><Textarea value={doc.shippingAddress} onChange={(e) => set("shippingAddress", e.target.value)} rows={2} /></div>
           </div>
 
-          <LineItemsTable
+          <LineItemsTable boundedScroll
             columns={columns}
             rows={doc.items}
             onAddRow={() => set("items", [...doc.items, emptyLine()])}

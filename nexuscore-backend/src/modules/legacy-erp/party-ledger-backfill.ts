@@ -106,7 +106,7 @@ export async function planPartyLedgerBackfill(prisma: PrismaService, companyId: 
  * a no-op. Refuses when the subledger isn't installed.
  */
 export async function applyPartyLedgerBackfill(prisma: PrismaService, companyId: number, confirmVoucherNos: string[], userId: number | null = null) {
-  if (!(await accountingSchemaReady(prisma))) throw new Error('The accounting subledger is not installed in this database — apply the staged migration first.');
+  if (!(await accountingSchemaReady(prisma))) throw new Error('The accounting subledger is not installed in this database — apply migration 20261116000000_accounting_subledger first.');
   const plan = await planPartyLedgerBackfill(prisma, companyId);
   const wanted = new Set(confirmVoucherNos.map((s) => s.trim()).filter(Boolean));
   const applied: string[] = [];

@@ -234,9 +234,10 @@ test('Fabric Cumulative Report: fabric rows per Work Order, material colors kept
   const a = await workOrder(`W/O-${RUN}-FAB-A`, 100);
   const b = await workOrder(`W/O-${RUN}-FAB-B`, 200);
   const c = await workOrder(`W/O-${RUN}-FAB-C`, 40);
-  // Material Color on each Work Order's fabric BOM line: A and C red, B blue.
+  // Material Color on each Work Order's fabric BOM line: A and C red, B blue — each explicitly mapped
+  // to the Work Order's one Production Color (OXFORD TAN). A coloured line is only charged when mapped.
   for (const [wo, cc] of [[a, red], [b, blue], [c, red]] as const) {
-    await prisma.$executeRaw`UPDATE "MA_RecipeItem" SET "ColorCardId" = ${cc} WHERE "RecipeId" IN (SELECT "RecId" FROM "MA_Recipe" WHERE "WorkOrderId" = ${wo.woId})`;
+    await prisma.$executeRaw`UPDATE "MA_RecipeItem" SET "ColorCardId" = ${cc}, "Variant2" = 'OXFORD TAN' WHERE "RecipeId" IN (SELECT "RecId" FROM "MA_Recipe" WHERE "WorkOrderId" = ${wo.woId})`;
   }
   await purchaseOrder(a.woId, fabric, 60, `Knitter ${RUN}`);
   await receipt(2, a.itemId, fabric, 50);
@@ -245,11 +246,10 @@ test('Fabric Cumulative Report: fabric rows per Work Order, material colors kept
   const r = await runMaterial('Fabric Cumulative Report', [a.woId, b.woId, c.woId]);
   const lines = (r.sections as any[]).filter((s) => s.key.startsWith('section.yarnLines#'));
   assert.deepEqual(lines[0].columns.map((col: any) => col.label), ['Fabric Code', 'Fabric Name', 'Process', 'Variant-1', 'Production Color', 'Material Color', 'Requirement', 'Unit', 'Purchase Current Account', 'Pur.Order', 'Received', 'Out.Qty.']);
-  // Fabric requirement = 0.5 × (1 + 10%) per piece: C 40 → 22, B 200 → 110, A 100 → 55. A line with a
-  // Material Color is mapped by that color; RED / BLUE match no Production Color here, so the ERP applies
-  // the whole order quantity and leaves Production Color empty — printed as the Requirements screen has it.
+  // Fabric requirement = 0.5 × (1 + 10%) per piece: C 40 → 22, B 200 → 110, A 100 → 55 — each line
+  // mapped to OXFORD TAN, every piece of which is that colour — printed as the Requirements screen has it.
   assert.deepEqual(lines.map((s: any) => s.rows.map((x: any) => [x.requirement, x.materialColor, x.productionColor])), [
-    [[22, `RED ${RUN}`, null]], [[110, `BLUE ${RUN}`, null]], [[55, `RED ${RUN}`, null]],
+    [[22, `RED ${RUN}`, 'OXFORD TAN']], [[110, `BLUE ${RUN}`, 'OXFORD TAN']], [[55, `RED ${RUN}`, 'OXFORD TAN']],
   ]);
   const rowA = lines[2].rows[0];
   assert.deepEqual([rowA.purchaseAccount, rowA.purchaseOrdered, rowA.received, rowA.outQty], [`Knitter ${RUN}`, 60, 50, 0]);

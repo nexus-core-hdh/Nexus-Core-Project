@@ -29,7 +29,27 @@ export class InventoryReceiptGatePassService {
     private readonly receipts: InventoryReceiptService,
   ) {}
 
+  /** Inward Gate Pass: one inward receipt (DIRECTION_CLASS 'IN'). */
   async build(receiptId: number, companyId?: string | null) {
+    return this.load(receiptId, companyId, 'IN');
+  }
+
+  /**
+   * Outward Gate Pass (reports/outward-gate-pass.report.ts): one receipt of goods LEAVING the company —
+   * DIRECTION_CLASS 'OUT' (Purchase Return, Outside Process Sent, Outside Process Return, Manufacture
+   * Send). Same receipt, same fields and lines as the inward pass; the party (Current Account) is who
+   * the goods go to. Ware House = the receipt's OutWarehouseId when stored (legacy rows), else the
+   * screen's "Warehouse" (InWarehouseId — the one warehouse field the receipt screen saves for every type).
+   */
+  async buildOutward(receiptId: number, companyId?: string | null) {
+    const d = await this.load(receiptId, companyId, 'OUT');
+    const { supplier, supplierCode, partyOgp, ...rest } = d.header;
+    return { ...d, header: { ...rest, party: supplier, partyCode: supplierCode, documentNo: partyOgp } };
+  }
+
+  private async load(receiptId: number, companyId: string | null | undefined, direction: 'IN' | 'OUT') {
+    // The warehouse the goods leave from (outward) / arrive at (inward).
+    const warehouseId = direction === 'OUT' ? Prisma.sql`COALESCE(r."OutWarehouseId", r."InWarehouseId")` : Prisma.sql`r."InWarehouseId"`;
     const headerRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT r."RecId" as id, r."ReceiptNo" as "receiptNo", r."ReceiptType" as "receiptType", r."ReceiptDate" as "receiptDate",
         r."ShipmentDate" as "shipmentDate", r."DocumentNo" as "documentNo", r."DriverName" as "driverName", r."PlateNumber" as "plateNumber",
@@ -37,15 +57,17 @@ export class InventoryReceiptGatePassService {
         w."WarehouseCode" as "warehouseCode", w."WarehouseName" as "warehouseName"
       FROM "IM_Receipt" r
       LEFT JOIN "FI_Account" a ON a."RecId" = r."CurrentAccountId"
-      LEFT JOIN "IM_Warehouse" w ON w."RecId" = r."InWarehouseId"
+      LEFT JOIN "IM_Warehouse" w ON w."RecId" = ${warehouseId}
       WHERE r."RecId" = ${receiptId} AND r."IsDeleted" = 0 AND r."CompanyId" = ${(await currentLegacyCompany(this.prisma)).legacyCompanyId}
     `);
     const header = sanitizeRawRow(headerRows)[0];
     if (!header) throw new NotFoundException('Inventory receipt not found');
     const receiptType = Number(header.receiptType);
     const typeLabel = getReceiptTypeConfig(receiptType)?.label ?? `Receipt type ${receiptType}`;
-    if (directionClassOf(receiptType) !== 'IN') {
-      throw new BadRequestException(`${header.receiptNo} is a ${typeLabel} — the Inward Gate Pass prints inward receipts only.`);
+    if (directionClassOf(receiptType) !== direction) {
+      throw new BadRequestException(direction === 'IN'
+        ? `${header.receiptNo} is a ${typeLabel} — the Inward Gate Pass prints inward receipts only.`
+        : `${header.receiptNo} is a ${typeLabel} — the Outward Gate Pass prints outward receipts only (goods leaving the company).`);
     }
 
     const items: any[] = await this.receipts.listItems(receiptId);
@@ -121,3 +143,4 @@ export class InventoryReceiptGatePassService {
 }
 
 export type InwardGatePass = Awaited<ReturnType<InventoryReceiptGatePassService['build']>>;
+export type OutwardGatePass = Awaited<ReturnType<InventoryReceiptGatePassService['buildOutward']>>;

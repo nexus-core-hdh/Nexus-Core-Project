@@ -187,6 +187,92 @@ describe('GL balances: one calculation, posted only, drafts separate', () => {
   });
 });
 
+describe('Account Card (Chart of Accounts): Monthly / Forex Balance Breakdowns / Forex field', () => {
+  const months = (r: any) => r.rows.map((m: any) => [m.month, Number(m.debit), Number(m.credit), Number(m.balance)]);
+  let forex: number;
+  before(async () => {
+    await prisma.$executeRawUnsafe(`SELECT setval(pg_get_serial_sequence('"MD_Forex"', 'RecId'), GREATEST((SELECT MAX("RecId") FROM "MD_Forex"), 1))`);
+    forex = await one(Prisma.sql`INSERT INTO "MD_Forex" ("ForexCode", "ForexName", "InUse", "IsDeleted", "UUID") VALUES (${uniq('F').slice(0, 25)}, 'Card forex', 1, 0, gen_random_uuid()) RETURNING "RecId"::int as id`);
+  });
+
+  test('an account with no postings: 12 zero months, no years, zero totals — nothing is written', async () => {
+    const a = await glAccount(C.legacyCompanyId, 'card0-');
+    const before = await rows(Prisma.sql`SELECT count(*)::int as n FROM "GL_ReceiptItem" WHERE "AccountId" = ${a}`);
+    const m: any = await as(C, () => coa.monthly(a, { year: '2026' }));
+    assert.equal(m.rows.length, 12);
+    assert.deepEqual(m.rows.map((r: any) => r.month), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.ok(m.rows.every((r: any) => Number(r.debit) === 0 && Number(r.credit) === 0 && Number(r.balance) === 0));
+    assert.deepEqual([Number(m.totals.debit), Number(m.totals.credit), Number(m.totals.balance), m.years, m.basis], [0, 0, 0, [], 'posted']);
+    assert.deepEqual(await as(C, () => coa.forexBreakdown(a, {})), []);
+    assert.deepEqual(await rows(Prisma.sql`SELECT count(*)::int as n FROM "GL_ReceiptItem" WHERE "AccountId" = ${a}`), before, 'viewing writes no ledger lines');
+  });
+
+  test('posted lines per calendar month of the chosen year; drafts and other years excluded; totals; years list', async () => {
+    const a = await glAccount(C.legacyCompanyId, 'card1-');
+    const posted = [
+      await voucher(C, [{ acc: a, d: 10 }, { acc: acc.cash, c: 10 }], '2026-01-15'),
+      await voucher(C, [{ acc: a, d: '2.5' }, { acc: acc.cash, c: '2.5' }], '2026-01-20'),
+      await voucher(C, [{ acc: acc.cash, d: 4 }, { acc: a, c: 4 }], '2026-03-02'),
+      await voucher(C, [{ acc: a, d: 7 }, { acc: acc.cash, c: 7 }], '2025-12-31'),
+    ];
+    for (const v of posted) await as(C, () => gl.post(v, ACTOR));
+    await voucher(C, [{ acc: a, d: 99 }, { acc: acc.cash, c: 99 }], '2026-03-05'); // draft — never counted
+    const m: any = await as(C, () => coa.monthly(a, { year: '2026' }));
+    const nonZero = months(m).filter((r: number[]) => r[1] || r[2]);
+    assert.deepEqual(nonZero, [[1, 12.5, 0, 12.5], [3, 0, 4, -4]]);
+    assert.deepEqual([m.totals.debit, m.totals.credit, m.totals.balance], ['12.50000000', '4.00000000', '8.50000000']);
+    assert.deepEqual(m.years, [2025, 2026]);
+    const prev: any = await as(C, () => coa.monthly(a, { year: '2025' }));
+    assert.deepEqual(months(prev).filter((r: number[]) => r[1] || r[2]), [[12, 7, 0, 7]]);
+    // The year's net equals the GL balance calculation for the same period.
+    const b = (await as(C, () => balances.balances({ accountId: a, from: '2026-01-01', to: '2026-12-31' })))[0];
+    assert.equal(Number(m.totals.balance), Number(b.debit) - Number(b.credit));
+    // Forex Balance Breakdowns: per month (all years combined) or per year + month.
+    const all: any[] = await as(C, () => coa.forexBreakdown(a, {}));
+    assert.deepEqual(all.map((r) => [r.year, r.month, r.forexId, Number(r.debit), Number(r.credit)]), [[null, 1, null, 12.5, 0], [null, 3, null, 0, 4], [null, 12, null, 7, 0]]);
+    const byYear: any[] = await as(C, () => coa.forexBreakdown(a, { yearBased: '1' }));
+    assert.deepEqual(byYear.map((r) => [r.year, r.month]), [[2025, 12], [2026, 1], [2026, 3]]);
+  });
+
+  test('Forex filter keeps only lines tagged with that currency (base amounts, no conversion)', async () => {
+    const a = await glAccount(C.legacyCompanyId, 'card2-');
+    const v1 = await voucher(C, [{ acc: a, d: 30 }, { acc: acc.cash, c: 30 }], '2026-05-10');
+    const v2 = await voucher(C, [{ acc: a, d: 20 }, { acc: acc.cash, c: 20 }], '2026-05-11');
+    for (const v of [v1, v2]) await as(C, () => gl.post(v, ACTOR));
+    // test data: tag v1's line with the currency (no posting path sets it on GL lines yet)
+    await prisma.$executeRaw(Prisma.sql`UPDATE "GL_ReceiptItem" SET "ForexId" = ${forex} WHERE "GLReceiptId" = ${v1} AND "AccountId" = ${a}`);
+    const all: any = await as(C, () => coa.monthly(a, { year: '2026' }));
+    assert.equal(Number(all.rows[4].debit), 50);
+    const fx: any = await as(C, () => coa.monthly(a, { year: '2026', forexId: String(forex) }));
+    assert.equal(Number(fx.rows[4].debit), 30);
+    assert.equal(fx.forexId, forex);
+    assert.ok(fx.forexCode);
+    const br: any[] = await as(C, () => coa.forexBreakdown(a, {}));
+    assert.deepEqual(br.map((r) => [r.month, r.forexId, Number(r.debit)]).sort((x, y) => String(x[1]).localeCompare(String(y[1]))), [[5, forex, 30], [5, null, 20]].sort((x, y) => String(x[1]).localeCompare(String(y[1]))));
+  });
+
+  test('validation and company isolation', async () => {
+    const a = await glAccount(C.legacyCompanyId, 'card3-');
+    assert.equal(await status(as(C, () => coa.monthly(a, {}))), 400, 'year required');
+    assert.equal(await status(as(C, () => coa.monthly(a, { year: '26' }))), 400);
+    assert.equal(await status(as(C, () => coa.monthly(a, { year: '2026', forexId: 'x' }))), 400);
+    assert.equal(await status(as(D, () => coa.monthly(a, { year: '2026' }))), 404, "another company's account");
+    assert.equal(await status(as(D, () => coa.forexBreakdown(a, {}))), 404);
+  });
+
+  test('Forex field: saved on create / update, cleared with null, unknown refused; returned with its code', async () => {
+    const created: any = await as(C, () => coa.create({ accountCode: uniq('FX-'), accountName: 'Forex account', forexId: forex, accountType: 1, cdType: 3 }, 7));
+    assert.deepEqual([created.forexId, created.accountType, created.cdType, created.inUse], [forex, 1, 3, true]);
+    assert.ok(created.forexCode);
+    const got: any = await as(C, () => coa.get(created.id));
+    assert.equal(got.forexId, forex);
+    const cleared: any = await as(C, () => coa.update(created.id, { forexId: null }, 7));
+    assert.deepEqual([cleared.forexId, cleared.forexCode, cleared.accountName], [null, null, 'Forex account']);
+    assert.equal(await status(as(C, () => coa.update(created.id, { forexId: 987654321 }, 7))), 400);
+    assert.equal(await status(as(C, () => coa.create({ accountCode: uniq('FX-'), accountName: 'x', forexId: 987654321 }, 7))), 400);
+  });
+});
+
 describe('manual voucher posting lifecycle', () => {
   test('posting refuses invalid vouchers, listing every problem, and writes nothing', async () => {
     const unbalanced = await voucher(C, [{ acc: acc.expense, d: 100 }, { acc: acc.cash, c: 90 }]);

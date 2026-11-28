@@ -7,6 +7,7 @@ import { ListPaging, runLegacyList } from './list-paging.util';
 import { DeleteDependencyService } from './delete-dependency.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { BANK_RECEIPT_TYPES, getBankReceiptType } from './bank-receipt-types.config';
+import { ApprovalService, ApprovalAuditContext } from '../approval/approval.service';
 
 // Bank Receipts — the existing legacy FI_BankReceipt / FI_BankReceiptItem / FI_BankReceiptAttachment
 // tables (baseline migration; no Prisma model, no new table or column). Backs Finance ERP › General
@@ -34,7 +35,8 @@ import { BANK_RECEIPT_TYPES, getBankReceiptType } from './bank-receipt-types.con
 //    credit-only (bank-receipt-types.config.ts). Header Debit/Credit = Σ live lines.
 //  - Forex amounts are stored as entered — no conversion is computed (the legacy rule is unverified).
 //  - A receipt flagged approved / locked / closed / cancelled, or already linked to a GL receipt
-//    (GLReceiptId), is read-only. Nothing here posts, approves or reverses anything.
+//    (GLReceiptId), is read-only. Approve / Unapprove are below (shared ApprovalService); posting and
+//    reversal live in bank-receipt-posting.service.ts.
 //  - Dates travel as YYYY-MM-DD text (to_char / ::timestamp) — no time-zone shift.
 /** Customize Worklist fields (worklist-fields.service.ts) — FI_BankReceipt header columns, every one of
  *  which list() rows carry (camelCase, ids with their code/name), so a worklist is a client-side projection. */
@@ -126,6 +128,9 @@ export class BankReceiptService {
     private readonly prisma: PrismaService,
     private readonly deleteGuard: DeleteDependencyService,
     private readonly audit: AuditService,
+    // Approve / Unapprove (General Settings › Approval Configuration). Optional so the existing
+    // CRUD-only tests can construct the service without it.
+    private readonly approvalSvc?: ApprovalService,
   ) {}
 
   private async cid() {
@@ -253,8 +258,9 @@ export class BankReceiptService {
   private readOnlyReason(h: { isApproved?: boolean; isLocked?: boolean; isClosed?: boolean; isCancelled?: boolean; glReceiptId?: number | null }): string | null {
     if (h.isCancelled) return 'cancelled';
     if (h.isClosed) return 'closed';
-    if (h.isLocked) return 'locked';
+    // Posting sets both GLReceiptId and IsLocked: report it as posted, not merely locked.
     if (h.glReceiptId) return 'posted to the general ledger';
+    if (h.isLocked) return 'locked';
     if (h.isApproved) return 'approved';
     return null;
   }
@@ -300,6 +306,102 @@ export class BankReceiptService {
 
   async get(id: number) {
     return this.findOne(Prisma.sql`h."RecId" = ${id}`);
+  }
+
+  // ── Approval (General Settings › Approval Configuration) ──────────────────────────────────
+  // The same thin adapter over the shared ApprovalService as Inventory Receipts
+  // (inventory-receipt.service.ts): ApprovalService owns the policy (pending state, self-approval) and
+  // its ApprovalRequest / AuditLog rows; this only flips FI_BankReceipt.IsApproved. Without an Approval
+  // Configuration for this screen, Approve / Unapprove are direct flips (behind approval:approve on the
+  // route). Approval is NOT posting: an approved receipt is read-only but has no GL effect until it is
+  // posted (bank-receipt-posting.service.ts).
+
+  private approvalCtx(header: any, companyId?: string): ApprovalAuditContext | undefined {
+    return companyId ? { companyId, entityType: 'BankReceipt', documentNo: header?.receiptNo ?? null } : undefined;
+  }
+
+  private approvals(): ApprovalService {
+    if (!this.approvalSvc) throw new Error('BankReceiptService was constructed without ApprovalService');
+    return this.approvalSvc;
+  }
+
+  /** The header row, locked for this transaction, with its approval / posting state. */
+  private async lockState(tx: Prisma.TransactionClient, id: number) {
+    const [h] = await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT h."RecId"::int as id, h."ReceiptNo" as "receiptNo", COALESCE(h."IsApproved", 0) = 1 as "isApproved", COALESCE(h."IsLocked", 0) = 1 as "isLocked",
+        COALESCE(h."IsClosed", 0) = 1 as "isClosed", COALESCE(h."IsCancelled", 0) = 1 as "isCancelled", h."GLReceiptId"::int as "glReceiptId"
+      FROM "FI_BankReceipt" h WHERE h."RecId" = ${id} AND ${this.whereOwn(await this.cid())} FOR UPDATE`);
+    if (!h) throw new NotFoundException('Bank receipt not found');
+    return h;
+  }
+
+  async submitForApproval(id: number, userId: string, companyId?: string) {
+    const header = await this.get(id);
+    if (header.readOnlyReason) throw new ConflictException(`Bank receipt ${header.receiptNo} is ${header.readOnlyReason}`);
+    return this.approvals().submit(SCREEN_KEY, String(id), userId, undefined, this.approvalCtx(header, companyId));
+  }
+
+  async approve(id: number, userId: string, remarks: string | undefined, companyId?: string) {
+    const header = await this.get(id);
+    if (header.isApproved) return header;
+    const approvalRequired = await this.approvals().isApprovalRequired(SCREEN_KEY);
+    await this.prisma.$transaction(async (tx) => {
+      const h = await this.lockState(tx, id);
+      if (h.isApproved) return; // approved meanwhile
+      const reason = this.readOnlyReason(h);
+      if (reason) throw new ConflictException(`Bank receipt ${h.receiptNo} is ${reason} and cannot be approved`);
+      const [{ n }] = await tx.$queryRaw<{ n: number }[]>(Prisma.sql`
+        SELECT count(*)::int as n FROM "FI_BankReceiptItem" WHERE "BankReceiptId" = ${id} AND "IsDeleted" = 0`);
+      if (!n) throw new BadRequestException('Add at least one line before approving.');
+      if (approvalRequired) await this.approvals().approve(SCREEN_KEY, String(id), userId, remarks, tx, this.approvalCtx(header, companyId));
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "FI_BankReceipt" SET "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1}, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
+        WHERE "RecId" = ${id}`);
+    });
+    if (!approvalRequired) await this.recordApprovalAudit(header, userId, companyId, AUDIT_ACTIONS.APPROVE, 'Approved');
+    return this.get(id);
+  }
+
+  /** Approved → Unapproved (editable again). Refused while the receipt is posted — reverse it first. */
+  async unapprove(id: number, userId: string, companyId?: string) {
+    const header = await this.get(id);
+    if (!header.isApproved) return header;
+    const approvalRequired = await this.approvals().isApprovalRequired(SCREEN_KEY);
+    await this.prisma.$transaction(async (tx) => {
+      const h = await this.lockState(tx, id);
+      if (!h.isApproved) return;
+      if (h.glReceiptId || h.isLocked) {
+        throw new ConflictException(`Bank receipt ${h.receiptNo} is posted to the general ledger — reverse the posting before unapproving it.`);
+      }
+      if (h.isCancelled || h.isClosed) throw new ConflictException(`Bank receipt ${h.receiptNo} is ${h.isCancelled ? 'cancelled' : 'closed'}`);
+      // As Inventory Receipts: with a configuration it goes back to Pending Approval.
+      if (approvalRequired) await this.approvals().submit(SCREEN_KEY, String(id), userId, tx, this.approvalCtx(header, companyId));
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "FI_BankReceipt" SET "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
+        WHERE "RecId" = ${id}`);
+    });
+    if (!approvalRequired) await this.recordApprovalAudit(header, userId, companyId, 'unapprove', 'Unapproved');
+    return this.get(id);
+  }
+
+  async reject(id: number, userId: string, remarks: string, companyId?: string) {
+    const header = await this.get(id);
+    return this.approvals().reject(SCREEN_KEY, String(id), userId, remarks, undefined, this.approvalCtx(header, companyId));
+  }
+
+  async getApprovalStatus(id: number) {
+    await this.get(id); // company isolation
+    return this.approvals().getStatus(SCREEN_KEY, String(id));
+  }
+
+  /** Log Tracking row for an Approve / Unapprove made without an Approval Configuration. */
+  private async recordApprovalAudit(header: any, userId: string, companyId: string | undefined, action: string, status: string) {
+    if (!companyId) return;
+    await this.audit.recordSafe({
+      userId, companyId, screenKey: SCREEN_KEY, entityType: 'BankReceipt', entityId: String(header.id),
+      action: action as any, documentNo: header.receiptNo,
+      before: { Status: header.isApproved ? 'Approved' : 'Unapproved' }, after: { Status: status },
+    });
   }
 
   async getByReceiptNo(receiptType: number, receiptNo: string) {

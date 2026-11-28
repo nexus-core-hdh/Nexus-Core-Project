@@ -72,9 +72,11 @@ export function logout(): void {
   // session-only grid layout. Pattern-matched by suffix (not a hardcoded key per grid) so this
   // stays correct as new grids adopt the hook without needing an edit here every time.
   const gridSessionKeySuffixes = ['-column-order', '-hidden-columns', '-column-widths'];
+  // Unsaved record drafts and remembered record positions (lib/drafts/record-drafts.ts) end with the session too.
+  const draftPrefixes = ['nexus-draft:', 'nexus-draft-ui:'];
   for (let i = sessionStorage.length - 1; i >= 0; i--) {
     const key = sessionStorage.key(i);
-    if (key && gridSessionKeySuffixes.some((suffix) => key.endsWith(suffix))) {
+    if (key && (gridSessionKeySuffixes.some((suffix) => key.endsWith(suffix)) || draftPrefixes.some((prefix) => key.startsWith(prefix)))) {
       sessionStorage.removeItem(key);
     }
   }

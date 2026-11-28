@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -751,6 +752,7 @@ export default function SampleCardDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <ListButton href={"/plm/sample-cards-list"} />
           <Button variant="outline" size="sm" onClick={newRecord}><FilePlus2 className="h-3.5 w-3.5 mr-2" />New</Button>
           {!readOnly && <Button size="sm" onClick={save} disabled={saving}><Save className="h-3.5 w-3.5 mr-2" />{saving ? "Saving..." : "Save"}</Button>}
           <Button variant="outline" size="sm" onClick={() => setCreateStyleConfirmOpen(true)} disabled={!recordId}>

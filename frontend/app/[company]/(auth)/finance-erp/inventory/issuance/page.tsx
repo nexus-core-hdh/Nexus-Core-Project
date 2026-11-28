@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FormTextField, FormSelectField, FieldLabel } from "@/components/forms/form-field";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
@@ -104,7 +105,7 @@ export default function IssuanceFormPage() {
 
   return (
     <div className="mx-auto max-w-[1300px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={ArrowUpFromLine} size="lg" title={isEdit ? `Issuance ${issuanceNumber ?? ""}` : "New Issuance"} subtitle="Issue stock from a warehouse to a requesting department"
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={ArrowUpFromLine} size="lg" title={isEdit ? `Issuance ${issuanceNumber ?? ""}` : "New Issuance"} subtitle="Issue stock from a warehouse to a requesting department"
         badges={isEdit ? <span className="text-xs text-muted-foreground">Status: {status}</span> : undefined} />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">

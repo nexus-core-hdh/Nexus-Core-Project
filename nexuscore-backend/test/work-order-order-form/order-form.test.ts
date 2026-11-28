@@ -155,7 +155,7 @@ test('a Work Order with no quantities, BOM or requirements still builds, with em
   assert.equal(r.company.name, null);
   assert.deepEqual(r.colorSizeChart.colors, []);
   assert.deepEqual([r.fabricRecipe, r.trimRecipe, r.embellishments], [[], [], []]);
-  assert.deepEqual(r.fabricRequirement, { source: 'calculated', rows: [] });
+  assert.deepEqual(r.fabricRequirement, { source: 'calculated', rows: [], staleCount: 0 });
 });
 
 // ── Through the Report Builder (Legacy ERP → Manage Reports) ────────────────────────────────────

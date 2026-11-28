@@ -45,6 +45,8 @@ const DB = {
   invoices: {},
   nextInvoice: 1,
   orders: [{ id: 183, receiptNo: "00000183", receiptDate: "2026-04-01", documentNo: "SO-DOC", currentAccountId: 36 }],
+  // IM_OrderReceipt.ReceiptType of the orders receipts point at (the server returns it as orderReceiptType).
+  orderTypes: { 183: 3, 184: 1 },
 };
 
 const STUBS = {
@@ -53,6 +55,7 @@ const STUBS = {
     const clone = (v) => JSON.parse(JSON.stringify(v));
     const out = (v) => new Promise((r) => setTimeout(() => r(clone(v)), 5));
     const fail = (status, message) => Promise.reject(Object.assign(new Error(message), { status }));
+    const UNAVAILABLE = "The NexusCore API is temporarily unavailable (it may be restarting). Please try again in a few seconds.";
     const log = (c) => (window.__calls = window.__calls || []).push(clone(c));
     const anything = () => new Proxy(function () { return Promise.resolve([]); }, { get: (t, k) => (k === "then" ? undefined : anything()) });
     const loose = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : typeof k === "string" ? anything() : undefined) });
@@ -67,6 +70,7 @@ const STUBS = {
       const acc = ACC[inv.currentAccountId] || ACC[36];
       return { ...inv, currentAccountCode: acc[0], currentAccountName: acc[1], warehouseCode: "03", warehouseName: "Yarn Store",
         inventoryReceiptNo: ids.map((id) => db().receipts[id].receiptNo).join(", "), shipmentDate: r.shipmentDate, receiptDocumentNo: r.documentNo, receiptApproved: r.isApproved, orderId: r.scriptId, orderNo: r.scriptReceiptNo,
+        inventoryReceiptType: r.receiptType ?? null, orderReceiptType: r.scriptId ? (db().orderTypes || {})[r.scriptId] ?? null : null,
         receipts: ids.map((id) => ({ id, receiptNo: db().receipts[id].receiptNo, lines: (db().lines[id] || []).length, currentAccountId: db().receipts[id].currentAccountId })),
         inventoryReceiptIds: ids, subTotal: t.sub, vatAmount: t.grand - t.sub, grandTotal: t.grand };
     };
@@ -102,9 +106,15 @@ const STUBS = {
       // Create New's Source Receipt — as invoice.service.ts: the type(s) the invoice type invoices
       // (its own; window.__sourceTypes overrides it to exercise a multi-type invoice), that type's
       // receipts with lines, an already-invoiced one carrying its invoice.
-      sourceReceiptTypes: () => out(((window.__sourceTypes || {})[type] || [type]).map((t) => ({ receiptType: t, label: db().labels[t] }))),
+      // window.__failSource = { types: n, receipts: n }: the next n calls fail as the dev proxy answers while the API restarts.
+      sourceReceiptTypes: () => {
+        log(["sourceReceiptTypes", type]);
+        if (window.__failSource?.types > 0) { window.__failSource.types--; return fail(503, UNAVAILABLE); }
+        return out(((window.__sourceTypes || {})[type] || [type]).map((t) => ({ receiptType: t, label: db().labels[t] })));
+      },
       sourceReceipts: (sourceType, search, paging, accountId) => {
         log(["sourceReceipts", type, sourceType, search || "", accountId || null]);
+        if (window.__failSource?.receipts > 0) { window.__failSource.receipts--; return fail(503, UNAVAILABLE); }
         const valid = (window.__sourceTypes || {})[type] || [type];
         if (!valid.includes(sourceType)) return fail(400, "not a source type");
         const s = (search || "").toLowerCase();
@@ -123,7 +133,7 @@ const STUBS = {
           currentAccountId: r.currentAccountId, currentAccountCode: ACC[r.currentAccountId][0], currentAccountName: ACC[r.currentAccountId][1],
           inWarehouseId: r.inWarehouseId, warehouseCode: "03", warehouseName: "Yarn Store", explanation: r.explanation || null, specialCode: r.specialCode || null,
           eximInvoiceNo: null, customerOrderNo: null, isEximReceipt: 0, shipmentDate: r.shipmentDate, vehicleNo: r.plateNumber || null, driverName: r.driverName || null,
-          isApproved: r.isApproved, orderId: r.scriptId, orderNo: r.scriptReceiptNo, lines: (db().lines[id] || []).length, invoiceId: inv ? inv.id : null, invoiceNo: inv ? inv.receiptNo : null });
+          isApproved: r.isApproved, orderId: r.scriptId, orderNo: r.scriptReceiptNo, orderReceiptType: r.scriptId ? (db().orderTypes || {})[r.scriptId] ?? null : null, lines: (db().lines[id] || []).length, invoiceId: inv ? inv.id : null, invoiceNo: inv ? inv.receiptNo : null });
       },
       create: (d) => {
         log(["invoice.create", type, d]);
@@ -207,7 +217,7 @@ const STUBS = {
     // choosing an option in it calls (its onSelect).
     exports.MasterAutocompleteField = (p) => { (window.__selectMaster = window.__selectMaster || {})[p.masterKey] = p.onSelect;
       return React.createElement("input", { "data-master": p.masterKey, readOnly: true, value: p.displayValue || "" }); };`,
-  "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/receipt-invoices";`,
+  "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/receipt-invoices"; exports.useSelectedLayoutSegments = () => null;`,
   "@/lib/workspace/navigate": `exports.navigateOrOpenTab = (_r, href) => (window.__nav = window.__nav || []).push(href);`,
   "@/lib/store/workspace-store": `exports.useWorkspaceStore = (sel) => sel({ closeTab: (k) => { window.__closed = k; } });`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => ({ tabKey: "/legacy-erp/receipt-invoices?receiptType=" + ((window.__params || {}).receiptType || "2") });`,
@@ -490,6 +500,34 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     await page.press("Escape");
   });
 
+  // Regression (the reported screenshot): the API was restarting when the screen opened, so the
+  // Receipt Type load failed and the error stayed (Select Receipts disabled) until the tab was closed.
+  it("API restarting when the screen opens: the error is shown with Retry, which loads the type and then the receipts; no automatic retries", async () => {
+    const ERR = `document.querySelector('[data-testid=source-receipt-error]')`;
+    const RETRY = `document.querySelector('[data-testid=source-receipt-retry]')`;
+    await page.evaluate(`window.__failSource = { types: 1 }`);
+    await openNew(2);
+    await page.waitFor(`!!${ERR}`, { label: "error shown" });
+    assert.match(await page.evaluate(`${ERR}.textContent`), /temporarily unavailable.*Retry/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-testid=source-receipt-open]').disabled`), true, "nothing to pick yet");
+    await page.sleep(300);
+    assert.equal((await calls("sourceReceiptTypes")).length, 1, "no retry loop");
+
+    await page.click(RETRY);
+    await page.waitFor(`document.querySelector('[data-testid=source-receipt-type]')?.textContent === '2 - ' + window.__db.labels[2]`, { label: "type loaded on retry" });
+    assert.equal(await page.evaluate(`!!${ERR}`), false, "error cleared");
+    assert.ok((await openList()).length > 0, "Select Receipts works");
+
+    // The receipt list failing the same way: Retry reloads the list; the type is not asked for again.
+    await page.evaluate(`window.__failSource = { receipts: 1 }; window.__calls = []`);
+    await page.evaluate(`(() => { const i = document.querySelector('[data-testid=source-receipt-search]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, 'RC'); i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.waitFor(`!!${ERR}`, { label: "list error shown" });
+    const before = (await calls("sourceReceipts")).length;
+    await page.click(RETRY);
+    await page.waitFor(`!${ERR} && (window.__calls || []).filter((c) => c[0] === 'sourceReceipts').length === ${before + 1}`, { label: "list reloaded" });
+    assert.equal((await calls("sourceReceiptTypes")).length, 0, "types not reloaded");
+  });
+
   it("no eligible receipts: a clear message in the list, and Save is refused", async () => {
     await page.evaluate(`window.__savedLines = window.__db.lines[1017]; window.__db.lines[1017] = [];`); // type 3's only receipt loses its line
     await openNew(3);
@@ -604,6 +642,92 @@ describe("Invoice screens in a real browser (real line grid)", { skip: browser ?
     await page.waitFor(`!!${button("Save")}`, { label: "unapproved again" });
     await page.evaluate(`window.__db.receipts[83].isApproved = 0; window.__db.invoiceLines = {}`);
   });
+
+  // ── Integration references: double-click opens the linked receipt / order (real mouse) ─────────
+  describe("Integration → double-click opens the referenced document", () => {
+    const ref = (label) => `document.querySelector('#screen [data-opens=${JSON.stringify(label)}]')`;
+    const input = (label) => `document.querySelector('#screen input[aria-label=${JSON.stringify(label)}]')`;
+    const labelOf = (label) => `[...document.querySelectorAll('#screen label')].find((l) => l.textContent.trim() === ${JSON.stringify(label)})`;
+    const nav = () => page.evaluate(`window.__nav`);
+    /** Seeds receipts IR-29 (→ Subcontract Order 183), IR-31 (→ Purchase Order 184), OPR-32 (→ an order of unknown type) and the invoices on them. */
+    const seed = () => page.evaluate(`(() => {
+      const db = window.__db;
+      const rec = (id, type, no, scriptId, scriptNo) => ({ id, receiptType: type, receiptNo: no, receiptDate: "2026-07-10T00:00:00.000Z", shipmentDate: null, documentNo: null,
+        currentAccountId: 36, inWarehouseId: 3, isApproved: 1, scriptId, scriptReceiptNo: scriptNo });
+      db.receipts[29] = rec(29, 2, "IR-29", 183, "00000183");
+      db.receipts[31] = rec(31, 2, "IR-31", 184, "PO-184");
+      db.receipts[32] = rec(32, 11, "OPR-32", 999, "X-999");
+      for (const id of [29, 31, 32]) db.lines[id] = [{ id: 7000 + id, inventoryId: 71, quantity: 1, grossQuantity: null, unitPrice: 10, vatRate: 0, vatIncluded: 0, itemTotal: 10, netItemTotal: 10, unitId: null }];
+      const inv = (id, type, no, ids, extra) => ({ id, receiptType: type, receiptNo: no, receiptDate: "2026-07-10", documentNo: null, currentAccountId: 36, inWarehouseId: 3,
+        explanation: null, specialCode: null, eximInvoiceNo: null, customerOrderNo: null, isEximReceipt: 0, isApproved: 0, approvedAt: null,
+        inventoryReceiptId: ids[0], inventoryReceiptIds: ids, ...extra });
+      db.invoices[900] = inv(900, 2, "INV2-00000002", [29], { isApproved: 1, approvedAt: "2026-11-12T00:00:00.000Z", glReceiptId: 7, glReceiptNo: "00000005" });
+      db.invoices[901] = inv(901, 2, "INV2-00000901", [31]);
+      db.invoices[902] = inv(902, 11, "INV11-00000902", [32]);
+      db.invoices[903] = inv(903, 2, "INV2-00000903", [29, 31]);
+    })()`);
+    const openInvoice = async (type, id, no) => {
+      await page.evaluate(`window.__nav = []; window.__open({ receiptType: "${type}", id: "${id}" })`);
+      await page.waitFor(`document.querySelector('#inv-no')?.value === ${JSON.stringify(no)} && !!${input("Inventory Receipt")}?.value`, { timeout: 10000, label: `invoice ${no}` });
+      await page.sleep(200);
+    };
+
+    it("INV2-00000002 (approved, JV posted): double-click IR-29 — or the Inventory Receipt label — opens Inventory Receipt IR-29 by its record id; single click opens nothing; the invoice stays read-only", async () => {
+      await seed();
+      await openInvoice(2, 900, "INV2-00000002");
+      assert.equal(await page.evaluate(`${input("Inventory Receipt")}.value`), "IR-29");
+      assert.equal(await page.evaluate(`${input("Inventory Receipt")}.matches(':disabled')`), true, "approved: the field is disabled");
+      await page.click(input("Inventory Receipt"));
+      await page.click(labelOf("Inventory Receipt"));
+      await page.sleep(400);
+      assert.deepEqual(await nav(), [], "single clicks open nothing");
+      await page.dblclick(input("Inventory Receipt"));
+      await page.waitFor(`window.__nav.length === 1`, { label: "opened from the value" });
+      await page.dblclick(labelOf("Inventory Receipt"));
+      await page.waitFor(`window.__nav.length === 2`, { label: "opened from the label" });
+      assert.deepEqual(await nav(), ["/legacy-erp/inventory-receipts?id=29&mode=view&receiptType=2", "/legacy-erp/inventory-receipts?id=29&mode=view&receiptType=2"]);
+      // The invoice itself is unchanged: still approved and read-only, no write.
+      assert.equal(await val("#inv-no"), "INV2-00000002");
+      assert.ok(!(await page.evaluate(`!!${button("Save")}`)), "no Save on an approved invoice");
+      assert.ok(await page.evaluate(`!!${button("JV 00000005")}`));
+      // Its Order (Subcontract Order 183) opens the Subcontract Order screen.
+      await page.dblclick(input("Order"));
+      await page.waitFor(`window.__nav.length === 3`, { label: "order opened" });
+      assert.equal((await nav())[2], "/legacy-erp/subcontract-orders?id=183&mode=view");
+    });
+
+    it("another invoice opens its own receipt, and its Purchase Order on the Purchase Order screen; the search icon does not open the document", async () => {
+      await seed();
+      await openInvoice(2, 901, "INV2-00000901");
+      await page.dblclick(input("Inventory Receipt"));
+      await page.dblclick(input("Order"));
+      await page.waitFor(`window.__nav.length === 2`, { label: "both opened" });
+      assert.deepEqual(await nav(), ["/legacy-erp/inventory-receipts?id=31&mode=view&receiptType=2", "/legacy-erp/purchase-orders?id=184&mode=view"]);
+      await page.dblclick(`document.querySelector('#screen [aria-label="Search Subcontract Orders"]')`);
+      await page.sleep(400);
+      assert.equal((await nav()).length, 2, "double-clicking the search button is not an open");
+      await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await page.sleep(200);
+    });
+
+    it("an Outside Process invoice opens its type-11 receipt; an order of an unknown type, and a consolidated invoice's receipts, open nothing", async () => {
+      await seed();
+      await openInvoice(11, 902, "INV11-00000902");
+      assert.equal(await page.evaluate(`${ref("Order")} === null`), true, "unknown order type: not offered");
+      await page.dblclick(input("Order"));
+      await page.dblclick(input("Inventory Receipt"));
+      await page.waitFor(`window.__nav.length >= 1`, { label: "receipt opened" });
+      await page.sleep(300);
+      assert.deepEqual(await nav(), ["/legacy-erp/inventory-receipts?id=32&mode=view&receiptType=11"]);
+
+      await openInvoice(2, 903, "INV2-00000903");
+      assert.equal(await page.evaluate(`${input("Inventory Receipt")}.value`), "IR-29, IR-31");
+      assert.equal(await page.evaluate(`${ref("Inventory Receipt")} === null`), true, "several receipts: not offered");
+      await page.dblclick(input("Inventory Receipt"));
+      await page.sleep(400);
+      assert.deepEqual(await nav(), []);
+    });
+  });
 });
 
 // ── The lines grid's layout, with the app's REAL CSS ─────────────────────────────────────────────
@@ -681,6 +805,15 @@ describe("Invoice lines grid layout with the app's real CSS and shell", { skip: 
   };
   const manageColumns = `[...document.querySelectorAll('.ir-grid button')].find((b) => b.textContent.trim() === 'Manage Columns')`;
   const dlgButton = (label) => `[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)} || b.getAttribute('aria-label') === ${JSON.stringify(label)})`;
+  // Clicks a column's checkbox in the open Manage Columns dialog once the dialog's open (zoom)
+  // animation has finished — a real click mid-animation can land beside the moving checkbox — and
+  // waits until the checkbox actually reports the new state, so a lost click fails right here.
+  async function toggleColumnInDialog(label, checked) {
+    const box = dlgButton(`Show ${label} column`);
+    await lp.waitFor(`!!${box} && document.querySelector('[role=dialog]').getAnimations({ subtree: true }).every((a) => a.playState !== 'running')`, { label: `${label} checkbox settled` });
+    await lp.click(box);
+    await lp.waitFor(`${box}.getAttribute('aria-checked') === ${JSON.stringify(String(checked))}`, { label: `${label} ${checked ? "checked" : "unchecked"}` });
+  }
 
   it("all 30 lines scroll inside the grid with the column headers in view; the whole grid fits the content pane", async () => {
     // Root-cause precondition: at this window the old fixed 520px scroll area (+ the grid toolbar)
@@ -724,7 +857,7 @@ describe("Invoice lines grid layout with the app's real CSS and shell", { skip: 
 
     await lp.click(manageColumns);
     await lp.waitFor(`!!${dlgButton("Show Explanation column")}`, { label: "Manage Columns dialog" });
-    await lp.click(dlgButton("Show Explanation column"));
+    await toggleColumnInDialog("Explanation", false);
     // Reorder in the dialog: drag Unit onto Quantity (the dialog's own HTML5 drag handlers, fed
     // dispatched drag events — headless Chrome has no native drag) → Unit goes before Quantity.
     await lp.evaluate(`(() => {
@@ -745,7 +878,7 @@ describe("Invoice lines grid layout with the app's real CSS and shell", { skip: 
     // Show it again.
     await lp.click(manageColumns);
     await lp.waitFor(`!!${dlgButton("Show Explanation column")}`, { label: "dialog again" });
-    await lp.click(dlgButton("Show Explanation column"));
+    await toggleColumnInDialog("Explanation", true);
     await lp.click(dlgButton("Save for This Session"));
     await lp.waitFor(`!document.querySelector('[role=dialog]') && [...document.querySelectorAll('.ir-grid thead th')].some((th) => th.textContent.trim() === 'Explanation')`, { label: "Explanation shown, dialog closed" });
 

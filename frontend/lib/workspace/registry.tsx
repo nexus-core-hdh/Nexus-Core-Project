@@ -3,7 +3,12 @@ export interface WorkspaceModule {
    *  be pointed at different records (e.g. ?id=5) without losing its tab, since
    *  the tab key is this fixed base path, not the full href with query params. */
   path: string;
-  Component: React.ComponentType;
+  /** Loaded through the registry (a `next/dynamic` import — compiled with whatever route the
+   *  shared layout is on). Absent for a route-loaded screen. */
+  Component?: React.ComponentType;
+  /** Loaded through its OWN route (generated template.tsx registers it — lib/workspace/route-screens.tsx),
+   *  so it is compiled only when it is opened. */
+  routeLoaded?: true;
 }
 
 // The Workspace framework doesn't hand-register screens. `GENERATED_WORKSPACE_MODULES`

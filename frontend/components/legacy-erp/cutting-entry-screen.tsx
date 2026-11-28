@@ -53,6 +53,12 @@ interface ApplicableFabric {
   wastage: number; markerWidth: number | null; markerLength: number | null; m2Weight: number | null;
   /** Complete Order only: the Production Colors this Fabric applies to. */
   colors?: string[];
+  /** Not mapped to this color (Colour-wise) / to any of its colors (Complete Order) under the current
+   *  Production Color mapping — listed only because a Cutting Card with entries already exists, so
+   *  those entries stay readable and editable. No new entry can be added for it. */
+  notMapped?: boolean;
+  /** Complete Order only: the colors listed only because of such an existing Cutting Card. */
+  notMappedColors?: string[];
 }
 
 interface CuttingEntry {
@@ -85,6 +91,8 @@ interface CuttingCardData {
 interface EntriesView {
   materialLabel: string; extraCuttingPercent: number; sizes: string[];
   rows: CuttingSizeRow[]; totals: CuttingTotals; entries: CuttingEntry[]; colors: string[];
+  /** Colors shown only for their existing Cutting Entries (not mapped) — never offered for a new entry. */
+  notMappedColors: string[];
 }
 
 const DETAIL_TEXT_FIELDS: { key: keyof CuttingCardDetail; label: string }[] = [
@@ -153,7 +161,11 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
   const view: EntriesView | null = isOrder ? orderView : card && {
     materialLabel: card.materialLabel, extraCuttingPercent: card.extraCuttingPercent, sizes: card.sizes,
     rows: card.rows, totals: card.totals, entries: card.entries, colors: [card.productionColor],
+    notMappedColors: selectedFabric?.notMapped ? [card.productionColor] : [],
   };
+  // Colors a NEW Cutting Entry may be added for: the Fabric must be mapped to them.
+  const notMappedColors = view?.notMappedColors ?? [];
+  const entryColors = (view?.colors ?? []).filter((c) => !notMappedColors.includes(c));
 
   const loadHeader = async () => {
     if (!workOrderId) return;
@@ -217,6 +229,7 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
         materialLabel: o.materialLabel, extraCuttingPercent: o.extraCuttingPercent, sizes: o.sizes,
         rows: orderSummaryRows(o.sizes, o.totals.bySize), totals: o.totals.grand,
         entries: o.entries, colors: o.colors.map((c: any) => c.color),
+        notMappedColors: Array.isArray(o.notMappedColors) ? o.notMappedColors : [],
       });
     } catch (e: any) {
       toast.error(e.message || "Failed to load Complete Order Cutting");
@@ -257,11 +270,12 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analysisColor]);
 
-  // A Fabric that applies to only one color needs no choice — preselect it for the panel and new entries.
+  // A Fabric that applies to only one color needs no choice — preselect it for the panel and new
+  // entries (a new entry only ever for a color the Fabric is mapped to).
   useEffect(() => {
     if (isOrder && orderView?.colors.length === 1) {
       if (!analysisColor) setAnalysisColor(orderView.colors[0]);
-      if (!newEntryColor) setNewEntryColor(orderView.colors[0]);
+      if (!newEntryColor && !orderView.notMappedColors.includes(orderView.colors[0])) setNewEntryColor(orderView.colors[0]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orderView]);
@@ -394,10 +408,11 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
   }
 
   const fabricColors = selectedFabric?.colors ?? [];
-  const colorChoice = (value: string, onChange: (v: string) => void, placeholder: string) => (
+  const notMappedLabel = (c: string) => (notMappedColors.includes(c) ? `${c} (not mapped)` : c);
+  const colorChoice = (value: string, onChange: (v: string) => void, placeholder: string, colors: string[] = orderView?.colors ?? fabricColors) => (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger className="h-7 text-[11.5px]"><SelectValue placeholder={placeholder} /></SelectTrigger>
-      <SelectContent>{(orderView?.colors ?? fabricColors).map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+      <SelectContent>{colors.map((c) => <SelectItem key={c} value={c}>{notMappedLabel(c)}</SelectItem>)}</SelectContent>
     </Select>
   );
 
@@ -463,8 +478,9 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
                     {[f.inventoryCode, f.inventoryName].filter(Boolean).join(" - ") || "Item"}
                     {" — "}{f.materialLabel}
                     {isOrder
-                      ? ` (${f.colors?.join(", ")})`
+                      ? ` (${(f.colors ?? []).map((c) => (f.notMappedColors?.includes(c) ? `${c} — not mapped` : c)).join(", ")})`
                       : (f.colorCode || f.colorName) ? ` [${f.colorCode || f.colorName}]` : ""}
+                    {!isOrder && f.notMapped ? " — Not mapped" : ""}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -484,6 +500,13 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
           <p className="text-xs text-muted-foreground">No sizes configured for this Work Order/Style Card yet.</p>
         ) : (
           <>
+            {notMappedColors.length > 0 && (
+              <div data-testid="cutting-not-mapped" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                <span className="font-medium">Not mapped:</span>{" "}
+                {view.materialLabel} is not mapped to {notMappedColors.join(", ")} on the Work Order&apos;s Fabric BOM. The Cutting Entries already
+                recorded there stay readable and editable; a new entry needs the Fabric mapped to that Production Color first (Work Order C/S Details).
+              </div>
+            )}
             {/* Cutting Entries — one real, persisted row per actual cutting batch. The Cutting
                 Summary's own "Cut" row below is always the live SUM of these, never a second
                 editable number. */}
@@ -493,10 +516,14 @@ export function CuttingEntryScreen({ mode }: { mode: CuttingMode }) {
                 <div className="flex items-center gap-2">
                   {isOrder && (
                     <div className="w-48" title="The Production Color the new Cutting Entry's quantities belong to">
-                      {colorChoice(newEntryColor, setNewEntryColor, "Color for new entry...")}
+                      {colorChoice(newEntryColor, setNewEntryColor, "Color for new entry...", entryColors)}
                     </div>
                   )}
-                  <Button size="sm" variant="outline" className="h-6 text-[11px]" onClick={addEntry} disabled={addingEntry || (isOrder && !newEntryColor)}>
+                  <Button
+                    size="sm" variant="outline" className="h-6 text-[11px]" onClick={addEntry}
+                    disabled={addingEntry || (isOrder ? !newEntryColor || !entryColors.includes(newEntryColor) : !entryColors.length)}
+                    title={!entryColors.length ? "Not mapped — a new Cutting Entry needs this Fabric mapped to the Production Color first" : undefined}
+                  >
                     <Plus className="h-3 w-3 mr-1" />{addingEntry ? "Adding..." : "Add Cutting Entry"}
                   </Button>
                 </div>

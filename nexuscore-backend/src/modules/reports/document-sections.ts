@@ -60,6 +60,8 @@ export interface ReportSection {
 export interface ReportDocumentInfo {
   /** Print the report's name as the document title (the Order Form does; the Inward Gate Pass does not). */
   showTitle: boolean;
+  /** The printed title instead of the report's name (e.g. "OUTWARD GATE PASS"). */
+  title?: string;
   /** Printed under the company name, when the company has one. */
   companyAddress: string | null;
   /** Print each section's title above it (the Inward Gate Pass form has none). Default true. */

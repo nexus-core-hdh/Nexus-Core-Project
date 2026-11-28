@@ -99,6 +99,21 @@ export class ApprovalService {
     return this.prisma.approvalRequest.findUnique({ where: { screenKey_transactionId: { screenKey, transactionId } } });
   }
 
+  /**
+   * getStatus() plus what it means for the user asking: `selfDecisionBlocked` is true when THIS user
+   * submitted the pending transaction and the screen does not allow self-approval — exactly the rule
+   * decide() enforces, so a screen can hide Approve / Reject instead of offering a click that is
+   * always refused. Ids are compared as the same exact strings decide() compares (the NexusCore user
+   * id of the submitter vs. the logged-in user). Information only: decide() still enforces it.
+   */
+  async getStatusFor(screenKey: string, transactionId: string, userId: string | null | undefined) {
+    const row = await this.getStatus(screenKey, transactionId);
+    if (!row) return row;
+    const submittedByCurrentUser = !!userId && row.submittedBy === userId;
+    const selfAllowed = submittedByCurrentUser ? !!(await this.getConfig(screenKey))?.selfApprovalAllowed : false;
+    return { ...row, submittedByCurrentUser, selfDecisionBlocked: row.status === 'pending_approval' && submittedByCurrentUser && !selfAllowed };
+  }
+
   // Create/Modify -> Submit -> Pending Approval. Idempotent per (screenKey, transactionId): a
   // fresh submission and a resubmission after rejection both just move the same row back to
   // pending_approval, clearing any prior decision — the full transition trail lives in AuditLog,
@@ -144,7 +159,7 @@ export class ApprovalService {
     // permission check; enforced here against the real submittedBy on the row.
     const cfg = await client.approvalConfiguration.findUnique({ where: { screenKey } });
     if (existing.submittedBy === userId && !cfg?.selfApprovalAllowed) {
-      throw new ForbiddenException('You cannot approve or reject your own submission.');
+      throw new ForbiddenException('You cannot approve or reject your own submission. Another user with approval permission must approve or reject it.');
     }
     // Conditional UPDATE (WHERE status is STILL pending_approval), not a plain update-by-id —
     // closes a genuine race the read-then-write check above can't: two concurrent approve/reject
@@ -162,6 +177,26 @@ export class ApprovalService {
       throw new BadRequestException('This transaction was already decided by another request.');
     }
     await this.writeAudit(screenKey, transactionId, newStatus, userId, { status: 'pending_approval' }, { status: newStatus, remarks: remarks ?? null }, tx, ctx);
+    return client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+  }
+
+  // Approved -> Draft (Unapprove): reopens a decided-approved transaction for correction; the next
+  // Save resubmits it through submit() above. Same conditional-UPDATE race guard as decide() — only
+  // a row that is STILL approved moves — and the transition is written to AuditLog like the others.
+  // The permission (approval:approve) is enforced on the caller's route, as for approve().
+  async unapprove(screenKey: string, transactionId: string, userId: string, tx?: Prisma.TransactionClient, ctx?: ApprovalAuditContext) {
+    const client = tx ?? this.prisma;
+    const existing = await client.approvalRequest.findUnique({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+    if (!existing) throw new NotFoundException('No approval request found for this transaction.');
+    if (existing.status !== 'approved') {
+      throw new BadRequestException(`Only an approved transaction can be unapproved (current status: ${existing.status}).`);
+    }
+    const { count } = await client.approvalRequest.updateMany({
+      where: { screenKey, transactionId, status: 'approved' },
+      data: { status: 'draft', decidedBy: null, decidedAt: null, remarks: null },
+    });
+    if (count === 0) throw new BadRequestException('This transaction was already changed by another request.');
+    await this.writeAudit(screenKey, transactionId, 'unapprove', userId, { status: 'approved' }, { status: 'draft' }, tx, ctx);
     return client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
   }
 

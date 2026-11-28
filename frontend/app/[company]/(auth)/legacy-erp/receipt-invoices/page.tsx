@@ -20,6 +20,7 @@ import { useRouter } from "@/lib/app-navigation";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { GL_RECEIPT_PATH } from "@/lib/finance-erp/general-ledger/gl-receipt";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -30,6 +31,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { legacyErpApi } from "@/lib/nexuscore-api";
 import { getReceiptTypeConfig } from "@/lib/legacy-erp/receipt-types";
+import { inventoryReceiptHref, orderHref } from "@/lib/legacy-erp/source-document-routes";
 import { EMPTY_RECEIPT_TOTALS, type ReceiptTotals } from "@/lib/legacy-erp/receipt-totals";
 import { currentAppPath } from "@/lib/company-path";
 import { cn } from "@/lib/utils";
@@ -76,6 +78,8 @@ const emptyForm: Record<string, any> = {
   // The linked Inventory Receipt and what the invoice shows from it.
   inventoryReceiptId: "", inventoryReceiptNo: "", shipmentDate: "", receiptDocumentNo: "", receiptApproved: 0, vehicleNo: "", driverName: "",
   orderId: "", orderNo: "",
+  // Document types of the linked receipt / order (open them by double-click; "" = unknown, not linked).
+  inventoryReceiptType: "", orderReceiptType: "",
   isApproved: 0, approvedAt: null,
   // Its live Journal Voucher (IM_Invoice.GLReceiptId), if one was created.
   glReceiptId: "", glReceiptNo: "",
@@ -93,11 +97,17 @@ function Group({ title, children, className }: { title: string; children: ReactN
     </fieldset>
   );
 }
-function Row({ label, children, strong, labelWidth = 112, htmlFor }: { label: string; children: ReactNode; strong?: boolean; labelWidth?: number; htmlFor?: string }) {
+/** `onOpen`: the row is a document reference — double-clicking its label or value opens that document.
+ *  On the row, not the input: an approved invoice's inputs sit in a disabled fieldset, and browsers
+ *  deliver no mouse events from a disabled input — so such an input lets the pointer through (passThrough). */
+const passThrough = (disabled: boolean, opens: unknown) => (disabled && opens ? { pointerEvents: "none" as const } : undefined);
+function Row({ label, children, strong, labelWidth = 112, htmlFor, onOpen }: { label: string; children: ReactNode; strong?: boolean; labelWidth?: number; htmlFor?: string; onOpen?: () => void }) {
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
-      <label htmlFor={htmlFor} style={{ width: labelWidth }} className={cn("shrink-0 truncate text-right", strong ? "text-[14px] font-semibold" : "text-[11.5px] text-foreground/80")}>{label}</label>
-      <div className="flex min-w-0 flex-1 items-center gap-2">{children}</div>
+    <div className="flex min-w-0 items-center gap-1.5" data-opens={onOpen ? label : undefined}
+      onDoubleClick={onOpen ? (e) => { if (!(e.target as HTMLElement).closest("button")) onOpen(); } : undefined}
+      title={onOpen ? `Double-click to open this ${label}` : undefined}>
+      <label htmlFor={htmlFor} style={{ width: labelWidth }} className={cn("shrink-0 truncate text-right", strong ? "text-[14px] font-semibold" : "text-[11.5px] text-foreground/80", onOpen && "cursor-pointer")}>{label}</label>
+      <div className={cn("flex min-w-0 flex-1 items-center gap-2", onOpen && "cursor-pointer")}>{children}</div>
     </div>
   );
 }
@@ -184,6 +194,7 @@ export default function InvoicePage() {
     isEximReceipt: Number(r.isEximReceipt) ? 1 : 0,
     inventoryReceiptId: str(r.inventoryReceiptId), inventoryReceiptNo: str(r.inventoryReceiptNo), shipmentDate: dateOnly(r.shipmentDate),
     receiptDocumentNo: str(r.receiptDocumentNo), receiptApproved: Number(r.receiptApproved) ? 1 : 0, orderId: str(r.orderId), orderNo: str(r.orderNo),
+    inventoryReceiptType: str(r.inventoryReceiptType), orderReceiptType: str(r.orderReceiptType),
     vehicleNo: str(r.vehicleNo), driverName: str(r.driverName),
     isApproved: Number(r.isApproved) ? 1 : 0, approvedAt: r.approvedAt ?? null,
     glReceiptId: str(r.glReceiptId), glReceiptNo: str(r.glReceiptNo),
@@ -235,6 +246,7 @@ export default function InvoicePage() {
       ...p,
       inventoryReceiptId: str(r.id), inventoryReceiptNo: str(r.receiptNo), shipmentDate: dateOnly(r.shipmentDate), receiptDocumentNo: str(r.documentNo),
       receiptApproved: Number(r.isApproved) ? 1 : 0, orderId: str(r.scriptId), orderNo: str(r.scriptReceiptNo),
+      inventoryReceiptType: str(r.receiptType), orderReceiptType: "",
       vehicleNo: str(r.plateNumber), driverName: str(r.driverName),
       ...(account ? { currentAccountId: str(r.currentAccountId), currentAccountCode: str(account.currentAccountCode), currentAccountName: str(account.currentAccountName) } : {}),
       ...(warehouse ? { inWarehouseId: str(r.inWarehouseId), warehouseCode: str(warehouse.warehouseCode), warehouseName: str(warehouse.warehouseName) } : {}),
@@ -276,7 +288,7 @@ export default function InvoicePage() {
     setSources(next);
     set("inventoryReceiptNo", next.map((s) => s.receiptNo).join(", "));
   };
-  const RECEIPT_FIELDS = ["inventoryReceiptId", "inventoryReceiptNo", "shipmentDate", "receiptDocumentNo", "receiptApproved", "vehicleNo", "driverName", "orderId", "orderNo"] as const;
+  const RECEIPT_FIELDS = ["inventoryReceiptId", "inventoryReceiptNo", "shipmentDate", "receiptDocumentNo", "receiptApproved", "vehicleNo", "driverName", "orderId", "orderNo", "inventoryReceiptType", "orderReceiptType"] as const;
   const clearReceiptFields = () => {
     setForm((p) => ({ ...p, ...Object.fromEntries(RECEIPT_FIELDS.map((k) => [k, emptyForm[k]])) }));
     lastSavedRef.current = { ...lastSavedRef.current, orderId: "" };
@@ -307,13 +319,14 @@ export default function InvoicePage() {
       isEximReceipt: Number(r.isEximReceipt) ? 1 : 0,
       inventoryReceiptId: str(r.id), inventoryReceiptNo: str(r.receiptNo), shipmentDate: dateOnly(r.shipmentDate), receiptDocumentNo: str(r.documentNo),
       receiptApproved: Number(r.isApproved) ? 1 : 0, orderId: str(r.orderId), orderNo: str(r.orderNo),
+      inventoryReceiptType: str(r.receiptType), orderReceiptType: str(r.orderReceiptType),
       vehicleNo: str(r.vehicleNo), driverName: str(r.driverName),
     }));
     // The receipt's own Order is the saved one for comparison.
     lastSavedRef.current = { ...lastSavedRef.current, orderId: str(r.orderId) };
     return true;
   };
-  const selectOrder = (o: any) =>setForm((p) => ({ ...p, orderId: str(o.id), orderNo: str(o.receiptNo) }));
+  const selectOrder = (o: any) =>setForm((p) => ({ ...p, orderId: str(o.id), orderNo: str(o.receiptNo), orderReceiptType: str(SUBCONTRACT_ORDER_TYPE) }));
 
   // ── Save ───────────────────────────────────────────────────────────────────────────────────────
   const save = async () => {
@@ -369,6 +382,12 @@ export default function InvoicePage() {
   const hasJournal = !!form.glReceiptId;
   const [reverseOpen, setReverseOpen] = useState(false);
   const openJournal = (id: number | string) => navigateOrOpenTab(router, `${GL_RECEIPT_PATH}?id=${id}&mode=view`);
+  // Integration references: double-click opens the linked receipt / order on its own screen (by record id
+  // + its document type). Nothing when unknown, or for a consolidated invoice's several receipts.
+  const receiptHref = consolidated ? null : inventoryReceiptHref(receiptId, form.inventoryReceiptType);
+  const orderRefHref = orderHref(form.orderId, form.orderReceiptType);
+  const openReceiptRef = receiptHref ? () => navigateOrOpenTab(router, receiptHref) : undefined;
+  const openOrderRef = orderRefHref ? () => navigateOrOpenTab(router, orderRefHref) : undefined;
   const journal = async () => {
     if (!invoiceId) return;
     if (hasJournal) { openJournal(form.glReceiptId); return; }
@@ -422,6 +441,7 @@ export default function InvoicePage() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <ListButton href={`/legacy-erp/receipt-invoices-list?receiptType=${receiptType}`} className="h-7 text-xs" />
           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={newRecord}><FilePlus2 className="mr-1.5 h-3.5 w-3.5" />New</Button>
           {invoiceId && !isApproved && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={approve} disabled={busy}><CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />Approve</Button>}
           {isApproved && !hasJournal && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={unapprove} disabled={busy}><RotateCcw className="mr-1.5 h-3.5 w-3.5" />Unapprove</Button>}
@@ -529,21 +549,21 @@ export default function InvoicePage() {
                   </Group>
                 </div>
                 <Group title="Integration" className="self-start">
-                  <Row label="Order" labelWidth={110}>
+                  <Row label="Order" labelWidth={110} onOpen={openOrderRef}>
                     {/* The linked receipt's Subcontract Order (IM_Receipt.ScriptId). */}
                     <InputGroup className="h-6">
-                      <InputGroupInput aria-label="Order" readOnly value={form.orderNo} placeholder={receiptId ? "Subcontract Order..." : "Select a receipt first"} className="h-6 font-mono text-[12px]" />
+                      <InputGroupInput aria-label="Order" readOnly style={passThrough(readOnly, openOrderRef)} value={form.orderNo} placeholder={receiptId ? "Subcontract Order..." : "Select a receipt first"} className="h-6 font-mono text-[12px]" />
                       <InputGroupAddon align="inline-end">
                         {form.orderId && !readOnly && !receiptLocked && (
-                          <Button type="button" variant="ghost" size="icon" className="h-5 w-5" aria-label="Clear order" onClick={() => setForm((p) => ({ ...p, orderId: "", orderNo: "" }))}><X className="h-3.5 w-3.5" /></Button>
+                          <Button type="button" variant="ghost" size="icon" className="h-5 w-5" aria-label="Clear order" onClick={() => setForm((p) => ({ ...p, orderId: "", orderNo: "", orderReceiptType: "" }))}><X className="h-3.5 w-3.5" /></Button>
                         )}
                         <Button type="button" variant="ghost" size="icon" className="h-5 w-5" aria-label="Search Subcontract Orders" disabled={readOnly || receiptLocked || !receiptId} onClick={() => setOrderLookupOpen(true)}><Search className="h-3.5 w-3.5" /></Button>
                       </InputGroupAddon>
                     </InputGroup>
                   </Row>
-                  <Row label="Inventory Receipt" labelWidth={110}>
+                  <Row label="Inventory Receipt" labelWidth={110} onOpen={openReceiptRef}>
                     <InputGroup className="h-6">
-                      <InputGroupInput aria-label="Inventory Receipt" readOnly value={form.inventoryReceiptNo} placeholder={`${cfg.label}...`} className="h-6 font-mono text-[12px]" />
+                      <InputGroupInput aria-label="Inventory Receipt" readOnly style={passThrough(readOnly, openReceiptRef)} value={form.inventoryReceiptNo} placeholder={`${cfg.label}...`} className="h-6 font-mono text-[12px]" />
                       <InputGroupAddon align="inline-end">
                         <Button type="button" variant="ghost" size="icon" className="h-5 w-5" aria-label="Search Inventory Receipts" disabled={readOnly || consolidated} onClick={() => setReceiptLookupOpen(true)}><Search className="h-3.5 w-3.5" /></Button>
                       </InputGroupAddon>

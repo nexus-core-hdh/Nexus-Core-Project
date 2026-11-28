@@ -1,8 +1,17 @@
 "use client";
 
 import * as React from "react";
-import { usePathname } from "@/lib/app-navigation";
-import { isWorkspaceRoute } from "@/lib/workspace/registry";
+import { usePathname, useSelectedLayoutSegments } from "@/lib/app-navigation";
+import { findWorkspaceModule, isWorkspaceRoute } from "@/lib/workspace/registry";
+import { RouteScreenSlot } from "@/lib/workspace/route-screens";
+
+/** The app path of the route tree below the (auth) layout when it is exactly a route-loaded screen; else null. */
+export function routeLoadedTreePath(segments: string[] | null | undefined): string | null {
+  if (!segments) return null;
+  // Route groups "(x)" and Next's internal page/default markers ("__PAGE__", "__DEFAULT__") add no URL segment.
+  const path = "/" + segments.filter((s) => !s.startsWith("(") && !s.startsWith("__")).join("/");
+  return findWorkspaceModule(path)?.routeLoaded ? path : null;
+}
 import { WorkspaceContentStack } from "@/components/layout/workspace/workspace-content-stack";
 import { useRecordTabSync } from "@/hooks/use-record-tab-sync";
 
@@ -50,6 +59,22 @@ export function ContentContainer({ children }: { children: React.ReactNode }) {
     ? "@container/main min-w-0 flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-[var(--content-padding)] w-full max-w-none mx-0"
     : "@container/main min-w-0 flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-[var(--content-padding)] xl:group-data-[theme-content-layout=centered]/layout:container xl:group-data-[theme-content-layout=centered]/layout:mx-auto";
 
-  return <div className={className}>{workspaceRoute ? <WorkspaceContentStack /> : children}</div>;
+  // Route-loaded screens (lib/workspace/route-screens.tsx) register through their own route: when Next's
+  // CURRENT route tree (not the URL, which tab switches move with history.replaceState) is exactly such
+  // a screen, its route children render in a hidden slot where the screen's generated template.tsx
+  // registers the page component instead of mounting it. Any other route tree is discarded as before —
+  // e.g. the Dashboard's page is never mounted invisibly behind a workspace tab.
+  const registerPath = routeLoadedTreePath(useSelectedLayoutSegments());
+
+  return (
+    <div className={className}>
+      {workspaceRoute ? (
+        <>
+          <WorkspaceContentStack />
+          {registerPath && <RouteScreenSlot path={registerPath}>{children}</RouteScreenSlot>}
+        </>
+      ) : children}
+    </div>
+  );
 }
 

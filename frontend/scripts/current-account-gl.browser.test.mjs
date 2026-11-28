@@ -54,6 +54,9 @@ const STUBS = {
   "@/hooks/use-workspace-record-id": `exports.useWorkspaceRecordId = () => {};`,
   "@/hooks/use-workspace-dirty": `exports.useWorkspaceDirty = () => {};`,
   "@/hooks/use-workspace-tab-title": `exports.useWorkspaceRecordLabel = () => {};`,
+  // The toolbar's List button (components/shared/list-button.tsx) — navigation only.
+  "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} });`,
+  "@/lib/workspace/navigate": `exports.openListTab = (_r, href) => (window.__nav = window.__nav || []).push(href); exports.navigateOrOpenTab = (_r, href) => (window.__nav = window.__nav || []).push(href);`,
   "@/hooks/use-master-lookup-field": `exports.useMasterLookupField = (key, _cb, path) => ({ openFullScreen: () => (window.__calls = window.__calls || []).push(["openFullScreen", key, path]) });`,
   "./_components/satellite-grid-tab": `exports.SatelliteGridTab = () => null;`,
   "./_components/totals-tab": `exports.TotalsTab = () => null;`,

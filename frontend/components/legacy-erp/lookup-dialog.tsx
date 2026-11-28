@@ -27,15 +27,19 @@ export function LookupDialog<T>({ open, onOpenChange, title, fetchOptions, getLa
   const [search, setSearch] = useState("");
   const [options, setOptions] = useState<T[]>([]);
   const [loading, setLoading] = useState(false);
+  // A failed search is shown as the error it is — never as "No results found."
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) { setSearch(""); setOptions([]); return; }
+    if (!open) { setSearch(""); setOptions([]); setError(null); return; }
     let cancelled = false;
     setLoading(true);
     const timer = setTimeout(async () => {
       try {
         const r = await fetchOptions(search);
-        if (!cancelled) setOptions(r);
+        if (!cancelled) { setOptions(r); setError(null); }
+      } catch (e: any) {
+        if (!cancelled) { setOptions([]); setError(e?.message || "Could not load"); }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -48,7 +52,7 @@ export function LookupDialog<T>({ open, onOpenChange, title, fetchOptions, getLa
     <CommandDialog open={open} onOpenChange={onOpenChange} title={title} description={`Search ${title}`}>
       <CommandInput placeholder={`Search ${title}...`} value={search} onValueChange={setSearch} />
       <CommandList>
-        <CommandEmpty>{loading ? "Searching..." : "No results found."}</CommandEmpty>
+        <CommandEmpty>{loading ? "Searching..." : error ? <span role="alert" className="text-destructive">Couldn&apos;t load {title}: {error}</span> : "No results found."}</CommandEmpty>
         <CommandGroup heading={title}>
           {options.map((item) => (
             // value drives cmdk's own client-side fuzzy match on top of our server-side

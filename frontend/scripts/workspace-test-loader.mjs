@@ -18,7 +18,9 @@ const STUBS = {
   "@/lib/auth": "export const getCurrentUser = () => globalThis.__currentUser ?? null;",
   // Same shape transformMenuItem produces (title/href/isComing/items); icons are irrelevant here.
   "@/components/layout/sidebar/nav-main": `export const transformMenuItem = (i) => ({ title: i.title, href: i.href, isComing: !!i.isComing, isNew: !!i.isNew, ...(i.items?.length ? { items: i.items.map(transformMenuItem) } : {}) });
-    export const mergeAdministrationExtras = (g) => g;`,
+    // The real move of General Settings into Administration (administration-screens.ts); the client-only extras are left out.
+    import { moveToAdministration } from "@/components/layout/sidebar/administration-screens";
+    export const mergeAdministrationExtras = (g) => moveToAdministration(g);`,
   "@/lib/finance-erp/nav": "export const mergeFinanceErpModule = (g) => g;",
   // lib/app-navigation (company-slug aware) wraps next/navigation's router too; the tests never navigate.
   "next/navigation": "export const usePathname = () => null; export const useSearchParams = () => new URLSearchParams(); export const useParams = () => ({}); export const useRouter = () => ({ push() {}, replace() {}, prefetch() {}, back() {}, forward() {}, refresh() {} }); export const redirect = () => {}; export const notFound = () => {};",

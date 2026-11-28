@@ -1,13 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useGridColumns } from "@/hooks/use-grid-columns";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
-import { ClipboardList, Save, Plus, Trash2, Search, ArrowDownToLine, ChevronDown, Image as ImageIcon, Ruler, Pencil, Copy, Hash, AlertTriangle, Boxes, FileText, RefreshCw, Printer } from "lucide-react";
+import { ClipboardList, Save, Plus, Trash2, Search, ArrowDownToLine, ChevronDown, Image as ImageIcon, Ruler, Pencil, Copy, Hash, AlertTriangle, Boxes, FileText, RefreshCw, Printer, FileBarChart, History as HistoryIcon, X } from "lucide-react";
 import { openWorkOrderOrderForm } from "@/components/legacy-erp/work-order-order-form";
+import { openWorkOrderSummary } from "@/components/legacy-erp/work-order-summary";
+import { WorkOrderHistoryDialog } from "@/components/legacy-erp/work-order-history-dialog";
 import { materialRequirementActions } from "@/components/legacy-erp/yarn-requirement-report";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
@@ -38,6 +42,12 @@ import { CustomizedFieldsPanel, type CustomizedFieldsHandle } from "@/components
 
 import { DatePicker } from "@/components/ui/date-picker";
 import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
+import { linesForProductionColor, styleBomFallbackLines } from "@/lib/plm/style-bom-rows";
+import {
+  applyMatchingColourProposals, cellSignature, latestBomTypeLines, materialIndexes, materialKeyOf, otherMappingsInCell, positionalColourProposals, productionRowsToAdd, rebaseCellEdit,
+  setCellMapping, unplacedColours, withRealColours, missingColorwayRows, remapFromSingleRow, MATCHING_COLOUR_LINE_TYPES,
+  missingStyleLines, styleLineIdentity,
+} from "@/lib/plm/production-colour-mapping";
 const CURRENT_ACCOUNTS_LIST_PATH = "/legacy-erp/current-accounts-list";
 const OUTER_TABS = ["General", "Detail", "General Explanation", "Customized Fields"];
 const SECONDARY_TABS = [
@@ -104,11 +114,12 @@ const DISCOUNT_TYPE_OPTIONS = [{ value: 0, label: "Percent" }, { value: 1, label
 const YES_NO_OPTIONS = [{ value: 0, label: "No" }, { value: 1, label: "Yes" }];
 const SHIPMENT_TYPE_OPTIONS = [{ value: 0, label: "Not Specified" }, { value: 1, label: "By Sea" }, { value: 2, label: "By Air" }, { value: 3, label: "By Land" }];
 
-// One Style Info row = one MA_WorkOrderItem. styleCardId/styleCode/styleName/routeCode/customerLabel
-// are in-memory display fields resolved from the real Prisma StyleCard — per Global Rule #5, no
-// bridge column exists between legacy MA_WorkOrder (bigint) and Prisma StyleCard (uuid), so on
-// reload only the already-copied display values below come back, not a re-resolved StyleCard
-// object; sizes/BOM-transfer require re-selecting the Style Card once per edit session.
+// One Style Info row = one MA_WorkOrderItem. styleCardId is the row's REAL selected Style Card: row 1's
+// is MA_WorkOrder.StyleCardId (it drives BOM / C/S Details / sizes), and every row's own is
+// MA_WorkOrderItem.StyleCardId (staged migration 20261127000000_work_order_item_style_card).
+// styleCode/styleName/routeCode are display values resolved from that Style Card on load — never
+// inferred from the saved Explanation / Special Code text. A row with text but no styleCardId is NOT
+// linked and is shown as such (unlinkedStyleRows).
 type StyleRow = {
   id: string; recId?: number;
   styleCardId: string; styleCode: string; styleName: string;
@@ -120,6 +131,13 @@ const blankStyleRow = (): StyleRow => ({
   id: uid(), styleCardId: "", styleCode: "", styleName: "", explanation: "", specialCode: "", routeCode: "",
   forexUnitPrice: 0, unitPrice: 0, packageQuantity: 0, customerOrderNo: "", partOrderNo: "", shipmentDate: "",
 });
+/** What Save writes for the Style rows (order, each row's own Style Card link and its editable values) —
+ *  compared against the last loaded/saved state for the unsaved-changes flag. Display values resolved
+ *  from the Style Card (code, name, Route Code) and client row ids are not changes. */
+const styleRowsKey = (rows: StyleRow[]) => JSON.stringify(rows.map((r) => [
+  r.styleCardId, r.explanation, r.specialCode, r.customerOrderNo, r.partOrderNo,
+  Number(r.forexUnitPrice) || 0, Number(r.unitPrice) || 0, Number(r.packageQuantity) || 0, r.shipmentDate,
+]));
 
 // One Color row, pivoted from N flat MA_WorkOrderItemVariant rows (one per selected Size) via the
 // Explanation="Color‖Size" composite key — see work-order.service.ts's own comment on this.
@@ -243,6 +261,12 @@ export default function WorkOrderPage() {
   const [lastSaved, setLastSaved] = useState(emptyHeader);
 
   const [styleRows, setStyleRows] = useState<StyleRow[]>([blankStyleRow()]);
+  // The Style rows as last loaded / saved (styleRowsKey) — any difference is an unsaved change.
+  const [savedStyleRowsKey, setSavedStyleRowsKey] = useState(() => styleRowsKey([blankStyleRow()]));
+  // Rows carrying Style text (Explanation / Special Code) without a selected Style Card — NOT linked.
+  const unlinkedStyleRowIds = useMemo(() => new Set(styleRows
+    .filter((r) => !r.styleCardId && !!(r.explanation.trim() || r.specialCode.trim()))
+    .map((r) => r.id)), [styleRows]);
   const [styleCardFull, setStyleCardFull] = useState<any>(null); // full detail of styleRows[0]'s StyleCard, for sizes/washCare/gallery
   // Which SIZE COLUMNS appear (selectedSizes below) and what QUANTITY VALUE sits in each cell
   // (qtyRows, further down) are two intentionally separate pieces of state — column structure is
@@ -272,6 +296,8 @@ export default function WorkOrderPage() {
   const [bomTransfer, setBomTransfer] = useState<{ token: number; linesByType: Record<string, any[]> } | null>(null);
   const [bomDirty, setBomDirty] = useState(false);
   const bomSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+  // Re-mounts BomTab (its key) so it re-reads the saved BOM — after C/S Details wrote mappings.
+  const refreshBomTab = () => setBomReloadTick((t) => t + 1);
   // Customized Fields (User Defined Fields, entity "WorkOrder") — stored by this screen's Save
   // below, after the header and before the reload, same as the BOM.
   const udfRef = useRef<CustomizedFieldsHandle>(null);
@@ -293,7 +319,13 @@ export default function WorkOrderPage() {
   // material with no linked Fabric/Trim Card still gets its own column instead of disappearing.
   const [bomMaterialGroups, setBomMaterialGroups] = useState<{
     key: string; lineType: string; materialLabel: string; fabricInventoryId: number | null; variant: string; rows: any[]; mainFabric: boolean;
+    // Positions of `rows` in bomLinesByType[lineType].lines — what a mapping edit changes.
+    indexes: number[];
   }[]>([]);
+  // Every line of each type exactly as loaded (own BOM, else the Style Card fallback), in order —
+  // a C/S Details mapping edit saves the WHOLE type from a fresh copy of this list, so no line is
+  // ever dropped, reordered or has its fields thinned out.
+  const [bomLinesByType, setBomLinesByType] = useState<Record<string, { source: "own" | "style"; lines: any[] }>>({});
   const [colorCards, setColorCards] = useState<{ id: string; code: string; name: string }[]>([]);
   useEffect(() => {
     plmApi.colors.list().then((r: any) => setColorCards(Array.isArray(r) ? r : [])).catch(() => {});
@@ -308,84 +340,59 @@ export default function WorkOrderPage() {
   // exact same shape a real MA_RecipeItem row already has (inventoryId/variant1/variant2/
   // colorCardId/quantity/unitId/price/wastage) so nothing downstream needs to know or care which
   // source a group's rows came from.
+  // Several loads can overlap (opening the record, the Style Card link resolving, Production Colors
+  // being typed, a save's reload): only the most recently STARTED one may set state, so an older
+  // pass that happens to finish last (e.g. one that ran before the Style Card link was known and
+  // therefore found no fallback lines) can never overwrite newer data.
+  // The Production Colors as SAVED (load()) — the ONE → 2+ re-map (remapFrom) compares the screen with them.
+  const [savedProductionColors, setSavedProductionColors] = useState<string[]>([]);
+  const bomLoadSeq = useRef(0);
   const loadBomMaterialGroups = async (id: number) => {
+    const seq = ++bomLoadSeq.current;
     try {
       const lineTypes = ["fabric", "trim", "ornament", "process"] as const;
       const ownResults = await Promise.all(lineTypes.map((lt) => legacyErpApi.workOrders.listBom(id, lt).catch(() => [])));
-      const needsFallback = lineTypes.some((_, i) => !(Array.isArray(ownResults[i]) && (ownResults[i] as any[]).length));
+      // Per type: initialized (its own header — possibly emptied on purpose) or never initialized.
+      const bomStatus: any = await legacyErpApi.workOrders.bomStatus(id).catch(() => null);
       const styleCardIdForFallback = styleRows[0]?.styleCardId;
       const styleLinesByType: Record<string, any[]> = { fabric: [], trim: [], ornament: [], process: [] };
-      if (needsFallback && styleCardIdForFallback) {
+      // The Style Card BOM: shown (read-only) for a type this Work Order never initialized.
+      if (styleCardIdForFallback) {
         try {
           const styleBom: any = await plmApi.styleBom.get(styleCardIdForFallback);
           for (const l of Array.isArray(styleBom) ? styleBom : []) (styleLinesByType[l.lineType] ||= []).push(l);
         } catch { /* best-effort — no Style Card fallback available */ }
       }
-      // Production Color rows already on screen — this function is only ever invoked (see the
-      // qtyColorsKey-keyed effect above) once qtyRows itself is current, so reading it directly
-      // here always reflects the right set, including right after auto-population resolves.
-      const productionColors = qtyRows.map((r) => r.color).map((c) => c.trim()).filter(Boolean);
-      const map = new Map<string, { key: string; lineType: string; materialLabel: string; fabricInventoryId: number | null; variant: string; rows: any[]; mainFabric: boolean }>();
+      const map = new Map<string, { key: string; lineType: string; materialLabel: string; fabricInventoryId: number | null; variant: string; rows: any[]; mainFabric: boolean; indexes: number[] }>();
+      const linesByType: Record<string, { source: "own" | "style"; lines: any[] }> = {};
       lineTypes.forEach((lt, i) => {
         const ownLines = Array.isArray(ownResults[i]) ? (ownResults[i] as any[]) : [];
-        // Style Card BOM's own multi-color feature (bom-tab.tsx's extraColorCardIds) saves one
-        // material as SEVERAL raw StyleBomLine rows sharing the same variant1 (one per selectable
-        // Material Color). Reference-ERP behavior (screenshot-verified): those colors auto-fill
-        // the Work Order's cells immediately — a material with exactly ONE color broadcasts it to
-        // every Production Color row, and a material whose OWN distinct color count matches the
-        // row count zips them 1:1 in order. Generalized as one CYCLE rule (colorCardId = this
-        // material's Nth distinct color, N = row index mod its own color count) so both evidenced
-        // cases fall out of the same code path with no special-casing, and a material with no
-        // colorCardId at all still collapses to a single common/unmapped row exactly as before.
-        // This is purely a DISPLAY default over the Style Card fallback — nothing is written to
-        // the Work Order's own BOM until the user actually edits a cell (setMaterialColorForCell's
-        // existing implicit-promotion path), so it can never silently overwrite real saved data.
-        const lines = ownLines.length ? ownLines : (() => {
-          const byVariant = new Map<string, any[]>();
-          for (const l of styleLinesByType[lt]) {
-            const k = String(l.variant || "").trim().toLowerCase() || `card:${l.fabricInventoryId}`;
-            (byVariant.get(k) ?? byVariant.set(k, []).get(k)!).push(l);
-          }
-          const out: any[] = [];
-          for (const styleLinesForMaterial of byVariant.values()) {
-            const distinctColors: any[] = [];
-            const seen = new Set<string>();
-            for (const l of styleLinesForMaterial) {
-              const cid = l.colorCardId || "";
-              if (cid && seen.has(cid)) continue;
-              if (cid) seen.add(cid);
-              distinctColors.push(l);
-            }
-            const base = distinctColors[0];
-            if (!base) continue;
-            const toRow = (l: any, variant2: string, rowIdx: number) => ({
-              id: `${l.id}-${rowIdx}`, inventoryId: l.fabricInventoryId ?? null, variant1: l.variant || "", variant2,
-              colorCardId: l.colorCardId || "", quantity: num(l.quantity), unitId: l.unitId ?? null,
-              price: num(l.unitPrice), wastage: (Number(l.wastePct) || 0) + (Number(l.dyeWastagePct) || 0) + (Number(l.otherWastagePct) || 0),
-              mainFabric: !!l.mainFabric,
-            });
-            if (distinctColors.some((l) => l.colorCardId) && productionColors.length) {
-              productionColors.forEach((rowColor, idx) => out.push(toRow(distinctColors[idx % distinctColors.length], rowColor, idx)));
-            } else {
-              out.push(toRow(base, "", 0));
-            }
-          }
-          return out;
-        })();
-        for (const l of lines) {
+        // Explicit Production Color mapping only: a Style Card fallback line has no Production
+        // Color (Variant-2 blank), so it shows in no C/S cell until a user maps it — never
+        // cycled, wrapped or broadcast to every row (the same rule Requirements charges by).
+        // Rows sharing a Variant-1 (e.g. two Fabric rows both "F1") land in that ONE column.
+        // Work Order BOM independence: its own saved lines; an initialized-but-empty type stays EMPTY;
+        // only a type it never initialized shows the Style Card BOM — a read-only preview ("style"):
+        // its coloured lines are shown pending, and the Work Order's Save creates that type's own BOM from them.
+        const initialized = ownLines.length > 0 || !!bomStatus?.[lt]?.initialized;
+        const lines = initialized ? ownLines : styleBomFallbackLines(styleLinesByType[lt]);
+        linesByType[lt] = { source: initialized ? "own" : "style", lines };
+        lines.forEach((l, index) => {
           const v1 = String(l.variant1 || "").trim();
-          if (!v1 && l.inventoryId == null) continue;
+          if (!v1 && l.inventoryId == null) return;
           // Own MA_RecipeItem rows carry this as isMaster (the DB column's real name, mirroring
           // bom-tab.tsx's own `mainFabric: !!l.isMaster` for Work Order mode); Style Card fallback
           // rows were already normalized to `mainFabric` above. Either source flows into the same
           // per-GROUP flag below, which is what the final sort keys off of.
-          const isMainFabric = ownLines.length ? !!l.isMaster : !!l.mainFabric;
-          const key = v1 ? `${lt}:variant:${v1.toLowerCase()}` : `${lt}:card:${l.inventoryId}`;
+          const isMainFabric = initialized ? !!l.isMaster : !!l.mainFabric;
+          const key = materialKeyOf(l, lt)!;
           const existing = map.get(key);
-          if (existing) { existing.rows.push(l); existing.mainFabric = existing.mainFabric || isMainFabric; }
-          else map.set(key, { key, lineType: lt, materialLabel: v1 || `Item #${l.inventoryId}`, fabricInventoryId: l.inventoryId ?? null, variant: v1, rows: [l], mainFabric: isMainFabric });
-        }
+          if (existing) { existing.rows.push(l); existing.indexes.push(index); existing.mainFabric = existing.mainFabric || isMainFabric; }
+          else map.set(key, { key, lineType: lt, materialLabel: v1 || `Item #${l.inventoryId}`, fabricInventoryId: l.inventoryId ?? null, variant: v1, rows: [l], indexes: [index], mainFabric: isMainFabric });
+        });
       });
+      if (seq !== bomLoadSeq.current) return; // superseded by a newer load
+      setBomLinesByType(linesByType);
       // "Main Fabric" (Style BOM's own existing checkbox, e.g. marked on Terry/Rib) always sorts
       // first, ahead of every other material — a fixed priority independent of BOM entry order.
       // Array.from + sort is stable in every JS engine this app targets, so within each partition
@@ -411,43 +418,235 @@ export default function WorkOrderPage() {
   // moments after they were first computed.
   const qtyColorsKey = useMemo(() => qtyRows.map((r) => r.color.trim()).join("‖"), [qtyRows]);
   useEffect(() => { if (woId) loadBomMaterialGroups(woId); }, [woId, styleRows[0]?.styleCardId, qtyColorsKey]);
+  // The workspace keeps this screen mounted while other tabs are used, so its BOM copy goes stale
+  // when e.g. the linked Style Card's BOM is edited and saved in another tab. Reload it whenever
+  // this Work Order's tab becomes the active tab again.
+  const isActiveWorkspaceTab = useWorkspaceStore((s) => !tabCtx || s.activeKey === tabCtx.tabKey);
+  const wasActiveTab = useRef(isActiveWorkspaceTab);
+  useEffect(() => {
+    if (isActiveWorkspaceTab && !wasActiveTab.current && woId) loadBomMaterialGroups(woId);
+    wasActiveTab.current = isActiveWorkspaceTab;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveWorkspaceTab]);
   // Choose Color lookup dialog for a C/S Details material cell (group + the row's own Color text).
   const [matColorLookupTarget, setMatColorLookupTarget] = useState<{ groupKey: string; rowColor: string } | null>(null);
-  const setMaterialColorForCell = async (group: (typeof bomMaterialGroups)[number], rowColor: string, colorCardId: string) => {
-    if (!woId) { toast.error("Save the Work Order first"); return; }
-    const key = rowColor.trim().toLowerCase();
-    const isSplit = group.rows.some((r: any) => String(r.variant2 || "").trim() !== "");
-    const existingRow = group.rows.find((r: any) => String(r.variant2 || "").trim().toLowerCase() === key);
-    const groupsOfType = bomMaterialGroups.filter((g) => g.lineType === group.lineType);
-    const lines: any[] = [];
-    for (const g of groupsOfType) {
-      for (const r of g.rows) {
-        if (g.key === group.key && existingRow && r.id === existingRow.id) {
-          lines.push({ ...r, colorCardId });
-        } else if (g.key === group.key && !existingRow && !isSplit && r.id === group.rows[0].id) {
-          // Material was still "common" (one row, blank Production Color) — repurpose that ONE
-          // row into the first mapping instead of leaving it behind as a stale common row
-          // alongside the new color-specific one (same rule the BOM matrix's own
-          // splitToProductionColor already enforces: never both common AND color-mapped at once,
-          // which would double-count every color against this material's total quantity).
-          lines.push({ ...r, variant2: rowColor, colorCardId });
-        } else {
-          lines.push({ ...r });
-        }
-      }
-    }
-    if (!existingRow && isSplit) {
-      const template = group.rows[0];
-      lines.push({ ...template, variant2: rowColor, colorCardId });
+  // The full line list of one type as it is on the server NOW (production-colour-mapping.ts
+  // latestBomTypeLines): ONLY the Work Order's own BOM — its saved lines, or [] when the type is
+  // initialized but empty. A type it never initialized is "uninitialized": mapping saves are refused
+  // (Transfer from Style Card first) — they never copy the Style Card BOM in. `workOrderId` is passed
+  // explicitly so a just-created Work Order (woId state not yet updated) can be used from save().
+  const latestTypeLines = (workOrderId: number, lineType: string) => latestBomTypeLines({
+    listOwn: async () => { const r: any = await legacyErpApi.workOrders.listBom(workOrderId, lineType as any); return Array.isArray(r) ? r : []; },
+    isInitialized: async () => {
+      const s: any = await legacyErpApi.workOrders.bomStatus(workOrderId).catch(() => null);
+      return s && s[lineType] ? !!s[lineType].initialized : null;
+    },
+  });
+  // A Material Color → Production Color mapping is stored ONLY on the Work Order's own BOM lines
+  // (MA_RecipeItem.Variant2); StyleBomLine has no such field, and the Style Card BOM is never copied in
+  // behind the user's back (fabric-yarn-requirements.service.ts updateRequirementLine). So SAVING a
+  // mapping needs the Work Order's own BOM; READING does not — C/S Details, Requirements, Cutting and
+  // Planning already use the Style Card BOM as a read-only fallback (resolveBomLines).
+  const uninitializedMessage = (lineType: string) =>
+    `This Work Order has no ${lineType} BOM of its own yet (C/S Details and Requirements are using the Style Card's ${lineType} BOM, read-only). Save the Work Order: its own ${lineType} BOM is then created from the Style Card with the matching colours mapped — after that a colour can be chosen here. Nothing was changed.`;
+
+  type MappingEdit = (latest: any[]) => { ok: true; lines: any[] } | { ok: false; message: string };
+  // Saves one type's mapping change. `edit` is applied to the LATEST server lines (never to the copy
+  // C/S Details loaded earlier) and decides per cell whether the change still holds — an unrelated
+  // BOM change elsewhere no longer blocks it, a change to that very cell still refuses it (with a
+  // reload). Never drops/reorders a line or changes a line's colour (production-colour-mapping.ts).
+  // The BOM tab (BomTab) keeps its OWN copy of these lines and saves all of them with the Work
+  // Order's Save. So (1) while it holds unsaved edits, a mapping change here is refused — either
+  // write would otherwise overwrite the other (e.g. bring back a mapping cleared here); and (2) after
+  // every mapping write here, the BOM tab is reloaded (refreshBomTab) so its panel/grid show — and
+  // later save — what is actually saved, never its stale copy.
+  const saveTypeMapping = async (lineType: string, edit: MappingEdit, successMessage: string | null, workOrderId: number | null = woId) => {
+    if (!workOrderId) { toast.error("Save the Work Order first"); return false; }
+    if (bomDirty) {
+      toast.error("The BOM tab has unsaved changes. Save the Work Order first, then change the mapping here — nothing was changed.");
+      return false;
     }
     try {
-      await legacyErpApi.workOrders.upsertBom(woId, group.lineType as any, lines);
-      await loadBomMaterialGroups(woId);
-      toast.success("Material Color saved");
+      const latest = await latestTypeLines(workOrderId, lineType);
+      if (!latest.ok) {
+        toast.error(latest.reason === "uninitialized" ? uninitializedMessage(lineType) : "This Work Order's BOM could not be read. Nothing was saved — C/S Details has been reloaded.");
+        await loadBomMaterialGroups(workOrderId);
+        return false;
+      }
+      const result = edit(latest.lines);
+      if (!result.ok) {
+        toast.error(result.message);
+        await loadBomMaterialGroups(workOrderId);
+        return false;
+      }
+      await legacyErpApi.workOrders.upsertBom(workOrderId, lineType as any, result.lines);
+      await loadBomMaterialGroups(workOrderId);
+      refreshBomTab();
+      if (successMessage) toast.success(successMessage);
+      return true;
     } catch (e: any) {
-      toast.error(e.message || "Failed to save Material Color");
+      toast.error(e.message || "Failed to save the Material Color mapping");
+      return false;
     }
   };
+
+  // What one cell holds on screen right now — compared with the server's cell before saving.
+  const seenCellOf = (group: (typeof bomMaterialGroups)[number], rowColor: string) =>
+    cellSignature(bomLinesByType[group.lineType]?.lines ?? [], group.indexes, rowColor);
+  const colourLabel = (id: unknown) => { const cc = colorCards.find((c) => c.id === id); return cc ? cc.code || cc.name : "—"; };
+  const cellChangedMessage = (group: (typeof bomMaterialGroups)[number], rowColor: string) =>
+    `${group.materialLabel} for ${rowColor} was changed since C/S Details was loaded (saved elsewhere). Nothing was saved — C/S Details has been reloaded with the current mapping.`;
+  const materialRemovedMessage = (group: (typeof bomMaterialGroups)[number]) =>
+    `${group.materialLabel} is no longer in this Work Order's ${group.lineType} BOM. Nothing was saved — C/S Details has been reloaded.`;
+
+  // C/S Details cell → Choose Color: maps that Material Color to this row's Production Color for
+  // this material only, ADDING to the cell — an existing mapping is never removed (Clear does that,
+  // explicitly). When the cell already holds a different colour the user confirms first, since both
+  // are then charged. Never changes another line's colour. If the cell was changed elsewhere in the
+  // meantime, the user's choice is kept and offered again against the cell's CURRENT content.
+  const [pendingCellSelect, setPendingCellSelect] = useState<{ group: (typeof bomMaterialGroups)[number]; rowColor: string; colorCardId: string; existing: string[]; seenCell?: string } | null>(null);
+  const saveCellMapping = async (group: (typeof bomMaterialGroups)[number], rowColor: string, colorCardId: string, seenCell = seenCellOf(group, rowColor)) => {
+    let changedCell: { latest: any[]; idx: number[] } | null = null;
+    const ok = await saveTypeMapping(group.lineType, (latest) => {
+      const r = rebaseCellEdit({ latest, lineType: group.lineType, materialKey: group.key, productionColor: rowColor, seenCell,
+        apply: (lines, idx) => setCellMapping(lines, idx, rowColor, colorCardId) });
+      if (r.ok) return r;
+      if (r.reason === "cell-changed") changedCell = { latest, idx: materialIndexes(latest, group.lineType, group.key) };
+      return { ok: false, message: r.reason === "material-removed" ? materialRemovedMessage(group) : cellChangedMessage(group, rowColor) };
+    }, "Material Color mapped");
+    if (!ok && changedCell) {
+      // Not discarded: ask again, showing what the cell holds now.
+      const { latest, idx } = changedCell as { latest: any[]; idx: number[] };
+      const others = otherMappingsInCell(latest, idx, rowColor, colorCardId);
+      if (others.length) setPendingCellSelect({ group, rowColor, colorCardId, existing: others.map((i) => colourLabel(latest[i]?.colorCardId)), seenCell: cellSignature(latest, idx, rowColor) });
+      else return saveCellMapping(group, rowColor, colorCardId, cellSignature(latest, idx, rowColor));
+    }
+    return ok;
+  };
+  const setMaterialColorForCell = (group: (typeof bomMaterialGroups)[number], rowColor: string, colorCardId: string) => {
+    const loaded = bomLinesByType[group.lineType]?.lines ?? [];
+    const others = otherMappingsInCell(loaded, group.indexes, rowColor, colorCardId);
+    if (!others.length) return saveCellMapping(group, rowColor, colorCardId);
+    setPendingCellSelect({ group, rowColor, colorCardId, existing: others.map((i) => colourLabel(loaded[i]?.colorCardId)) });
+  };
+
+  // Automatic mapping rule (production-colour-mapping.ts positionalColourProposals): with ONE Production
+  // Color every Material Color of each Fabric/Trim material maps to it; with 2+, each material's Nth
+  // Material Color (Style Card BOM order) → the Nth Production Color row, no wrap. The same rule for the
+  // pending cells, the Work Order's Save and Refresh Style Card → Add. Mapping is fully automatic: there
+  // is no separate manual action and no per-assignment clear — picking a colour in a cell still adds one.
+  const productionColorsNow = useMemo(() => qtyRows.map((r) => r.color.trim()).filter(Boolean), [qtyRows]);
+  // The linked Style Card had NO production colours to fill the still-empty C/S Details grid with (no
+  // Colorways, no coloured Main Fabric BOM line) — its Style Number, for the explanation shown in C/S
+  // Details. Set only by the fill points below (create from Style Card, Style selection, reopening an
+  // untouched Work Order, Refresh Style Card); nothing is ever invented in its place.
+  const [styleColourGap, setStyleColourGap] = useState<string | null>(null);
+  // Records the outcome of a fill attempt for `card` (null rows = the Style Card had no colours).
+  const noteStyleColours = (card: any, rows: QtyRow[] | null) => setStyleColourGap(card && !rows?.length ? String(card.styleNumber || card.title || "the linked Style Card") : null);
+  // Why C/S Details has no Production Colors, and how to get them: the linked Style Card is their only
+  // source (its Colorways, else the colours of its Main Fabric BOM lines) — see resolveQtyRowsForStyleCard.
+  const noProductionColoursMessage = styleColourGap
+    ? `Style Card ${styleColourGap} has no production colours to fill C/S Details with: add its Colorways (Style Card → General → Colorways, then Save General Info) — or give its Main Fabric BOM line a colour — and click Refresh Style Card (⟳ beside the Style Name). Or enter the colours here with Add Color.`
+    : "Enter the Production Colors on C/S Details first (Add Color).";
+  const colourNameOf = (id: string) => colorCards.find((c) => c.id === id)?.name ?? null;
+  // Each variant's colour ORDER for the rule is the Work Order's OWN BOM line order (user decision
+  // 2026-11-27 — its own BOM is authoritative; e.g. W/O-000217 F2: NAVY BLUE 1st, OXFORD TAN 2nd); for a
+  // type it never initialized, the Style Card's lines (the lines Save would create).
+  // The lines the rule reads per Fabric/Trim type: the Work Order's own lines ("own" — an initialized but
+  // emptied type has none, so it stays empty), or for a type it never initialized the Style Card's lines
+  // ("style" — Save creates that type's own BOM from them with the mapping). Every unmapped colour is
+  // proposed; explicit mappings are never changed — except the ONE → 2+ re-map below.
+  // ONE → 2+ Production Colors (user decision 2026-11-27): while the Work Order was SAVED with a single
+  // Production Color, the one-row rule mapped every colour to it. Once 2+ rows are on screen, the lines
+  // mapped to that one colour are re-assigned by position (remapFromSingleRow) — shown pending, written by Save.
+  const remapFrom = useMemo(() => {
+    const saved = [...new Set(savedProductionColors.map((c) => c.trim().toLowerCase()).filter(Boolean))];
+    const now = new Set(productionColorsNow.map((c) => c.toLowerCase()));
+    return saved.length === 1 && now.size >= 2 && now.has(saved[0]) ? savedProductionColors.find((c) => c.trim().toLowerCase() === saved[0])!.trim() : null;
+  }, [savedProductionColors, productionColorsNow]);
+  const effectiveLinesByType = useMemo(() => {
+    if (!remapFrom) return bomLinesByType;
+    const out: typeof bomLinesByType = { ...bomLinesByType };
+    for (const lt of MATCHING_COLOUR_LINE_TYPES) {
+      const t = bomLinesByType[lt];
+      if (t?.source === "own") out[lt] = { ...t, lines: remapFromSingleRow(t.lines, lt, productionColorsNow, remapFrom) };
+    }
+    return out;
+  }, [bomLinesByType, productionColorsNow, remapFrom]);
+  // C/S Details shows the lines being re-mapped at their NEW row (pending), not at their saved one.
+  const displayMaterialGroups = useMemo(() => (effectiveLinesByType === bomLinesByType ? bomMaterialGroups
+    : bomMaterialGroups.map((g) => ({ ...g, rows: g.indexes.map((i, k) => effectiveLinesByType[g.lineType]?.lines[i] ?? g.rows[k]) }))),
+  [bomMaterialGroups, effectiveLinesByType, bomLinesByType]);
+  const autoMappingSources = (linesByType: typeof bomLinesByType) =>
+    MATCHING_COLOUR_LINE_TYPES
+      .filter((lt) => linesByType[lt]?.lines.length)
+      .map((lt) => ({ lineType: lt, source: linesByType[lt].source, lines: linesByType[lt].source === "style" ? withRealColours(linesByType[lt].lines) : linesByType[lt].lines }));
+  const proposalsByType = (linesByType: typeof bomLinesByType, productionColors: string[]) =>
+    autoMappingSources(linesByType)
+      .map((t) => ({ ...t, proposals: positionalColourProposals(t.lines, t.lineType, productionColors, colourNameOf) }))
+      .filter((t) => t.proposals.length);
+  // Colours the rule cannot place (more colours than Production Color rows, or the row was mapped by hand
+  // to another colour) — listed on C/S Details instead of being dropped silently ("F1 · PTA NI KI NAME").
+  const unplacedColourLabels = useMemo(() => {
+    if (!productionColorsNow.length) return [] as string[];
+    const labelOf = (lineType: string, materialKey: string) => bomMaterialGroups.find((g) => g.lineType === lineType && g.key === materialKey)?.materialLabel ?? materialKey;
+    return autoMappingSources(effectiveLinesByType).flatMap(({ lineType, lines }) =>
+      unplacedColours(lines, lineType, productionColorsNow)
+        .map((u) => `${labelOf(lineType, u.materialKey)} · ${colourLabel(u.colorCardId)}`));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveLinesByType, bomMaterialGroups, productionColorsNow, colorCards]);
+
+  // AUTOMATIC MAPPING (pending until Save): while editing, the proposals are shown in their C/S Details
+  // cells as pending and saved together with the Work Order's own Save (save() below). Viewing never
+  // writes; a cell with an explicit mapping is never touched; a row beyond a material's colour count
+  // simply stays "Select...".
+  const pendingAutoMappings = useMemo(
+    () => (readOnly || !productionColorsNow.length ? [] : proposalsByType(effectiveLinesByType, productionColorsNow)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [readOnly, effectiveLinesByType, productionColorsNow, colorCards],
+  );
+  // Pending Material Colors per C/S Details cell (material × Production Color) — one entry per distinct
+  // colour assignment (two lines of one colour — e.g. two BOM rows sharing a Variant-1 — show it once).
+  // Each is displayed on its own vertical sub-row, never concatenated into one cell.
+  const pendingCellLabels = useMemo(() => {
+    const m = new Map<string, { colorCardId: string; label: string }[]>();
+    for (const t of pendingAutoMappings) for (const p of t.proposals) {
+      const k = `${p.materialKey}|${p.productionColor.trim().toLowerCase()}`;
+      const list = m.get(k) ?? m.set(k, []).get(k)!;
+      if (!list.some((e) => e.colorCardId === p.colorCardId)) list.push({ colorCardId: p.colorCardId, label: colourLabel(p.colorCardId) });
+    }
+    return m;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAutoMappings, colorCards]);
+
+  // Missing Production Color rows (approved: Fabric variants only, 2+ rows). When a Fabric variant has
+  // more unmapped colours than this Work Order has Production Color rows, the missing rows are appended
+  // here — named by the colour code, zero quantities, UNSAVED (they reach the database only with the
+  // Work Order's Save, together with the pending mappings that fill them). Existing rows are never
+  // changed or reordered. Only once a row exists (the untouched single blank row keeps its own
+  // colorway / Main Fabric auto-population), never in read-only view, and a name added once is not
+  // re-added while these rows stay on screen — so a row the user deletes stays deleted (its colour is
+  // then reported). load() clears this when it replaces the rows with the saved ones.
+  const autoAddedRowNames = useRef(new Set<string>());
+  const announcedRowNames = useRef(new Set<string>()); // the "rows added" message, once per name
+  useEffect(() => {
+    if (readOnly || !productionColorsNow.length) return;
+    const fabric = autoMappingSources(effectiveLinesByType).find((t) => t.lineType === "fabric")?.lines ?? [];
+    if (!fabric.length) return;
+    const labelOf = (id: string) => { const cc = colorCards.find((c) => c.id === id); return cc ? (cc.code || cc.name || null) : null; };
+    const added = productionRowsToAdd(fabric, productionColorsNow, labelOf).filter((n) => !autoAddedRowNames.current.has(n.toLowerCase()));
+    if (!added.length) return;
+    for (const n of added) autoAddedRowNames.current.add(n.toLowerCase());
+    setQtyRows((prev) => {
+      const present = new Set(prev.map((r) => r.color.trim().toLowerCase()));
+      const rows = added.filter((n) => !present.has(n.toLowerCase())).map((color) => ({ ...blankQtyRow(), color }));
+      return rows.length ? [...prev, ...rows] : prev;
+    });
+    const announce = added.filter((n) => !announcedRowNames.current.has(n.toLowerCase()));
+    for (const n of announce) announcedRowNames.current.add(n.toLowerCase());
+    if (announce.length) toast.info(`Production Color rows added from the BOM: ${announce.join(", ")} — enter their quantities, then Save.`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly, effectiveLinesByType, productionColorsNow, colorCards]);
 
   const [styleLookupOpen, setStyleLookupOpen] = useState(false);
   const [lookupRowId, setLookupRowId] = useState<string | null>(null);
@@ -567,13 +766,20 @@ export default function WorkOrderPage() {
 
       const items = await legacyErpApi.workOrders.listItems(id).catch(() => []);
       const itemList = Array.isArray(items) ? items : [];
-      setStyleRows(itemList.length ? itemList.map((r: any) => ({
-        id: uid(), recId: r.id, styleCardId: "", styleCode: "", styleName: r.explanation || "",
+      // Style Name / Code come ONLY from the row's linked Style Card (resolved below) — the saved
+      // Explanation text is shown in Explanation, never presented as a selected Style Card.
+      // Row 1 gets the header's link (MA_WorkOrder.StyleCardId) once that Style Card is fetched below —
+      // that change of styleRows[0].styleCardId is what re-runs loadBomMaterialGroups after a reload, so it
+      // is kept as it was. The "saved" baseline for unsaved changes already counts row 1 as linked.
+      const loadedStyleRows: StyleRow[] = itemList.length ? itemList.map((r: any) => ({
+        id: uid(), recId: r.id, styleCardId: r.styleCardId || "", styleCode: "", styleName: "",
         explanation: r.explanation || "", specialCode: r.specialCode || "", routeCode: "",
         forexUnitPrice: num(r.forexUnitPrice), unitPrice: num(r.unitPrice), packageQuantity: num(r.packageQuantity),
         customerOrderNo: r.customerOrderNo || "", partOrderNo: r.partOrderNo || "",
         shipmentDate: r.shipmentDate ? String(r.shipmentDate).slice(0, 10) : "",
-      })) : [blankStyleRow()]);
+      })) : [blankStyleRow()];
+      setStyleRows(loadedStyleRows);
+      setSavedStyleRowsKey(styleRowsKey(loadedStyleRows.map((r, i) => (i === 0 && f.styleCardId ? { ...r, styleCardId: String(f.styleCardId) } : r))));
 
       // Restore the real Style Card link (f.styleCardId — MA_WorkOrder.StyleCardId, carried
       // through the generic `{...emptyHeader, ...wo}` spread above like any other header field)
@@ -607,8 +813,22 @@ export default function WorkOrderPage() {
         } catch {
           // Style Card may have been deleted since (FK is ON DELETE SET NULL, so this can only
           // be a transient fetch failure, not a dangling reference) — row 0's own already-loaded
-          // text fields are left exactly as set above.
+          // text fields are left exactly as set above; its link is kept (shown "Unavailable"), so Save
+          // never drops it and the row is not an unsaved change.
+          setStyleRows((rs) => rs.map((r, i) => (i === 0 ? { ...r, styleCardId: String(f.styleCardId) } : r)));
         }
+      }
+      // Every other row's OWN saved link (MA_WorkOrderItem.StyleCardId): resolved by its id, per row —
+      // a row never borrows another row's Style Card. Row 1 is resolved from the header link above
+      // (when it has one). A failed fetch keeps the id (so Save keeps the link) and says so.
+      const rowLinks = itemList.map((r: any, i: number) => (i === 0 && f.styleCardId ? "" : String(r.styleCardId || "")));
+      const toResolve = [...new Set(rowLinks.filter(Boolean))];
+      if (toResolve.length) {
+        const cards = new Map<string, any>(await Promise.all(toResolve.map(async (sid) => [sid, await plmApi.styleCards.get(sid).catch(() => null)] as [string, any])));
+        setStyleRows((rs) => rs.map((r, i) => {
+          const card = rowLinks[i] ? cards.get(rowLinks[i]) : undefined;
+          return card ? { ...r, styleCardId: card.id, styleCode: card.styleNumber || "", styleName: card.title || "", routeCode: effectiveRouteCode(card) || r.routeCode } : r;
+        }));
       }
 
       const primId = itemList[0]?.id;
@@ -642,12 +862,21 @@ export default function WorkOrderPage() {
       // exactly as untouched as a brand-new Work Order's, so it stays eligible for auto-population
       // instead of getting permanently stuck showing a bare, colorless grid.
       const reconstructedRows = byColor.size ? Array.from(byColor.values()) : [blankQtyRow()];
-      const finalQtyRows = isQtyRowsPristine(reconstructedRows) ? ((await resolveQtyRowsForStyleCard(linkedStyleCard)) || reconstructedRows) : reconstructedRows;
+      const styleFillRows = isQtyRowsPristine(reconstructedRows) ? await resolveQtyRowsForStyleCard(linkedStyleCard) : null;
+      const finalQtyRows = styleFillRows || reconstructedRows;
+      // Explain an empty grid only when it was eligible for the Style Card's colours and there were none.
+      noteStyleColours(isQtyRowsPristine(reconstructedRows) ? linkedStyleCard : null, styleFillRows);
       // Material-columns cycle-fill re-runs on its own once this lands — see qtyColorsKey's own
       // comment on the loadBomMaterialGroups effect just above, which is what actually reacts to
       // this. No explicit call needed here (nor is it safe to add one back: a second concurrent
       // pass here, on top of that effect's own, is exactly what caused a request-storm/rate-limit
       // during create-then-save before this was fixed).
+      // The rows are being REPLACED by the saved ones, so rows the missing-rows effect added earlier
+      // are gone for a reason other than the user deleting them: let it add them again (two
+      // overlapping loads — React Strict Mode runs the mount load twice in development — would
+      // otherwise leave the second load's rows without them, permanently).
+      autoAddedRowNames.current.clear();
+      setSavedProductionColors(Array.from(byColor.keys()));
       setQtyRows(finalQtyRows);
       // Feeds the selectedSizes derivation above -- this record's own real saved sizes when it
       // has any (MA_WorkOrderItemVariant), else the derivation itself falls through to the linked
@@ -733,6 +962,7 @@ export default function WorkOrderPage() {
         const fallbackRows = await resolveQtyRowsForStyleCard(card);
         if (cancelled) return;
         setQtyRows((prev) => (isQtyRowsPristine(prev) ? (fallbackRows || prev) : prev));
+        noteStyleColours(card, fallbackRows);
       } catch {
         if (cancelled) return;
         // Genuinely valid case, not a transient network failure: this tab's own styleCardId was
@@ -759,8 +989,12 @@ export default function WorkOrderPage() {
   }, [initialId, initialStyleCardId]);
 
   const set = (key: keyof typeof header, value: any) => setHeader((p) => ({ ...p, [key]: value }));
-  const isDirty = !readOnly && (JSON.stringify(header) !== JSON.stringify(lastSaved) || bomDirty || udfDirty);
-  useWorkspaceDirty(isDirty, async () => { await save(); });
+  // Pending automatic colour mappings are unsaved changes too (saved by Save — see save()).
+  // Style rows too: a Style Card picked, changed or cleared on ANY row (and the row's own values) is unsaved.
+  const styleRowsDirty = styleRowsKey(styleRows) !== savedStyleRowsKey;
+  const isDirty = !readOnly && (JSON.stringify(header) !== JSON.stringify(lastSaved) || bomDirty || udfDirty || pendingAutoMappings.length > 0 || styleRowsDirty);
+  // Save & Close: a failed (or refused) Save throws, so the tab bar keeps the tab — and its changes — open.
+  useWorkspaceDirty(isDirty, async () => { if (!(await save())) throw new Error("The Work Order was not saved"); });
   useWorkspaceRecordLabel(woId ? header.workOrderNo || undefined : undefined);
 
   // ── Style selection ─────────────────────────────────────────────────────────────────────
@@ -795,6 +1029,7 @@ export default function WorkOrderPage() {
         // Size entries is left completely untouched by switching Style Card.
         const fallbackRows = await resolveQtyRowsForStyleCard(full);
         setQtyRows((prev) => (isQtyRowsPristine(prev) ? (fallbackRows || prev) : prev));
+        noteStyleColours(full, fallbackRows);
         // Deliberately NOT calling normalizeTabStyleCardParam here: patching tab.href re-keys
         // WorkspaceContentStack's Provider and remounts this whole component immediately, which
         // would discard the in-memory selection just made above before the user ever gets to Save
@@ -820,6 +1055,21 @@ export default function WorkOrderPage() {
   // qtyRows/sizes/prices/customer-order/part-order/BOM or any other Work Order-specific data, so a
   // Style Card refresh can never clobber real Work Order entries (see this task's own "Style Card
   // is a source/reference, not a command to overwrite Work Order data" rule).
+  // Saved Style Card Colorways with no C/S Details row yet → rows to append (zero quantities, named by the
+  // Colorway). Only Colorways (never the Main Fabric BOM-colour fallback, never a Material Color); existing
+  // rows are kept exactly; an untouched blank grid is left to the whole-grid fill. Used by the explicit
+  // Refresh Style Card and by Save — never on load/view.
+  const colorwayRowsFor = (card: any, rows: QtyRow[]): { rows: QtyRow[]; added: string[] } => {
+    if (readOnly || !card || isQtyRowsPristine(rows)) return { rows, added: [] };
+    const added = missingColorwayRows((qtyRowsFromColorways(card) ?? []).map((r) => r.color), rows.map((r) => r.color));
+    return added.length ? { rows: [...rows, ...added.map((color) => ({ ...blankQtyRow(), color }))], added } : { rows, added };
+  };
+  const withMissingColorwayRows = async (rows: QtyRow[]) => {
+    const styleCardId = styleRows[0]?.styleCardId || header.styleCardId;
+    if (readOnly || !styleCardId || isQtyRowsPristine(rows)) return { rows, added: [] as string[] };
+    const card: any = await plmApi.styleCards.get(styleCardId).catch(() => null); // read NOW, not a stale copy
+    return colorwayRowsFor(card, rows);
+  };
   const [refreshingStyle, setRefreshingStyle] = useState(false);
   const refreshLinkedStyleCard = async () => {
     const styleCardId = styleRows[0]?.styleCardId || header.styleCardId;
@@ -831,11 +1081,114 @@ export default function WorkOrderPage() {
         ...r, styleCode: card.styleNumber || r.styleCode, styleName: card.title || r.styleName, routeCode: effectiveRouteCode(card) || r.routeCode,
       } : r));
       setStyleCardFull(card);
+      // Production colours added to the Style Card since (Colorways, or a coloured Main Fabric BOM line)
+      // fill the C/S Details grid — but ONLY while it is still the untouched blank row, the same rule as
+      // every other fill point: rows, colours or quantities already entered here are never replaced.
+      if (isQtyRowsPristine(qtyRows)) {
+        const fillRows = await resolveQtyRowsForStyleCard(card);
+        setQtyRows((prev) => (isQtyRowsPristine(prev) ? (fillRows || prev) : prev));
+        noteStyleColours(card, fillRows);
+      } else {
+        // A grid with rows: only the Style Card Colorways it does not have yet are appended (unsaved —
+        // written by Save; nothing else on the grid changes).
+        const added = colorwayRowsFor(card, qtyRows).added;
+        if (added.length) {
+          setQtyRows((prev) => colorwayRowsFor(card, prev).rows);
+          toast.info(`Production Color rows added from the Style Card Colorways: ${added.join(", ")} — enter their quantities, then Save.`);
+        }
+      }
       toast.success("Style Card data refreshed");
+      // Style Card BOM lines this Work Order's own BOM does not have (e.g. an F2 added to the Style Card
+      // later) — OFFERED for adding, never added without the user's confirmation.
+      if (woId) {
+        const offer = await findMissingStyleLines(woId, card.id);
+        if (offer.length) setMissingLinesOffer({ styleNumber: String(card.styleNumber || ""), types: offer, chosen: new Set(offer.flatMap((t) => t.missing.map((_, i) => `${t.lineType}#${i}`))) });
+      }
     } catch (e: any) {
       toast.error(e.message || "Failed to refresh Style Card");
     } finally {
       setRefreshingStyle(false);
+    }
+  };
+
+  // ── Refresh Style Card → missing BOM lines (explicit, per line, confirmed) ───────────────────────
+  // A BOM line's identity here is (material card, Variant-1, Material Color) — Fabric Code alone is not
+  // unique (FABRIC-00003 is both F1 and F2), and a multi-colour row is one line per colour. Counted, so
+  // two identical Style lines need two Work Order lines. Only types the Work Order OWNS lines of:
+  // a never-initialized type already reads the Style Card BOM (read-only fallback) and an initialized-
+  // but-emptied type was emptied on purpose — neither is touched. Existing lines are written back
+  // exactly as they are (mappings, quantities, Work Order-only lines included); only the chosen
+  // missing lines — the Style Card's current lines as Transfer writes them, unmapped — are appended.
+  // The Style Card itself is never changed.
+  type MissingLinesType = { lineType: string; missing: any[] };
+  const [missingLinesOffer, setMissingLinesOffer] = useState<{ styleNumber: string; types: MissingLinesType[]; chosen: Set<string> } | null>(null);
+  const [addingMissing, setAddingMissing] = useState(false);
+  // (lib/plm/production-colour-mapping.ts — the same functions the tests exercise.)
+  const styleLineKey = styleLineIdentity;
+  const missingFrom = missingStyleLines;
+  const findMissingStyleLines = async (workOrderId: number, styleCardId: string): Promise<MissingLinesType[]> => {
+    const out: MissingLinesType[] = [];
+    for (const lineType of ["fabric", "trim", "ornament", "process"]) {
+      const latest = await latestTypeLines(workOrderId, lineType).catch(() => null);
+      if (!latest?.ok || !latest.lines.length) continue;
+      const preview: any = await legacyErpApi.workOrders.previewBomTransferFromStyleCard(workOrderId, styleCardId, lineType as any).catch(() => null);
+      const styleLines = preview?.lines?.[lineType];
+      if (!Array.isArray(styleLines)) continue;
+      const missing = missingFrom(lineType, latest.lines, styleLines);
+      if (missing.length) out.push({ lineType, missing });
+    }
+    return out;
+  };
+  const missingLineLabel = (lineType: string, l: any) =>
+    [lineType, String(l?.variant1 || "").trim() || `Item #${l?.inventoryId ?? "?"}`, l?.colorCardId ? colourLabel(l.colorCardId) : "no colour"].join(" · ");
+  const addMissingStyleLines = async () => {
+    const offer = missingLinesOffer;
+    const styleCardId = styleRows[0]?.styleCardId || header.styleCardId;
+    if (!offer || !woId || !styleCardId) return;
+    if (bomDirty) {
+      toast.error("The BOM tab has unsaved changes. Save the Work Order first, then add the missing lines — nothing was changed.");
+      return;
+    }
+    setAddingMissing(true);
+    try {
+      let added = 0;
+      let mapped = 0;
+      for (const t of offer.types) {
+        const wanted = t.missing.filter((_, i) => offer.chosen.has(`${t.lineType}#${i}`));
+        if (!wanted.length) continue;
+        // Re-read both sides now and re-derive what is still missing — a line added meanwhile is not added twice.
+        const latest = await latestTypeLines(woId, t.lineType);
+        if (!latest.ok || !latest.lines.length) continue;
+        const preview: any = await legacyErpApi.workOrders.previewBomTransferFromStyleCard(woId, styleCardId, t.lineType as any);
+        const stillMissing = missingFrom(t.lineType, latest.lines, Array.isArray(preview?.lines?.[t.lineType]) ? preview.lines[t.lineType] : []);
+        const want = new Map<string, number>();
+        for (const l of wanted) want.set(styleLineKey(t.lineType, l), (want.get(styleLineKey(t.lineType, l)) ?? 0) + 1);
+        const toAdd = stillMissing.filter((l) => {
+          const k = styleLineKey(t.lineType, l);
+          const n = want.get(k) ?? 0;
+          if (n > 0) { want.set(k, n - 1); return true; }
+          return false;
+        });
+        if (!toAdd.length) continue;
+        let lines = [...latest.lines, ...toAdd];
+        // Unmapped eligible colours are mapped in the SAME write by the automatic rule (one Production Color
+        // takes every colour; 2+ by position) — exactly what the Work Order's Save does. Explicit mappings stay.
+        if (MATCHING_COLOUR_LINE_TYPES.includes(t.lineType) && productionColorsNow.length) {
+          const proposals = positionalColourProposals(lines, t.lineType, productionColorsNow, colourNameOf);
+          if (proposals.length) { lines = applyMatchingColourProposals(lines, proposals); mapped += proposals.length; }
+        }
+        await legacyErpApi.workOrders.upsertBom(woId, t.lineType as any, lines);
+        added += toAdd.length;
+      }
+      await loadBomMaterialGroups(woId);
+      refreshBomTab();
+      if (added) toast.success(`${added} BOM line${added === 1 ? "" : "s"} added from the Style Card${mapped ? ` and mapped to ${productionColorsNow.length === 1 ? productionColorsNow[0] : "their Production Colors"}` : ""} — existing lines unchanged`);
+      else toast.info("Nothing was added — those lines are already on this Work Order's BOM.");
+      setMissingLinesOffer(null);
+    } catch (e: any) {
+      toast.error(e.message || "Failed to add the missing BOM lines");
+    } finally {
+      setAddingMissing(false);
     }
   };
 
@@ -892,12 +1245,14 @@ export default function WorkOrderPage() {
     styleCardId: header.styleCardId || undefined,
   });
   const buildStyleRowsDto = () => styleRows.map((r) => ({
+    // The row's own selected Style Card (each row its own; row 1's also goes on the header).
+    styleCardId: r.styleCardId || undefined,
     explanation: r.explanation || r.styleName, specialCode: r.specialCode || r.styleCode,
     customerOrderNo: r.customerOrderNo, partOrderNo: r.partOrderNo,
     forexUnitPrice: round(r.forexUnitPrice, "forex-unit-price"), unitPrice: round(r.unitPrice, "unit-price"),
     packageQuantity: r.packageQuantity, shipmentDate: r.shipmentDate || undefined,
   }));
-  const buildVariantRows = () => qtyRows.flatMap((r) => selectedSizes.map((size) => ({
+  const buildVariantRows = (rows: QtyRow[] = qtyRows) => rows.flatMap((r) => selectedSizes.map((size) => ({
     explanation: `${r.color}${COLOR_SIZE_SEP}${size}`,
     quantity: round(r.sizes[size] ?? 0, "variant-quantity"),
     unitPrice: round(r.price, "unit-price"),
@@ -909,9 +1264,75 @@ export default function WorkOrderPage() {
   // BomTab's own save() — the same upsertBom path as the BOM toolbar's Save button, not a second
   // mechanism. BomTab (the reused Sample BOM component, mounted below in "workOrder" mode) keeps
   // that Save button too, exactly like it does for Style Card/Sample Card.
-  const save = async () => {
+  // Work Order Save → automatic colour mapping, per Fabric/Trim type, on what is on the server NOW:
+  //  - the Work Order owns the type: its unmapped eligible colours get the rule's mapping (explicit
+  //    mappings are never touched; an initialized-but-emptied type has no lines and stays empty);
+  //  - the type was never initialized (re-checked now): its own BOM is created from the Style Card's
+  //    CURRENT lines — the exact lines Transfer from Style Card writes (previewBomTransferFromStyleCard) —
+  //    with the mapping applied, in ONE write; only when those lines have Material Colors to map (a type
+  //    with no colours is left reading the Style Card, untouched). The Style Card itself is never changed.
+  //  - ONE → 2+ Production Colors (`remapFrom`, decided from the rows saved BEFORE this Save): the lines
+  //    the one-row rule mapped to that single colour are re-assigned by position (remapFromSingleRow).
+  // Each variant's colour order is the Work Order's own line order (a created type: the Style Card's).
+  // Runs after the Work Order itself is saved, so a failure here never loses that save — it is reported
+  // and the cells stay pending. Returns the "F2 · TOTAL ECLIPSE → DARK DENIM" labels and created types.
+  const applyMatchingColoursOnSave = async (workOrderId: number, productionColors: string[], remapFromSaved: string | null): Promise<{ mapped: string[]; created: string[] }> => {
+    const done = { mapped: [] as string[], created: [] as string[] };
+    if (readOnly || !productionColors.length) return done;
+    const styleCardId = styleRows[0]?.styleCardId;
+    for (const lineType of MATCHING_COLOUR_LINE_TYPES) {
+      try {
+        const latest = await latestTypeLines(workOrderId, lineType);
+        if (!latest.ok && (latest.reason !== "uninitialized" || !styleCardId)) {
+          if (latest.reason !== "uninitialized" && pendingAutoMappings.some((t) => t.lineType === lineType)) toast.error(`Work order saved, but the ${lineType} colours could not be mapped: the BOM could not be read. They are still shown as pending.`);
+          continue;
+        }
+        const creating = !latest.ok;
+        let base: any[];
+        if (creating) {
+          // The Style Card's CURRENT lines, exactly as Transfer from Style Card writes them.
+          const r: any = await legacyErpApi.workOrders.previewBomTransferFromStyleCard(workOrderId, styleCardId, lineType as any);
+          if (!Array.isArray(r?.lines?.[lineType])) throw new Error("the linked Style Card's BOM could not be read");
+          base = r.lines[lineType];
+        } else {
+          base = remapFromSingleRow(latest.lines, lineType, productionColors, remapFromSaved);
+        }
+        // An empty / whitespace Material Color is no colour (never proposed as a mapping).
+        const proposals = positionalColourProposals(creating ? withRealColours(base) : base, lineType, productionColors, colourNameOf);
+        if (!proposals.length) continue;
+        await legacyErpApi.workOrders.upsertBom(workOrderId, lineType as any, applyMatchingColourProposals(base, proposals));
+        if (creating) done.created.push(`${lineType[0].toUpperCase()}${lineType.slice(1)} BOM created from the Style Card (${base.length} line${base.length === 1 ? "" : "s"})`);
+        for (const p of proposals) {
+          const l = base[p.index];
+          const label = `${String(l?.variant1 || "").trim() || `Item #${l?.inventoryId ?? "?"}`} · ${colourLabel(p.colorCardId)} → ${p.productionColor}`;
+          if (!done.mapped.includes(label)) done.mapped.push(label);
+        }
+      } catch (e: any) {
+        toast.error(`Work order saved, but the matching ${lineType} colours could not be mapped: ${e.message || "error"}. They are still shown as pending.`);
+      }
+    }
+    return done;
+  };
+
+  // A Style Card selected on Style row 2+ is stored on that row (MA_WorkOrderItem.StyleCardId) — a
+  // column added by a STAGED migration. Checked BEFORE anything is written, so a Save never half-
+  // completes (header saved, Style rows refused) and a selected link is never silently dropped.
+  const styleRowLinksStorable = async (): Promise<boolean> => {
+    const later = styleRows.findIndex((r, i) => i > 0 && !!r.styleCardId);
+    if (later < 0) return true;
+    const status: any = await legacyErpApi.workOrders.styleRowLinks().catch(() => null);
+    if (status?.supported) return true;
+    toast.error(status
+      ? `Style row ${later + 1} (${styleRows[later].styleCode || "selected Style Card"}) can't be linked yet: the database update "20261127000000_work_order_item_style_card" has not been applied. Only the first Style row's Style Card can be saved until then — nothing was saved.`
+      : "Could not check whether Style rows can be linked — nothing was saved. Try again.");
+    return false;
+  };
+
+  /** true once everything is saved; false when refused or failed (the changes stay unsaved). */
+  const save = async (): Promise<boolean> => {
     // Required Customized Fields are checked before anything is written.
-    if (udfRef.current && !udfRef.current.validate()) { setOuterTab("Customized Fields"); return; }
+    if (udfRef.current && !udfRef.current.validate()) { setOuterTab("Customized Fields"); return false; }
+    if (!(await styleRowLinksStorable())) return false;
     setSaving(true);
     try {
       const dto = buildHeaderDto();
@@ -928,10 +1349,25 @@ export default function WorkOrderPage() {
         replaceWorkspaceUrl(router, `/legacy-erp/work-orders?id=${id}&mode=edit`);
       }
 
+      // Production Colors as saved BEFORE this Save (read now) — decides the ONE → 2+ re-map below.
+      const savedBefore: any[] = primaryItemId && !justCreated ? await legacyErpApi.workOrders.listItemVariants(primaryItemId).catch(() => null) : [];
+      const savedColours = Array.isArray(savedBefore)
+        ? [...new Set(savedBefore.map((v: any) => String(v.explanation ?? "").split(COLOR_SIZE_SEP)[0].trim()).filter(Boolean))]
+        : savedProductionColors;
+      // Saved Style Card Colorways this Work Order has no C/S Details row for yet (e.g. a Colorway added to
+      // the Style Card after the Work Order was saved): appended, zero quantities, read from the Style Card
+      // NOW — existing rows, their quantities and values are untouched; never on an untouched blank grid
+      // (that one is filled from the Style Card as a whole on load).
+      const rowsToSave = await withMissingColorwayRows(qtyRows);
+      if (rowsToSave.added.length) setQtyRows(rowsToSave.rows);
+      const productionColors = rowsToSave.rows.map((r) => r.color.trim()).filter(Boolean);
+      const distinctNow = new Set(productionColors.map((c) => c.toLowerCase()));
+      const remapFromSaved = savedColours.length === 1 && distinctNow.size >= 2 && distinctNow.has(savedColours[0].toLowerCase()) ? savedColours[0] : null;
+
       const savedItems: any = await legacyErpApi.workOrders.upsertItems(id!, buildStyleRowsDto());
       const primId = Array.isArray(savedItems) ? savedItems[0]?.id : undefined;
       setPrimaryItemId(primId);
-      if (primId) await legacyErpApi.workOrders.upsertItemVariants(primId, buildVariantRows());
+      if (primId) await legacyErpApi.workOrders.upsertItemVariants(primId, buildVariantRows(rowsToSave.rows));
       if (bomDirty && bomSaveRef.current) {
         if (!(await bomSaveRef.current())) throw new Error("The BOM could not be saved");
         setBomTransfer(null);
@@ -940,7 +1376,12 @@ export default function WorkOrderPage() {
       // A refused value is reported by the panel itself and stays on screen, unsaved.
       await udfRef.current?.save(String(id));
 
-      toast.success("Work order saved");
+      // Automatic colour mapping, saved with the Work Order (see pendingAutoMappings).
+      const { mapped, created } = await applyMatchingColoursOnSave(id!, productionColors, remapFromSaved);
+      if (mapped.length) refreshBomTab(); // the BOM tab saved (and re-read) BEFORE these mappings were written
+
+      const rowsNote = rowsToSave.added.length ? ` · Production Color rows added from the Style Card Colorways: ${rowsToSave.added.join(", ")}` : "";
+      toast.success(`Work order saved${rowsNote}${mapped.length ? ` · ${created.length ? `${created.join(", ")} · ` : ""}colours mapped: ${mapped.join(", ")}` : ""}`);
       setLastSaved(header);
       setStyleCardMissing(false); // saved (with or without a Style Card) — nothing left to warn about
       await load(id!);
@@ -951,8 +1392,10 @@ export default function WorkOrderPage() {
       // patches href, which re-keys this component) only ever happens once every DB write and the
       // fresh reload above have already completed — nothing pending is lost.
       if (justCreated) syncTabHref(`/legacy-erp/work-orders?id=${id}&mode=edit`);
+      return true;
     } catch (e: any) {
       toast.error(e.message || "Failed to save work order");
+      return false;
     } finally {
       setSaving(false);
     }
@@ -970,6 +1413,7 @@ export default function WorkOrderPage() {
   const [copying, setCopying] = useState(false);
   const copyOrder = async () => {
     if (!woId) return;
+    if (!(await styleRowLinksStorable())) return;
     setCopying(true);
     try {
       const created: any = await legacyErpApi.workOrders.create(buildHeaderDto());
@@ -1072,6 +1516,7 @@ export default function WorkOrderPage() {
   // primitive every other Legacy ERP screen already uses (purchase-orders/page.tsx, the Sizes
   // panel above, etc.) — not a new menu system. Each entry calls the exact handler this screen
   // already has; disabled reflects genuine data-state, not a placeholder.
+  const [orderHistoryOpen, setOrderHistoryOpen] = useState(false);
   const workOrderActions: RowAction[] = [
     { key: "save", label: "Save", icon: Save, onSelect: save, disabled: readOnly || saving },
     { key: "edit", label: "Edit", icon: Pencil, onSelect: switchToEdit, disabled: !readOnly },
@@ -1085,9 +1530,21 @@ export default function WorkOrderPage() {
         onSelect: () => openRequirements(r.type, r.label),
       })),
     },
+    // Order Summary: the read-only Order Summary report for THIS saved Work Order — the same shared
+    // opener as the Work Orders list's right-click (components/legacy-erp/work-order-summary.ts).
+    {
+      key: "order-summary", label: "Order Summary", icon: FileBarChart, disabled: !woId, separatorBefore: true,
+      onSelect: () => { if (woId) void openWorkOrderSummary(router, { id: woId, workOrderNo: header.workOrderNo }); },
+    },
+    // Order History: every saved receipt / order line of THIS saved Work Order, in the Order History
+    // window (components/legacy-erp/work-order-history-dialog.tsx). Read only.
+    {
+      key: "order-history", label: "Order History", icon: HistoryIcon, disabled: !woId,
+      onSelect: () => { if (woId) setOrderHistoryOpen(true); },
+    },
     // Print → Order Form: the Order Form report (Legacy ERP → Manage Reports) for this saved Work Order.
     {
-      key: "print", label: "Print", icon: Printer, onSelect: () => {}, disabled: !woId, separatorBefore: true,
+      key: "print", label: "Print", icon: Printer, onSelect: () => {}, disabled: !woId,
       subActions: [{
         key: "print-order-form", label: "Order Form", icon: FileText, disabled: !woId,
         onSelect: () => { if (woId) void openWorkOrderOrderForm(router, { id: woId, workOrderNo: header.workOrderNo }); },
@@ -1163,6 +1620,7 @@ export default function WorkOrderPage() {
             <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded border border-dashed bg-background text-muted-foreground">
               <StoredImage url={firstImageAttachment(styleCardFull?.attachments)?.url} alt={styleCardFull?.title || "Style"} className="h-full w-full object-cover" placeholder={<ImageIcon className="h-4 w-4" />} />
             </div>
+            <ListButton href={"/legacy-erp/work-orders-list"} className="h-7 text-xs" />
             <Button size="sm" className="h-7 text-xs" onClick={save} disabled={saving || readOnly}>
               <Save className="h-3.5 w-3.5 mr-1" />{saving ? "Saving..." : "Save"}
             </Button>
@@ -1237,19 +1695,32 @@ export default function WorkOrderPage() {
                   {styleRows.map((r, rowIndex) => (
                     <tr key={r.id}>
                       <td className={td}>
-                        <button type="button" disabled={readOnly} onClick={() => openStyleLookup(r.id)}
-                          className="flex h-6 w-full items-center gap-1 px-1.5 text-[11.5px] font-mono hover:bg-accent">
-                          <Search className="h-3 w-3 shrink-0 text-muted-foreground" />{r.styleCode || "Select..."}
-                        </button>
+                        <span className="flex h-6 items-center">
+                          <button type="button" disabled={readOnly} onClick={() => openStyleLookup(r.id)}
+                            className="flex h-6 min-w-0 flex-1 items-center gap-1 px-1.5 text-[11.5px] font-mono hover:bg-accent">
+                            <Search className="h-3 w-3 shrink-0 text-muted-foreground" /><span className="truncate">{r.styleCode || (r.styleCardId ? "Unavailable" : "Select...")}</span>
+                          </button>
+                          {/* Clear this row's own Style Card (rows 2+): only its link and the values shown from it — the
+                              row's typed Explanation / Special Code and every other row stay. Row 1's Style Card is the
+                              Work Order's BOM / C/S Details source; it is changed by picking another one. */}
+                          {rowIndex > 0 && r.styleCardId && !readOnly && (
+                            <button type="button" title="Clear the Style Card" aria-label="Clear the Style Card" data-clear-style-card
+                              className="flex h-6 w-5 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
+                              onClick={() => setStyleRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, styleCardId: "", styleCode: "", styleName: "", routeCode: "" } : x)))}>
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
                       </td>
                       <td className={td}>
                         <span className="flex h-6 items-center gap-1 px-1.5">
-                          <span className="truncate">{r.styleName || (r.styleCardId ? "—" : "")}</span>
-                          {/* Row 0 only — it's the one row whose styleCardId actually persists to
-                              MA_WorkOrder.StyleCardId and that refreshLinkedStyleCard() refreshes
-                              (see its own comment); a later row can carry its own in-memory
-                              styleCardId from the lookup dialog but has no durable link of its own,
-                              so showing this button there would refresh the WRONG row's data. */}
+                          {r.styleCardId
+                            ? <span className="truncate" title={r.styleCode ? undefined : "The linked Style Card could not be loaded — the link is kept"}>{r.styleName || "—"}</span>
+                            : unlinkedStyleRowIds.has(r.id) && <span className="truncate text-amber-600 dark:text-amber-400" data-style-row-unlinked title="This row has text but no selected Style Card. Select its Style Code to link it.">Not linked</span>}
+                          {/* Row 0 only — its Style Card (MA_WorkOrder.StyleCardId) drives BOM / C/S
+                              Details, which is what refreshLinkedStyleCard() refreshes. A later row's
+                              own link (MA_WorkOrderItem.StyleCardId) is re-resolved on every load and
+                              never feeds the BOM, so this button there would refresh the WRONG data. */}
                           {rowIndex === 0 && r.styleCardId && (
                             <Button
                               variant="ghost" size="icon" className="h-5 w-5 shrink-0"
@@ -1284,6 +1755,11 @@ export default function WorkOrderPage() {
                 </tbody>
               </table>
             </div>
+            {unlinkedStyleRowIds.size > 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400" data-style-rows-unlinked-notice>
+                {`Style row ${styleRows.flatMap((r, i) => (unlinkedStyleRowIds.has(r.id) ? [String(i + 1)] : [])).join(", ")} ${unlinkedStyleRowIds.size > 1 ? "have" : "has"} text but no selected Style Card, so ${unlinkedStyleRowIds.size > 1 ? "they are" : "it is"} not linked. Select the Style Code to link ${unlinkedStyleRowIds.size > 1 ? "them" : "it"}.`}
+              </p>
+            )}
             <Button variant="outline" size="sm" className="h-6 text-[11px]" disabled={readOnly} onClick={() => setStyleRows((rs) => [...rs, blankStyleRow()])}><Plus className="h-3 w-3 mr-1" />Add Style Row</Button>
 
             <SelectSizesDialog
@@ -1298,11 +1774,26 @@ export default function WorkOrderPage() {
               </TabsList>
 
               <TabsContent value="C/S Details" className="pt-2">
+                {styleColourGap && !productionColorsNow.length && !readOnly && (
+                  <Alert className="mb-1.5 py-2" data-testid="no-production-colours">
+                    <AlertTriangle className="h-4 w-4" />
+                    <AlertTitle className="text-xs">No Production Colors to fill in</AlertTitle>
+                    <AlertDescription className="text-[11px]">{noProductionColoursMessage}</AlertDescription>
+                  </Alert>
+                )}
+                {unplacedColourLabels.length > 0 && (
+                  <p className="mb-1.5 text-[11px] text-amber-700 dark:text-amber-400" data-unplaced-colours="true">
+                    No Production Color row for: {unplacedColourLabels.join(", ")} (no requirement) — the material has more
+                    Material Colors than this Work Order has Production Color rows, or that row was mapped by hand to another colour. Add a
+                    Production Color row, or choose the colour in a cell, if it is needed.
+                  </p>
+                )}
                 <ManufacturingQuantitiesGrid
                   readOnly={readOnly} qtyRows={qtyRows} setQtyRows={setQtyRows} selectedSizes={selectedSizes}
                   styleRow={styleRows[0]} round={round} onSelectSize={() => setSizeGroupDialogOpen(true)}
-                  bomMaterialGroups={bomMaterialGroups} colorCards={colorCards}
+                  bomMaterialGroups={displayMaterialGroups} colorCards={colorCards}
                   onOpenColorLookup={(groupKey, rowColor) => setMatColorLookupTarget({ groupKey, rowColor })}
+                  pendingCellLabel={(groupKey, rowColor) => pendingCellLabels.get(`${groupKey}|${rowColor.trim().toLowerCase()}`)}
                   onOpenCutting={openCuttingCard}
                 />
               </TabsContent>
@@ -1572,6 +2063,13 @@ export default function WorkOrderPage() {
         </div>
       </RowContextMenu>
 
+      {/* Right-click → Order History: this saved Work Order's receipts and orders (read only). */}
+      <WorkOrderHistoryDialog
+        open={orderHistoryOpen}
+        onOpenChange={setOrderHistoryOpen}
+        workOrder={woId ? { id: woId, workOrderNo: header.workOrderNo } : null}
+      />
+
       <CardLookupDialog<StyleCardLookupRow>
         open={styleLookupOpen}
         onOpenChange={setStyleLookupOpen}
@@ -1619,6 +2117,63 @@ export default function WorkOrderPage() {
           setMaterialColorForCell(group, target.rowColor, String(row.id));
         }}
       />
+
+      {/* C/S Details Select on a cell that already holds a different Material Color: adding keeps the
+          existing mapping (both are charged); nothing is unmapped. */}
+      <Dialog open={!!pendingCellSelect} onOpenChange={(open) => { if (!open) setPendingCellSelect(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Add another Material Color?</DialogTitle></DialogHeader>
+          <p className="text-[12px] text-muted-foreground">
+            {pendingCellSelect?.group.materialLabel} for {pendingCellSelect?.rowColor} is already mapped to{" "}
+            <span className="font-medium text-foreground">{pendingCellSelect?.existing.join(" + ")}</span>.
+            Adding keeps that mapping, so both are charged for this Production Color. To replace it instead, Cancel, Clear the cell (×), then choose again.
+          </p>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setPendingCellSelect(null)}>Cancel</Button>
+            <Button size="sm" onClick={() => {
+              const p = pendingCellSelect;
+              setPendingCellSelect(null);
+              // The cell content this confirmation was shown for — re-checked against the server on save.
+              if (p) saveCellMapping(p.group, p.rowColor, p.colorCardId, p.seenCell ?? seenCellOf(p.group, p.rowColor));
+            }}>Add as another mapping</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Refresh Style Card → the Style Card BOM lines this Work Order's own BOM is missing, offered per line. */}
+      <Dialog open={!!missingLinesOffer} onOpenChange={(open) => { if (!open && !addingMissing) setMissingLinesOffer(null); }}>
+        <DialogContent className="max-w-lg" data-testid="missing-bom-lines">
+          <DialogHeader><DialogTitle>Add missing BOM lines from the Style Card?</DialogTitle></DialogHeader>
+          <p className="text-[12px] text-muted-foreground">
+            Style Card {missingLinesOffer?.styleNumber} has BOM lines this Work Order&apos;s own BOM does not. The ticked lines are added as
+            the Style Card has them now (no Production Color yet). Lines already on the Work Order — their quantities, mappings and edits,
+            and lines only the Work Order has — stay exactly as they are. The Style Card is not changed.
+          </p>
+          <div className="max-h-72 overflow-y-auto rounded-md border">
+            {(missingLinesOffer?.types ?? []).flatMap((t) => t.missing.map((l, i) => {
+              const key = `${t.lineType}#${i}`;
+              return (
+                <label key={key} className="flex cursor-pointer items-center gap-2 border-b px-2.5 py-1.5 text-[12px] last:border-b-0">
+                  <Checkbox
+                    checked={!!missingLinesOffer?.chosen.has(key)}
+                    onCheckedChange={(v) => setMissingLinesOffer((o) => {
+                      if (!o) return o;
+                      const chosen = new Set(o.chosen);
+                      if (v) chosen.add(key); else chosen.delete(key);
+                      return { ...o, chosen };
+                    })}
+                  />
+                  <span>{missingLineLabel(t.lineType, l)}</span>
+                </label>
+              );
+            }))}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" disabled={addingMissing} onClick={() => setMissingLinesOffer(null)}>Not now</Button>
+            <Button size="sm" disabled={addingMissing || !missingLinesOffer?.chosen.size} onClick={addMissingStyleLines}>{addingMissing ? "Adding..." : "Add ticked lines"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={editCodeOpen} onOpenChange={setEditCodeOpen}>
         <DialogContent className="max-w-sm">
@@ -1685,8 +2240,10 @@ function AddNoteRow({ onAdd, disabled, placeholder }: { onAdd: (text: string) =>
 // columns) — edit those on the Style Info grid above; Price/Surplus/Lot are real per-row values.
 function ManufacturingQuantitiesGrid({
   readOnly, qtyRows, setQtyRows, selectedSizes, styleRow, round, onSelectSize,
-  bomMaterialGroups, colorCards, onOpenColorLookup, onOpenCutting,
+  bomMaterialGroups, colorCards, onOpenColorLookup, onOpenCutting, pendingCellLabel,
 }: {
+  // Automatic (positional) mapping for an unmapped cell, saved with the Work Order's Save (pending).
+  pendingCellLabel?: (groupKey: string, rowColor: string) => { colorCardId: string; label: string }[] | undefined;
   readOnly: boolean; qtyRows: QtyRow[]; setQtyRows: (fn: (rs: QtyRow[]) => QtyRow[]) => void; selectedSizes: string[];
   styleRow?: StyleRow; round: (v: unknown, k: any) => number; onSelectSize: () => void;
   // BOM Variant-1 materials (rib, terry, ...) as HORIZONTAL columns against this grid's own
@@ -1695,6 +2252,7 @@ function ManufacturingQuantitiesGrid({
   // unchanged for any caller that doesn't pass it.
   bomMaterialGroups?: { key: string; lineType: string; materialLabel: string; rows: any[] }[];
   colorCards?: { id: string; code: string; name: string }[];
+  // Mapping is automatic (pending → saved by the Work Order's Save); picking a colour here adds a manual one.
   onOpenColorLookup?: (groupKey: string, rowColor: string) => void;
   // Opens the Cutting Card for this ONE row's own Production Color — see work-orders/page.tsx's
   // own openCuttingCard, which requires the Work Order to already be saved (a real id) exactly
@@ -1710,8 +2268,53 @@ function ManufacturingQuantitiesGrid({
   const totalLots = qtyRows.filter((r) => r.lot.trim()).length;
   const materialGroups = bomMaterialGroups || [];
   const colorById = new Map((colorCards || []).map((c) => [c.id, c]));
-  const materialCellFor = (group: (typeof materialGroups)[number], rowColor: string) =>
-    group.rows.find((r: any) => String(r.variant2 || "").trim().toLowerCase() === rowColor.trim().toLowerCase());
+  // The lines of this material explicitly mapped to this Production Color (Variant-2) — exactly
+  // what Requirements charges for it. Several when more than one BOM row of the material is mapped
+  // to it (e.g. two Fabric rows both "F1"). Unmapped lines show in no cell.
+  const materialCellFor = (group: (typeof materialGroups)[number], rowColor: string) => linesForProductionColor(group.rows, rowColor);
+
+  // Excel-style column widths (hooks/use-grid-columns.ts — the app's shared grid-column mechanism):
+  // drag a header's right edge; double-click it to reset. Columns are keyed by stable IDs, never
+  // positions — BOM material columns by their material (`dyn:mat:fabric:variant:f1`), size columns by
+  // size (`dyn:size:3Y`) — so a width follows its column whatever the Work Order. Defaults are the
+  // grid's previous fixed widths. Widths are kept for this browser tab (sessionStorage — survives
+  // switching tabs, reopening the Work Order and refreshing); column order is never changed here.
+  const csColumns = useMemo(() => [
+    { key: "color", label: "Color", defaultWidth: 140, minWidth: 70 },
+    { key: "customerOrderNo", label: "Customer Order No", defaultWidth: 130, minWidth: 60 },
+    { key: "partOrderNo", label: "Part Order No", defaultWidth: 120, minWidth: 60 },
+    { key: "explanation", label: "Explanation", defaultWidth: 160, minWidth: 60 },
+    { key: "deliveryDate", label: "Delivery Date", defaultWidth: 110, minWidth: 60 },
+    { key: "price", label: "Price", defaultWidth: 90, minWidth: 50 },
+    { key: "surplus", label: "Cutting/Mfg Surplus", defaultWidth: 110, minWidth: 50 },
+    { key: "lot", label: "Lot", defaultWidth: 90, minWidth: 40 },
+    ...materialGroups.map((g) => ({ key: `dyn:mat:${g.key}`, label: g.materialLabel, defaultWidth: 130, minWidth: 70 })),
+    ...selectedSizes.map((s) => ({ key: `dyn:size:${s}`, label: s, defaultWidth: 70, minWidth: 40 })),
+    { key: "total", label: "Total", defaultWidth: 90, minWidth: 50 },
+    { key: "cutting", label: "", defaultWidth: 80, minWidth: 80 },
+    { key: "delete", label: "", defaultWidth: 32, minWidth: 32 },
+  ], [materialGroups, selectedSizes]);
+  const csGrid = useGridColumns<string>({ storageKey: "workOrderCsDetailsGrid", columns: csColumns });
+  const csWidthsKey = JSON.stringify(csGrid.colWidths);
+  const csFirstWidths = useRef(csWidthsKey);
+  useEffect(() => { if (csWidthsKey !== csFirstWidths.current) csGrid.persistWidthsSession(); }, [csWidthsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // One header cell: its width from the hook, and (for every data column) a resize handle on its
+  // right edge. The handle stops the mousedown, so it never starts a selection or any header action.
+  const headerCell = (key: string, label: ReactNode, extra = "", title?: string, resizable = true) => (
+    <th key={key} className={`${th} ${extra} relative overflow-hidden text-ellipsis`} style={{ width: csGrid.getWidth(key) }} title={title ?? (typeof label === "string" ? label : undefined)} data-cs-col={key}>
+      {label}
+      {resizable && (
+        <div
+          className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-white/40"
+          onMouseDown={csGrid.startResize(key)}
+          onDoubleClick={() => csGrid.resetWidth(key)}
+          title="Drag to resize · double-click to reset"
+          aria-hidden="true"
+          data-resize-handle={key}
+        />
+      )}
+    </th>
+  );
 
   // No Size Group has been applied yet — the dynamic size columns genuinely can't render without
   // a real, non-hardcoded size source (per the task's own hard rule). Point directly at the
@@ -1730,53 +2333,87 @@ function ManufacturingQuantitiesGrid({
   }
   return (
     <div className="rounded-md border overflow-x-auto">
-      <table className="w-full min-w-[1600px] table-fixed border-collapse text-[11.5px]">
+      {/* table-layout: fixed with an explicit width = the sum of the column widths, so each column
+          renders at exactly its width (see useGridColumns' totalWidth) — an extra minimum would be
+          spread over every column and undo a narrowing drag. The wrapper scrolls horizontally. */}
+      <table className="table-fixed border-collapse text-[11.5px]" style={{ width: csGrid.totalWidth(), tableLayout: "fixed" }}>
         <thead><tr className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white">
-          <th className={th} style={{ width: 140 }}>Color</th>
-          <th className={th} style={{ width: 130 }}>Customer Order No</th>
-          <th className={th} style={{ width: 120 }}>Part Order No</th>
-          <th className={th} style={{ width: 160 }}>Explanation</th>
-          <th className={th} style={{ width: 110 }}>Delivery Date</th>
-          <th className={`${th} text-right`} style={{ width: 90 }}>Price</th>
-          <th className={`${th} text-right`} style={{ width: 110 }}>Cutting/Mfg Surplus</th>
-          <th className={th} style={{ width: 90 }}>Lot</th>
-          {materialGroups.map((g) => <th key={g.key} className={th} style={{ width: 130 }} title={g.materialLabel}>{g.materialLabel}</th>)}
-          {selectedSizes.map((s) => <th key={s} className={`${th} text-right`} style={{ width: 70 }}>{s}</th>)}
-          <th className={`${th} text-right`} style={{ width: 90 }}>Total</th>
-          <th className={th} style={{ width: 80 }} />
-          <th className={th} style={{ width: 32 }} />
+          {headerCell("color", "Color")}
+          {headerCell("customerOrderNo", "Customer Order No")}
+          {headerCell("partOrderNo", "Part Order No")}
+          {headerCell("explanation", "Explanation")}
+          {headerCell("deliveryDate", "Delivery Date")}
+          {headerCell("price", "Price", "text-right")}
+          {headerCell("surplus", "Cutting/Mfg Surplus", "text-right")}
+          {headerCell("lot", "Lot")}
+          {materialGroups.map((g) => headerCell(`dyn:mat:${g.key}`, g.materialLabel, "", g.materialLabel))}
+          {selectedSizes.map((s) => headerCell(`dyn:size:${s}`, s, "text-right"))}
+          {headerCell("total", "Total", "text-right")}
+          {headerCell("cutting", null, "", undefined, false)}
+          {headerCell("delete", null, "", undefined, false)}
         </tr></thead>
         <tbody>
-          {qtyRows.map((r) => (
-            <tr key={r.id}>
-              <td className={td}><input className={cellInput} value={r.color} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, color: e.target.value } : x))} /></td>
-              <td className={td}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.customerOrderNo || "—"}</span></td>
-              <td className={td}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.partOrderNo || "—"}</span></td>
-              <td className={td}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.explanation || "—"}</span></td>
-              <td className={td}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.shipmentDate || "—"}</span></td>
-              <td className={td}><input type="number" min={0} className={`${cellInput} text-right font-mono`} value={r.price} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, price: normalizeNonNegative(e.target.value) } : x))} /></td>
-              <td className={td}><input type="number" min={0} className={`${cellInput} text-right font-mono`} value={r.surplus} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, surplus: normalizeNonNegative(e.target.value) } : x))} /></td>
-              <td className={td}><input className={cellInput} value={r.lot} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, lot: e.target.value } : x))} /></td>
-              {materialGroups.map((g) => {
-                const mapped = r.color.trim() ? materialCellFor(g, r.color) : undefined;
-                const cc = mapped?.colorCardId ? colorById.get(mapped.colorCardId) : undefined;
-                const label = cc ? (cc.code || cc.name) : mapped ? "—" : "";
-                return (
-                  <td key={g.key} className={td}>
+          {qtyRows.map((r) => {
+            // Every Material Color assignment of each material for THIS Production Color — saved mappings
+            // (the structured BOM lines, one entry per distinct colour) then pending proposals — each on its
+            // own vertical sub-row: one cell holds ONE assignment. The sub-rows belong to this same
+            // Production Color row (its colour, quantities and actions span them); they are not new records.
+            const entriesOf = (g: (typeof materialGroups)[number]) => {
+              if (!r.color.trim()) return [] as { colorCardId: string; label: string; pending: boolean }[];
+              const out: { colorCardId: string; label: string; pending: boolean }[] = [];
+              for (const m of materialCellFor(g, r.color) as any[]) {
+                const id = String(m.colorCardId ?? "");
+                if (out.some((e) => e.colorCardId === id)) continue;
+                const cc = id ? colorById.get(id) : undefined;
+                out.push({ colorCardId: id, label: cc ? (cc.code || cc.name) : "—", pending: false });
+              }
+              for (const p of pendingCellLabel?.(g.key, r.color) ?? []) {
+                if (!out.some((e) => e.colorCardId === p.colorCardId)) out.push({ ...p, pending: true });
+              }
+              return out;
+            };
+            const entriesByGroup = new Map(materialGroups.map((g) => [g.key, entriesOf(g)]));
+            const subRows = Math.max(1, ...materialGroups.map((g) => entriesByGroup.get(g.key)!.length));
+            const materialCell = (g: (typeof materialGroups)[number], k: number) => {
+              const entries = entriesByGroup.get(g.key)!;
+              const e = entries[k];
+              // An empty continuation sub-row (this material has fewer assignments than another one).
+              if (k > 0 && !e) return <td key={g.key} className={td}><span className="flex h-6 items-center px-1.5 text-muted-foreground/60">—</span></td>;
+              return (
+                <td key={g.key} className={td} data-assignment={e ? e.label : undefined}>
+                  <div className="flex h-6 w-full items-center">
                     <button
                       type="button" disabled={readOnly || !r.color.trim()}
-                      title={!r.color.trim() ? "Enter a Color for this row first" : `Choose Material Color for ${g.materialLabel}`}
+                      title={!r.color.trim() ? "Enter a Color for this row first"
+                        : e?.pending ? `${e.label} matches the Production Color ${r.color.trim()} — mapped automatically when you Save the Work Order. Click to choose a different Material Color.`
+                        : `Choose Material Color for ${g.materialLabel}`}
                       onClick={() => onOpenColorLookup?.(g.key, r.color)}
-                      className="flex h-6 w-full items-center gap-1 px-1.5 text-[11.5px] hover:bg-accent disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                      className="flex h-6 min-w-0 flex-1 items-center gap-1 px-1.5 text-[11.5px] hover:bg-accent disabled:cursor-not-allowed disabled:hover:bg-transparent"
                     >
                       <Search className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{label || "Select..."}</span>
+                      {e?.pending
+                        ? <span className="truncate italic text-muted-foreground" data-pending-mapping="true">{e.label} <span className="text-[10px]">(pending)</span></span>
+                        : <span className="truncate">{e ? e.label : "Select..."}</span>}
                     </button>
-                  </td>
-                );
-              })}
+                  </div>
+                </td>
+              );
+            };
+            const span = subRows > 1 ? subRows : undefined;
+            return (
+            <Fragment key={r.id}>
+            <tr data-production-row={r.color.trim() || undefined}>
+              <td className={td} rowSpan={span}><input className={cellInput} value={r.color} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, color: e.target.value } : x))} /></td>
+              <td className={td} rowSpan={span}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.customerOrderNo || "—"}</span></td>
+              <td className={td} rowSpan={span}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.partOrderNo || "—"}</span></td>
+              <td className={td} rowSpan={span}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.explanation || "—"}</span></td>
+              <td className={td} rowSpan={span}><span className="flex h-6 items-center px-1.5 truncate text-muted-foreground">{styleRow?.shipmentDate || "—"}</span></td>
+              <td className={td} rowSpan={span}><input type="number" min={0} className={`${cellInput} text-right font-mono`} value={r.price} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, price: normalizeNonNegative(e.target.value) } : x))} /></td>
+              <td className={td} rowSpan={span}><input type="number" min={0} className={`${cellInput} text-right font-mono`} value={r.surplus} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, surplus: normalizeNonNegative(e.target.value) } : x))} /></td>
+              <td className={td} rowSpan={span}><input className={cellInput} value={r.lot} disabled={readOnly} onChange={(e) => setQtyRows((rs) => rs.map((x) => x.id === r.id ? { ...x, lot: e.target.value } : x))} /></td>
+              {materialGroups.map((g) => materialCell(g, 0))}
               {selectedSizes.map((s) => (
-                <td key={s} className={td}>
+                <td key={s} className={td} rowSpan={span}>
                   {/* EditableGridInput (the shared editable-cell control every other numeric grid
                       in this app already renders through, e.g. bom-tab.tsx) instead of a raw
                       <input type="number"> with parseFloat() forced on every keystroke -- that
@@ -1790,8 +2427,8 @@ function ManufacturingQuantitiesGrid({
                   />
                 </td>
               ))}
-              <td className={td}><span className="flex h-6 items-center justify-end px-1.5 font-mono">{rowTotal(r)}</span></td>
-              <td className={`${td} text-center`}>
+              <td className={td} rowSpan={span}><span className="flex h-6 items-center justify-end px-1.5 font-mono">{rowTotal(r)}</span></td>
+              <td className={`${td} text-center`} rowSpan={span}>
                 <Button
                   variant="outline" size="sm" className="h-6 px-2 text-[10.5px]"
                   disabled={!r.color.trim()} title={!r.color.trim() ? "Enter a Color for this row first" : `Open Cutting Card for ${r.color}`}
@@ -1800,9 +2437,17 @@ function ManufacturingQuantitiesGrid({
                   Cutting
                 </Button>
               </td>
-              <td className={`${td} text-center`}><Button variant="ghost" size="icon" className="h-6 w-6" disabled={readOnly} onClick={() => setQtyRows((rs) => rs.filter((x) => x.id !== r.id))}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button></td>
+              <td className={`${td} text-center`} rowSpan={span}><Button variant="ghost" size="icon" className="h-6 w-6" disabled={readOnly} onClick={() => setQtyRows((rs) => rs.filter((x) => x.id !== r.id))}><Trash2 className="h-3 w-3 text-muted-foreground" /></Button></td>
             </tr>
-          ))}
+            {/* Further Material Color assignments of THIS Production Color (e.g. F2's 2nd colour) — one per sub-row. */}
+            {Array.from({ length: subRows - 1 }, (_, i) => (
+              <tr key={`${r.id}:${i + 1}`} data-assignment-row={r.color.trim()} title={`More Material Colors for ${r.color.trim()} (same Production Color)`}>
+                {materialGroups.map((g) => materialCell(g, i + 1))}
+              </tr>
+            ))}
+            </Fragment>
+            );
+          })}
         </tbody>
         <tfoot>
           <tr className="bg-muted/40 font-medium">

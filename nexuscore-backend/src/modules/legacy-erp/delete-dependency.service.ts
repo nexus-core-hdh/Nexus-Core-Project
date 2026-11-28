@@ -406,7 +406,7 @@ const CHECKS: Record<DeleteEntityType, CheckSpec[]> = {
       label,
       existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM ${Prisma.raw(`"${table}"`)} WHERE "GLReceiptId" = ${id} AND "IsDeleted" = 0)`,
     })),
-    // Subledger tables (staged migration 20261114000000; checked once installed). Posted vouchers are
+    // Subledger tables (migration 20261116000000_accounting_subledger; checked once installed). Posted vouchers are
     // read-only anyway — these keep the guard complete.
     { label: 'Supplier/customer ledger entry', requiresTable: 'FI_PartyLedgerEntry',
       existsSql: (id) => Prisma.sql`EXISTS (SELECT 1 FROM "FI_PartyLedgerEntry" WHERE "glReceiptId" = ${id})` },

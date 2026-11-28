@@ -13,6 +13,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { bundle, findBrowser, openPage } from "./browser-harness.mjs";
+import { assertGridScrollsUnderPinnedHeader, compileAppCss } from "./grid-scroll-probe.mjs";
 import { registerColumnManagerTests, registerWorklistTests } from "./finance-receipt-grid-shared.mjs";
 
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -203,6 +204,71 @@ describe("Bank Receipts list and Bank Receipt screen in a real browser", { skip:
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-testid=br-grid] [data-col="bankCode"] input').length`), 0, "lookups show plain text when read-only");
   });
 
+  const statusText = () => page.evaluate(`document.querySelector('[data-testid=br-status]')?.textContent`);
+  const has = (tid) => page.evaluate(`!!document.querySelector('[data-testid=${tid}]')`);
+  const waitStatus = (s) => page.waitFor(`document.querySelector('[data-testid=br-status]')?.textContent === ${JSON.stringify(s)}`, { label: `status ${s}` });
+
+  it("Approve locks the receipt; Post shows the server's voucher preview with its warnings, then posts; Reverse returns it to Approved; Unapprove reopens it", async () => {
+    await openReceipt(1, 3);
+    assert.equal(await statusText(), "Unapproved");
+    assert.deepEqual([await has("br-approve"), await has("br-post"), await has("br-reverse"), await has("br-unapprove")], [true, false, false, false]);
+    await page.click(`document.querySelector('[data-testid=br-approve]')`);
+    await waitStatus("Approved");
+    assert.deepEqual((await calls("approve")).map((c) => c[1]), [1]);
+    assert.deepEqual([await has("br-save"), await has("br-approve"), await has("br-unapprove"), await has("br-post")], [false, false, true, true]);
+
+    await page.evaluate(`window.__preview = { receiptNo: "00000001", postable: true, status: "approved", errors: [],
+      warnings: ["Line 1: the line's GL Account will NOT be used — a current account is selected, so the line posts to CS-001's Supplier GL Account."],
+      lines: [{ receiptLine: 1, side: "opposite", accountCode: "02-01", accountName: "Payable", debit: "150004.0000", credit: "0" },
+              { receiptLine: 1, side: "bank", accountCode: "02-01-01", accountName: "Meezan current Account", debit: "0", credit: "150004.0000" }],
+      totalDebit: "150004.0000", totalCredit: "150004.0000" }`);
+    await page.click(`document.querySelector('[data-testid=br-post]')`);
+    await page.waitFor(`!!document.querySelector('[data-testid=br-post-lines]')`, { label: "posting preview" });
+    assert.match(await page.evaluate(`document.querySelector('[data-testid=br-post-warnings]').textContent`), /GL Account will NOT be used/);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-testid=br-post-lines] tbody tr')].map((tr) => [...tr.children].map((td) => td.textContent.trim()))`), [
+      ["1 · Opposite", "02-01 — Payable", "150,004.0000", ""],
+      ["1 · Bank", "02-01-01 — Meezan current Account", "", "150,004.0000"],
+    ]);
+    assert.equal(await calls("post").then((c) => c.length), 0, "nothing posted before confirming");
+    await page.click(`document.querySelector('[data-testid=br-post-confirm]')`);
+    await waitStatus("Posted");
+    assert.deepEqual((await calls("post")).map((c) => c[1]), [1]);
+    assert.match(await page.evaluate(`document.querySelector('[data-testid=br-title]').parentElement.textContent`), /Posted to the general ledger · GL 00000012/);
+    assert.ok((await page.evaluate(`window.__toasts`)).some(([k, m]) => k === "warning" && /will NOT be used/.test(m)), "the warning is shown again after posting");
+    assert.deepEqual([await has("br-reverse"), await has("br-unapprove"), await has("br-post")], [true, false, false]);
+
+    await page.click(`document.querySelector('[data-testid=br-reverse]')`);
+    await page.waitFor(`!!document.querySelector('[data-testid=br-reverse-confirm]')`, { label: "reverse confirmation" });
+    await page.click(`document.querySelector('[data-testid=br-reverse-confirm]')`);
+    await waitStatus("Approved");
+    assert.deepEqual((await calls("reverse")).map((c) => c[1]), [1]);
+    await page.click(`document.querySelector('[data-testid=br-unapprove]')`);
+    await waitStatus("Unapproved");
+    assert.equal(await has("br-save"), true, "editable again");
+    await page.evaluate(`window.__preview = undefined`);
+  });
+
+  it("a preview with errors cannot be posted (nothing is sent); only 4-Bank Payment offers Post", async () => {
+    await openReceipt(1, 3);
+    await page.click(`document.querySelector('[data-testid=br-approve]')`);
+    await waitStatus("Approved");
+    await page.evaluate(`window.__preview = { receiptNo: "00000001", postable: false, status: "approved", warnings: [], lines: [], totalDebit: "0", totalCredit: "0",
+      errors: ["Bank account 002 has no CHS-Current Account Integration mapping. Set it on the Bank Account card's Integration tab."] }`);
+    await page.click(`document.querySelector('[data-testid=br-post]')`);
+    await page.waitFor(`!!document.querySelector('[data-testid=br-post-errors]')`, { label: "posting errors" });
+    assert.match(await page.evaluate(`document.querySelector('[data-testid=br-post-errors]').textContent`), /has no CHS-Current Account Integration mapping/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-testid=br-post-confirm]').disabled`), true);
+    await page.click(`[...document.querySelectorAll('[data-testid=br-post-dialog] button')].find((b) => b.textContent.trim() === 'Cancel')`);
+    await page.waitFor(`!document.querySelector('[data-testid=br-post-dialog]')`, { label: "dialog closed" });
+    assert.equal((await calls("post")).length, 0);
+    await page.evaluate(`window.__preview = undefined`);
+
+    await openReceipt(2, 1); // type 1: approval yes, posting not configured
+    await page.click(`document.querySelector('[data-testid=br-approve]')`);
+    await waitStatus("Approved");
+    assert.equal(await has("br-post"), false);
+  });
+
   it("a new receipt saves the header with its type, then its draft line with the picked bank account", async () => {
     await open({ screen: "form", params: { mode: "create", receiptType: "13" } }, `document.querySelector('#br-receipt-no')?.value === '00000009' && !!document.querySelector('[data-testid=br-grid] tbody tr')`);
     assert.equal(await page.evaluate(`window.__title`), "New Bank Receipt [13-Cheque Collection]");
@@ -263,5 +329,27 @@ describe("Bank Receipts list and Bank Receipt screen in a real browser", { skip:
   it("Copy Line: a read-only (approved) receipt offers no Copy Line", async () => {
     await openReceipt(4, 1);
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-testid=br-grid] [data-row-action="copy-line"]').length`), 0);
+  });
+});
+
+describe("Bank Receipt lines grid with the app's real CSS: 30 lines scroll under pinned headers", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  let lp;
+  const many = Array.from({ length: 30 }, (_, i) => line(200 + i, { glAccountId: 31, credit: 100 + i, explanation: `line ${i + 1}` }));
+  before(async () => {
+    const css = await compileAppCss(FRONTEND);
+    const js = bundle(path.join(FRONTEND, "scripts", "fixtures", "bank-receipt.harness.tsx"), { stubs: STUBS });
+    lp = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(DB)};</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`);
+    await lp.waitFor(`typeof window.__open === 'function'`, { timeout: 20000, label: "harness mounted" });
+  });
+  after(async () => { if (lp) await lp.close(); });
+
+  it("scrolled to the last row and right edge, the column headers stay pinned, on top and aligned", async () => {
+    const db = { ...DB, receipts: [{ ...DB.receipts[0], lines: many }, ...DB.receipts.slice(1)] };
+    const gen = await lp.evaluate(`window.__db = ${JSON.stringify(db)}; window.__calls = []; window.__open(${JSON.stringify({ screen: "form", params: { id: "1", mode: "edit" } })})`);
+    await lp.waitFor(`document.querySelector('#screen').dataset.gen === '${gen}' && document.querySelectorAll('[data-testid=br-grid] tbody tr[data-line]').length >= 30`, { timeout: 10000, label: "30 lines" });
+    // A narrower pane than the harness default, so the grid also scrolls sideways.
+    await lp.evaluate(`document.querySelector('#screen').style.width = '760px'`);
+    await assertGridScrollsUnderPinnedHeader(lp, "[data-testid=br-grid] table", "Bank Receipt 30 lines");
+    assert.deepEqual(lp.consoleErrors, []);
   });
 });

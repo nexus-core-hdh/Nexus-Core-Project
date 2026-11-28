@@ -144,12 +144,16 @@ export class PlmDefinitionsController {
   @Delete('route-cards/:id/lines/:lineId') deleteRouteCardLine(@Param('lineId') lineId: string) { return this.svc.deleteRouteCardLine(lineId); }
 
   // PLM Templates
-  @Get('templates') listTemplates(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('type') t?: string) { return this.svc.listTemplates(b || u.branchId, t); }
-  @Post('templates') createTemplate(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createTemplate(dto, u.id); }
-  @Get('templates/:id') getTemplate(@Param('id') id: string) { return this.svc.getTemplate(id); }
-  @Put('templates/:id') updateTemplate(@Param('id') id: string, @Body() dto: any) { return this.svc.updateTemplate(id, dto); }
-  @Delete('templates/:id') deleteTemplate(@Param('id') id: string) { return this.svc.deleteTemplate(id); }
-  @Post('templates/:id/duplicate') duplicateTemplate(@Param('id') id: string, @CurrentUser() u: any) { return this.svc.duplicateTemplate(id, u.id); }
-  @Put('templates/:id/lines') upsertTemplateDetailLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertTemplateLines(id, lines); }
-  @Delete('templates/:id/lines/:lineId') deleteTemplateDetailLine(@Param('id') id: string, @Param('lineId') lineId: string) { return this.svc.deleteTemplateLine(id, lineId); }
+  // PLM Templates are scoped to the signed-in user's company (PlmDefinitionsService.templateCompanyScope):
+  // the list, and every by-id route below checks the template is the company's first (404 otherwise).
+  @Get('templates') listTemplates(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('type') t?: string) { return this.svc.listTemplates(u, b, t); }
+  @Post('templates') createTemplate(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createTemplate(dto, u.id, u.branchId); }
+  // Whether this database can keep a Process on a template line (staged migration — plm-template-line-process.ts).
+  @Get('templates/line-process-status') templateLineProcessStatus() { return this.svc.templateLineProcessStatus(); }
+  @Get('templates/:id') async getTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.getTemplate(id); }
+  @Put('templates/:id') async updateTemplate(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.updateTemplate(id, dto); }
+  @Delete('templates/:id') async deleteTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.deleteTemplate(id); }
+  @Post('templates/:id/duplicate') async duplicateTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.duplicateTemplate(id, u.id); }
+  @Put('templates/:id/lines') async upsertTemplateDetailLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.upsertTemplateLines(id, lines); }
+  @Delete('templates/:id/lines/:lineId') async deleteTemplateDetailLine(@Param('id') id: string, @Param('lineId') lineId: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.deleteTemplateLine(id, lineId); }
 }

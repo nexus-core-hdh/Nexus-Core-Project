@@ -15,6 +15,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { bundle, findBrowser, openPage } from "./browser-harness.mjs";
+import { assertGridScrollsUnderPinnedHeader } from "./grid-scroll-probe.mjs";
 
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -79,8 +80,9 @@ const STUBS = {
   "@/lib/workspace/registry": `exports.resolveTabKey = (p) => p;`,
   "@/lib/store/workspace-store": `const s = { closeTab: (k) => (window.__nav = window.__nav || []).push("close:" + k), activateTab: (k) => (window.__nav = window.__nav || []).push("activate:" + k), tabs: [] };
     exports.useWorkspaceStore = Object.assign((sel) => sel(s), { getState: () => s });`,
-  "@/lib/store/workspace-lookup-store": `const s = { resolve: (id, sel) => (window.__resolved = window.__resolved || []).push([id, sel]) };
-    exports.useWorkspaceLookupStore = (sel) => sel(s);`,
+  "@/lib/store/workspace-lookup-store": `const s = { resolve: (id, sel) => (window.__resolved = window.__resolved || []).push([id, sel]), wait: () => {}, stopWaiting: () => {} };
+    exports.useWorkspaceLookupStore = (sel) => sel(s);
+    exports.useLookupRequestWaiting = (id) => !!id; // the requesting GL Receipt is open and waiting`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => ({ tabKey: "/finance-erp/general-ledger/gl-receipts-list" });`,
   sonner: `const t = (kind) => (m) => (window.__toasts = window.__toasts || []).push([kind, String(m)]);
     exports.toast = Object.assign(t("default"), { success: t("success"), error: t("error"), info: t("info"), warning: t("warning") }); exports.Toaster = () => null;`,
@@ -378,6 +380,63 @@ describe("GL Receipt screen and list in a real browser", { skip: browser ? false
     assert.equal((await page.evaluate(`window.__nav`))[0], "close:/finance-erp/general-ledger/gl-receipts-list");
   });
 
+  // The reference case: a POSTED invoice JV (locked; as gl-receipt.service.ts shape() returns it) opened
+  // from the list. Single-click only selects; Open / double-click open the row's own id (never the
+  // previously selected row); the href the list produced loads that receipt read-only with its data.
+  it("list → posted receipt: single-click selects only; Open and double-click open that row's id; the opened receipt shows its data, Posted and Read only", async () => {
+    const POSTED = {
+      id: 5, receiptType: 1, receiptNo: "00000005", receiptDate: "2026-07-10", documentNo: "INV2-00000002", controlCode: null,
+      specialCode: null, accessCode: null, projectId: null, projectCode: null, projectName: null,
+      explanation: "JV of Invoice [2-Purchase Receipt] INV2-00000002", regBookNo: null, workplaceName: "Main Workplace",
+      readOnlyReason: "posted", postingStatus: "posted", isLocked: true,
+      resource: { resource: "Invoice", resourceType: "2-Purchase Receipt", resourceNo: "INV2-00000002" },
+      lines: [line(51, 12, 2238988, 0, { documentNo: "INV2-00000002" }), line(52, 13, 0, 2238988, { documentNo: "INV2-00000002" })],
+    };
+    const db = { ...DB, receipts: [...DB.receipts, POSTED] };
+    const listRow = (no) => `[...document.querySelectorAll('#screen tbody tr')].find((tr) => tr.children[1]?.textContent.trim() === '${no}')`;
+    const gen = await page.evaluate(`window.__db = ${JSON.stringify(db)}; window.__calls = []; window.__nav = []; window.__open({ screen: "list", params: {} })`);
+    await page.waitFor(`document.querySelector('#screen').dataset.gen === '${gen}' && /00000005/.test(document.querySelector('#screen tbody')?.textContent || '')`, { timeout: 10000, label: "list with the posted receipt" });
+    assert.equal(await page.evaluate(`${listRow("00000005")}.children[8].textContent.trim()`), "Posted");
+    const openBtn = `[...document.querySelectorAll('#screen button')].find((b) => b.textContent.trim() === 'Open')`;
+    assert.equal(await page.evaluate(`${openBtn}.disabled`), true, "Open needs a selection");
+
+    // Single-click: selects that row only, opens nothing.
+    await page.click(listRow("00000005"));
+    await page.waitFor(`${listRow("00000005")}.getAttribute('aria-selected') === 'true'`, { label: "row selected" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('#screen tbody tr')].filter((tr) => tr.getAttribute('aria-selected') === 'true').length`), 1);
+    assert.deepEqual(await page.evaluate(`window.__nav`), [], "a single click never opens");
+    await page.click(openBtn);
+    // Double-click a DIFFERENT row while 00000005 is selected: opens the double-clicked row.
+    await page.evaluate(`${listRow("00000001")}.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await page.evaluate(`${listRow("00000005")}.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    const nav = await page.evaluate(`window.__nav`);
+    assert.deepEqual(nav, [
+      "open:/finance-erp/general-ledger/gl-receipts?id=5&mode=view",
+      "open:/finance-erp/general-ledger/gl-receipts?id=1&mode=edit",
+      "open:/finance-erp/general-ledger/gl-receipts?id=5&mode=view",
+    ]);
+
+    // Open exactly the href the list produced: the screen loads receipt 5 and shows it read-only.
+    const params = Object.fromEntries(new URLSearchParams(nav[2].split("?")[1]));
+    const gen2 = await page.evaluate(`window.__db = ${JSON.stringify(db)}; window.__calls = []; window.__nav = []; window.__open(${JSON.stringify({ screen: "form", params })})`);
+    await page.waitFor(`document.querySelector('#screen').dataset.gen === '${gen2}' && ${rows}.length === 2 && document.querySelector('#gl-receipt-no')?.value === '00000005'`, { timeout: 10000, label: "posted receipt loaded" });
+    assert.deepEqual((await calls("get")).map((c) => c[1]), [5], "loaded by the row's id");
+    assert.equal(await page.evaluate(`window.__title`), "GL Receipt [1-General Ledger Receipt] - 00000005");
+    assert.deepEqual(
+      [await val(`document.querySelector('#gl-receipt-date')`), await val(`document.querySelector('#gl-document')`), await val(`document.querySelector('#gl-explanation')`)],
+      ["2026-07-10", "INV2-00000002", "JV of Invoice [2-Purchase Receipt] INV2-00000002"]);
+    assert.deepEqual(await page.evaluate(`["Workplace", "Resource", "Resource Type", "Resource No"].map((l) => document.querySelector('[data-info="' + l + '"]').textContent.trim())`),
+      ["Main Workplace", "Invoice", "2-Purchase Receipt", "INV2-00000002"]);
+    const badges = await page.evaluate(`document.body.textContent`);
+    assert.match(badges, /Posted/);
+    assert.match(badges, /Read only/);
+    const buttons = await page.evaluate(`[...document.querySelectorAll('#screen button')].map((b) => b.textContent.trim())`);
+    assert.ok(!buttons.includes("Save") && !buttons.includes("Delete") && !buttons.includes("Delete Line"), "no editing actions");
+    assert.equal(await page.evaluate(`['#gl-receipt-date', '#gl-document', '#gl-explanation'].every((s) => document.querySelector(s).matches(':disabled'))`), true);
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-testid=gl-lines] input').length`), 0, "no cell editors");
+    assert.match(await page.evaluate(`document.querySelector('[data-testid=gl-lines]').textContent`), /Fabric Dyeing[\s\S]*Creditors/);
+  });
+
   // An invoice's JV as gl-receipt.service.ts returns it: locked, hasInvoiceLines, item lines carrying
   // their source receipt line's fields (sourceItemId …), the supplier line without any.
   const src = (sourceItemId, f) => ({ sourceItemId, itemCode: null, itemName: null, colorCode: null, colorName: null, variant1Name: null, unitCode: null,
@@ -602,6 +661,11 @@ describe("GL Receipt layout with the app's compiled CSS", {
     const m = await measure();
     assertClean(m, "30 lines");
     assert.ok(m.scroll.sh > m.scroll.ch, "the grid itself scrolls vertically");
+  });
+
+  it("30 lines in a narrow pane: scrolled to the last row and right edge, the column headers stay pinned, on top and aligned", async () => {
+    await open(dbWith(many), { width: 760, height: 560 }, 31);
+    await assertGridScrollsUnderPinnedHeader(lp, "[data-testid=gl-lines] table", "GL Receipt 30 lines");
   });
 
   it("scrolling the grid sideways and narrowing the pane keep the footer intact", async () => {

@@ -2,6 +2,13 @@
 
 Review date: 12 Nov 2026 · Commit reviewed: `41ba15f` (branch `erp-dashboard-units-grid-colors`) · Read-only review: no migration applied, no business data written.
 
+> **Status update — 15 Nov 2026: migration applied to the development database only** (`nexuscore_db` on `localhost:5432`).
+> - Renamed `20261114000000_accounting_subledger` → **`20261116000000_accounting_subledger`** before promotion, because `20261115000000_vat_defaults` had been applied first. No database's history ever held the old name.
+> - Moved from `prisma/staged-migrations/` into `prisma/migrations/`; the Prisma models `FI_PartyLedgerEntry`, `GL_ReceiptItemParty` and `GL_ReceiptReversal` were added to `schema.prisma` in the same change (no extra migration).
+> - Backup first: `C:\Users\Abubakar Amin\NexusCore-Backups\nexuscore_db_dev_pre-subledger_20261115-152728.dump`, restored into `nexuscore_db_restore_check_subledger` — 737 tables / 6,872 rows and all object counts identical.
+> - Applied with `npm run db:deploy`. History row finished without errors; the three tables, 16 constraints and 11 indexes are present; every existing table's row count is unchanged.
+> - **Still not done:** historical backfill, the accountant decisions below, and signed-in posting with a test voucher. The 503 posting refusal is gone on this database. Production is unchanged.
+
 ## Verdict
 
 | Area | Status |
@@ -34,9 +41,9 @@ Review date: 12 Nov 2026 · Commit reviewed: `41ba15f` (branch `erp-dashboard-un
 
 | Risk | Assessment |
 |---|---|
-| Ordering / naming | `20261114000000` sorts after the last applied migration; no conflict with history. |
+| Ordering / naming | Originally `20261114000000`; renamed to `20261116000000` on promotion because `20261115000000_vat_defaults` was applied first (see status update). |
 | History loss | None — existing folders are untouched; `migrate deploy` only appends. Do not edit the SQL after promotion (Prisma checksums it). |
-| Drift | **The three tables have no Prisma models in `schema.prisma`** (the code uses raw SQL). `migrate deploy` doesn't care, but the documented dev workflow `prisma migrate dev` diffs the schema and would propose dropping them. Add matching models in the same change that promotes the migration. |
+| Drift | *(Resolved 15 Nov: models added.)* **The three tables had no Prisma models in `schema.prisma`** (the code uses raw SQL). `migrate deploy` doesn't care, but the documented dev workflow `prisma migrate dev` diffs the schema and would propose dropping them. Add matching models in the same change that promotes the migration. |
 | Foreign keys | Into legacy tables (`FI_Account`, `GL_Receipt`, `GL_ReceiptItem`, `GL_Account`) as `NOT VALID` (project convention): existing rows aren't scanned, new rows are checked. Self-reference `reversesEntryId` is fully validated (new table). Adding them takes a brief lock on those four tables — negligible at 57 MB; run outside working hours in production. |
 | Unique keys | `glReceiptItemId` (a GL line counts once), `reversesEntryId` (an entry is reversed once), `GL_ReceiptReversal` original and reversal (a voucher is reversed once / a reversal reverses one). Tables start empty, so they cannot fail on existing data. |
 | Existing data | Nothing is inserted by the migration. Historical JVs get entries only through the backfill (below). |
@@ -80,7 +87,7 @@ Review date: 12 Nov 2026 · Commit reviewed: `41ba15f` (branch `erp-dashboard-un
 
 1. **Prerequisites:** decisions 1–5 recorded; stop the backend; confirm `git status` is clean on the deployed commit.
 2. **Backup:** `pg_dump -Fc` of the target database; verify the file restores to a scratch database.
-3. **Promote:** move `prisma/staged-migrations/20261114000000_accounting_subledger` to `prisma/migrations/`; add Prisma models for the three tables; `npx prisma validate`; commit.
+3. **Promote:** move `prisma/staged-migrations/20261114000000_accounting_subledger` to `prisma/migrations/20261116000000_accounting_subledger` (done 15 Nov, development only); add Prisma models for the three tables; `npx prisma validate`; commit.
 4. **Migrate:** `npm run db:deploy` (or start the backend, which runs `migrate deploy`); confirm `_prisma_migrations` shows the row finished and the three tables exist.
 5. **Reconcile before backfill:** open Ledger / Trial Balance › Reconciliation (or run the backfill dry run) and save the output.
 6. **Backfill dry run:** `npx ts-node -T scripts/backfill-party-ledger.ts --company=<id>`; review every proposal and rejection with the accountant.

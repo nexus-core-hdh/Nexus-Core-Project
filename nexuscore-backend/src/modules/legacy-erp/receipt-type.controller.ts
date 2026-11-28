@@ -116,9 +116,9 @@ export class ReceiptTypeController {
   // same already-receiptType-parameterized InventoryReceiptService methods. Purchase Receipt
   // (type 2) has its own copy of these on /inventory-receipts; every other type (Purchase
   // Return=122, Outside Process Receive=11, etc.) only gets Approve/Reject through this route.
-  @Get(':id/approval-status') getApprovalStatus(@Param('receiptType') receiptType: string, @Param('id', ParseIntPipe) id: number) {
+  @Get(':id/approval-status') getApprovalStatus(@Param('receiptType') receiptType: string, @Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string) {
     const cfg = this.resolve(receiptType);
-    return this.svc.getApprovalStatus(id, cfg.receiptType);
+    return this.svc.getApprovalStatus(id, cfg.receiptType, userId);
   }
 
   @Post(':id/submit-for-approval') submitForApproval(

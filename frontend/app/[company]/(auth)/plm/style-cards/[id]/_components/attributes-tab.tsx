@@ -1,11 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
 import { ListOrdered, Plus, Save, Trash2 } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey } from "@/lib/drafts/record-drafts";
+import { styleCardDraftScope } from "./draft-scope";
 import { cn } from "@/lib/utils";
 import { GridInput, uid } from "./grid-input";
 import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
@@ -45,21 +49,30 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
   const [types, setTypes] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  // Unsaved rows (added, removed, copied, edited) are kept per Style Card while the user is elsewhere
+  // (lib/drafts/record-drafts.ts); a reload never overwrites them. Sample Card mode: no draft, as before.
+  const scope = useMemo(() => styleCardDraftScope(styleCardId, "attributes", !sampleCardId), [styleCardId, sampleCardId]);
+  const [server, setServer] = useState<{ key: string; value: Row[] } | null>(null);
+  const draft = useRecordDraft(scope, server, rows, setRows);
+  const loadSeqRef = useRef(0);
 
   const load = async () => {
+    const seq = ++loadSeqRef.current; // only the latest load applies its result
+    const key = scope ? draftKey(scope) : "";
     setLoading(true);
     try {
       const [details, dts]: [any, any] = await Promise.all([
         sampleCardId ? plmApi.sampleCards.getDetails(sampleCardId) : plmApi.styleCards.getDetails(styleCardId!),
         plmApi.designDetailTypes.list(),
       ]);
+      if (seq !== loadSeqRef.current) return;
       const list = Array.isArray(details) ? details : details?.data || [];
-      setRows(list.map((d: any) => ({ id: d.id, designDetailTypeId: d.designDetailTypeId, description: d.description || "", imageUrl: d.imageUrl || "", notes: d.notes || "" })));
+      setServer({ key, value: list.map((d: any) => ({ id: d.id, designDetailTypeId: d.designDetailTypeId, description: d.description || "", imageUrl: d.imageUrl || "", notes: d.notes || "" })) });
       setTypes(Array.isArray(dts) ? dts : dts?.data || []);
     } catch (e: any) {
-      toast.error(e.message || "Failed to load attributes");
+      if (seq === loadSeqRef.current) toast.error(e.message || "Failed to load attributes");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -73,12 +86,14 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
 
   const save = async () => {
     if (rows.some((r) => !r.designDetailTypeId)) return toast.error("Every row needs a Detail Type");
+    const savedValue = rows; // what this save writes — edits made while it runs stay a draft
     setSaving(true);
     try {
       const details = rows.map(({ designDetailTypeId, description, imageUrl, notes }) => ({ designDetailTypeId, description, imageUrl, notes }));
       if (sampleCardId) await plmApi.sampleCards.upsertDetails(sampleCardId, details);
       else await plmApi.styleCards.upsertDetails(styleCardId!, details);
       toast.success("Attributes saved");
+      draft.markSaved(savedValue);
       load();
     } catch (e: any) {
       toast.error(e.message || "Failed to save attributes");
@@ -125,11 +140,12 @@ export function AttributesTab({ styleCardId, sampleCardId, card }: { styleCardId
     }
   };
 
-  if (loading) return <p className="text-sm text-muted-foreground py-8 text-center">Loading attributes...</p>;
+  if (loading || !draft.ready) return <p className="text-sm text-muted-foreground py-8 text-center">Loading attributes...</p>;
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-end gap-2">
+        {scope && <DraftNotice draft={draft} />}
         <Button variant="outline" size="sm" className="h-7 px-2.5 text-[13px]" onClick={gridColumns.manageColumns.openModal}>
           <ListOrdered className="h-3.5 w-3.5 mr-1" />Manage Columns
         </Button>

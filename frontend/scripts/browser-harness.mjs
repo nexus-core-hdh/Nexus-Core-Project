@@ -129,6 +129,17 @@ export async function openPage(html, { width = 1200, height = 900 } = {}) {
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button, clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button, clickCount: 1 });
   };
+  /** A real double-click, as a user does it: press/release (clickCount 1) then press/release
+   *  (clickCount 2) at the same point — the browser fires click, click, then dblclick. */
+  const dblclick = async (elementExpression) => {
+    const rect = await evaluate(`(() => { const e = ${elementExpression}; if (!e) return null; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 8) }; })()`);
+    if (!rect) throw new Error(`dblclick: no element for ${elementExpression}`);
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y });
+    for (const clickCount of [1, 2]) {
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", clickCount });
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", clickCount });
+    }
+  };
   const KEYS = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, Backspace: 8 };
   const press = async (key) => {
     const code = KEYS[key];
@@ -154,5 +165,5 @@ export async function openPage(html, { width = 1200, height = 900 } = {}) {
     for (let i = 1; i <= 5; i++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x + (dx * i) / 5, y: rect.y + (dy * i) / 5, button: "left", buttons: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x + dx, y: rect.y + dy, button: "left", clickCount: 1 });
   };
-  return { evaluate, waitFor, click, press, type, drag, sleep, screenshot, close, consoleErrors, browser: exe };
+  return { evaluate, waitFor, click, dblclick, press, type, drag, sleep, screenshot, close, consoleErrors, browser: exe };
 }

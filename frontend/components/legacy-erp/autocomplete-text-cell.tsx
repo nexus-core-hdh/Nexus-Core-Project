@@ -23,6 +23,17 @@ export interface AutocompleteOption {
   name?: string | null;
 }
 
+/** One column of the opt-in table layout (see the `columns` prop). */
+export interface AutocompleteColumn<O extends AutocompleteOption = AutocompleteOption> {
+  key: string;
+  label: string;
+  /** CSS grid track, e.g. "8rem" or "minmax(0,1fr)". Default "minmax(0,1fr)". */
+  width?: string;
+  /** Cell content; default the option's own field named `key`. Long text wraps — never cut off. */
+  render?: (option: O) => React.ReactNode;
+  align?: "left" | "right";
+}
+
 // Generic free-text-with-suggestions editor — same primary control as the Code field (a real
 // typable EditableGridInput, not a button that opens a picker), plus a lightweight suggestions
 // list that appears while typing. Unlike every forced-selection lookup in these grids, the typed
@@ -35,7 +46,7 @@ export interface AutocompleteOption {
 // — "verify-me" matches "v", "ify", "me", "fy", "ABC"/"abc"/"AbC" all match identically, since
 // both the query and the candidate text are lower-cased before the same String.includes() check.
 export function AutocompleteTextCell({
-  value, options, disabled, autoFocus, showDropdownIcon, startOpen = true, openOnFocus = false, popoverClassName, maxResults = 20, placeholder, onChange, onCommit, onCancel, onSelectOption, onDoubleClick,
+  value, options, disabled, autoFocus, showDropdownIcon, startOpen = true, openOnFocus = false, popoverClassName, maxResults = 20, placeholder, columns, listLabel, autoSelectExact = false, selectedId, onChange, onCommit, onCancel, onSelectOption, onDoubleClick,
 }: {
   value: string;
   options: AutocompleteOption[];
@@ -63,6 +74,20 @@ export function AutocompleteTextCell({
   // How many matches the list shows at most (it scrolls internally). Default 20; a short,
   // complete master (e.g. currencies) can raise it so every option is listed.
   maxResults?: number;
+  // Opt-in TABLE layout for the suggestion list: a wide (up to ~820px, never past the viewport),
+  // tall (up to 500px / 65vh) scrolling grid with a sticky column header, one row per option, long
+  // text wrapped in full instead of cut off with "…". Same search, keyboard and selection behaviour
+  // as the plain list. Omitted: the plain one-line list, exactly as before (every other consumer).
+  columns?: AutocompleteColumn<any>[];
+  /** Accessible name of the suggestion list (table layout). */
+  listLabel?: string;
+  // Opt-in: text that EXACTLY matches one option — its full Name, its Code, or "Code - Name" (case and
+  // repeated spaces ignored) — is selected as if picked from the list (onSelectOption), right after a
+  // paste and when the field is left (blur / Enter / Tab). Several exact matches: nothing is picked, the
+  // list opens showing them. Partial or unknown text stays free text (onCommit), never a selection.
+  autoSelectExact?: boolean;
+  /** The option currently linked to this field (autoSelectExact never re-selects it). */
+  selectedId?: string | number | null;
   onChange: (v: string) => void;
   onCommit: (finalValue: string) => void;
   onCancel: () => void;
@@ -93,7 +118,8 @@ export function AutocompleteTextCell({
   // built on this component may bind either one as the primary searchable value (e.g. Name
   // search with a locked auto-filled Code), so both need to be searchable regardless of which
   // field's value is actually being typed into.
-  const filtered = (q ? options.filter((o) => `${o.code ?? ""} ${o.name ?? ""}`.toLowerCase().includes(q)) : options).slice(0, maxResults);
+  const matches = q ? options.filter((o) => `${o.code ?? ""} ${o.name ?? ""}`.toLowerCase().includes(q)) : options;
+  const filtered = matches.slice(0, maxResults);
 
   // Re-anchor the highlighted row whenever the candidate set changes (new keystroke narrows or
   // widens it) — an index left pointing past the new, shorter list would highlight nothing, or
@@ -113,14 +139,35 @@ export function AutocompleteTextCell({
     if (onSelectOption) onSelectOption(o); else onCommit(label);
   };
 
+  // autoSelectExact: the options `text` matches in full (see the prop).
+  const normText = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const exactMatches = (text: string) => {
+    const t = normText(text);
+    if (!t) return [];
+    return options.filter((o) => [o.name, o.code, o.code && o.name ? `${o.code} - ${o.name}` : null].some((v) => !!v && normText(v) === t));
+  };
+  /** Selects the single exact match of `text` (true), or opens the list on several (false). */
+  const tryAutoSelect = (text: string): boolean => {
+    if (!autoSelectExact) return false;
+    const matches = exactMatches(text);
+    if (matches.length === 1) {
+      if (selectedId != null && String(matches[0].id) === String(selectedId)) return false; // already linked
+      selectSuggestion(matches[0]);
+      return true;
+    }
+    if (matches.length > 1) setOpen(true); // ambiguous: the user picks the right one
+    return false;
+  };
+  const pastedRef = useRef(false);
+
   // Shared by Enter and Tab: if a suggestion is currently highlighted, picking it wins (matches
   // every native combobox); otherwise falls back to committing whatever was actually typed —
   // free text is never rejected just because nothing in the list matched it.
   const resolveHighlightedOrTyped = () => {
     setOpen(false);
     const mayPick = (!openOnFocus || pickedSinceFocus) && (value.trim() !== "" || navigatedSinceType);
-    if (mayPick && filtered.length && highlighted >= 0 && highlighted < filtered.length) selectSuggestion(filtered[highlighted]);
-    else onCommit(value);
+    if (mayPick && filtered.length && highlighted >= 0 && highlighted < filtered.length && !(autoSelectExact && exactMatches(value).length > 1)) selectSuggestion(filtered[highlighted]);
+    else if (!tryAutoSelect(value)) onCommit(value);
   };
 
   return (
@@ -141,10 +188,17 @@ export function AutocompleteTextCell({
           value={value}
           disabled={disabled}
           placeholder={placeholder}
-          onChange={(v) => { onChange(v); setTypedSinceFocus(true); setPickedSinceFocus(true); setNavigatedSinceType(false); setOpen(true); }}
+          onChange={(v) => {
+            onChange(v); setTypedSinceFocus(true); setPickedSinceFocus(true); setNavigatedSinceType(false); setOpen(true);
+            // A paste of a complete name / code resolves right away (exactly one match).
+            if (pastedRef.current) { pastedRef.current = false; tryAutoSelect(v); }
+          }}
+          // The change event follows the paste in the same task; a paste that changes nothing must not
+          // leave the flag set for the next keystroke.
+          onPaste={autoSelectExact ? () => { pastedRef.current = true; setTimeout(() => { pastedRef.current = false; }, 0); } : undefined}
           onFocus={() => { setNavigatedSinceType(false); if (openOnFocus) { setTypedSinceFocus(false); setPickedSinceFocus(false); setOpen(true); } }}
           onClick={openOnFocus ? () => setOpen(true) : undefined}
-          onBlur={() => { setOpen(false); onCommit(value); }}
+          onBlur={() => { setOpen(false); if (!tryAutoSelect(value)) onCommit(value); }}
           onDoubleClick={onDoubleClick}
           onKeyDown={(e) => {
             if (e.key === "Escape") { e.preventDefault(); setOpen(false); onCancel(); return; }
@@ -164,6 +218,60 @@ export function AutocompleteTextCell({
           <ChevronDown className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
         )}
       </PopoverAnchor>
+      {columns ? (
+        <PopoverContent
+          align="start"
+          sideOffset={2}
+          collisionPadding={8}
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          data-lookup-layout="table"
+          // Wide and tall, but always inside the viewport: Radix reports the space it has on the chosen
+          // side (flipping above the field when there is more room there) and shifts it horizontally.
+          style={{
+            width: "min(820px, calc(100vw - 2rem), var(--radix-popover-content-available-width))",
+            maxHeight: "min(500px, 65vh, var(--radix-popover-content-available-height))",
+          }}
+          className={cn("flex flex-col overflow-hidden p-0", popoverClassName)}
+        >
+          <div ref={listRef} role="listbox" aria-label={listLabel} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <div
+              role="presentation"
+              className="sticky top-0 z-10 grid gap-3 border-b bg-muted px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground"
+              style={{ gridTemplateColumns: columns.map((c) => c.width ?? "minmax(0,1fr)").join(" ") }}
+            >
+              {columns.map((c) => (
+                <span key={c.key} className={cn(c.align === "right" && "text-right")}>{c.label}</span>
+              ))}
+            </div>
+            {filtered.map((o, i) => (
+              <div
+                key={o.id}
+                role="option"
+                aria-selected={i === highlighted}
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => setHighlighted(i)}
+                onClick={() => selectSuggestion(o)}
+                className={cn(
+                  "grid cursor-pointer gap-3 border-b border-l-2 border-l-transparent px-3 py-2 text-[13px] leading-snug last:border-b-0",
+                  i === highlighted ? "border-l-primary bg-accent text-accent-foreground" : "hover:bg-accent/60",
+                )}
+                style={{ gridTemplateColumns: columns.map((c) => c.width ?? "minmax(0,1fr)").join(" ") }}
+              >
+                {columns.map((c) => (
+                  <span key={c.key} className={cn("min-w-0 whitespace-normal break-words", c.align === "right" && "text-right tabular-nums")}>
+                    {c.render ? c.render(o) : String((o as any)[c.key] ?? "")}
+                  </span>
+                ))}
+              </div>
+            ))}
+          </div>
+          {matches.length > filtered.length && (
+            <div className="border-t bg-muted/50 px-3 py-1.5 text-[11px] text-muted-foreground" data-testid="lookup-more">
+              Showing {filtered.length} of {matches.length} — type to narrow the list.
+            </div>
+          )}
+        </PopoverContent>
+      ) : (
       <PopoverContent
         align="start"
         sideOffset={1}
@@ -200,6 +308,7 @@ export function AutocompleteTextCell({
           ))}
         </div>
       </PopoverContent>
+      )}
     </Popover>
   );
 }

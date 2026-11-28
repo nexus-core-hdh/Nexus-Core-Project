@@ -104,3 +104,53 @@ describe("screen index freshness", () => {
     });
   }
 });
+
+// General Settings (Approval Configuration) moved from Legacy ERP to Administration. Its MenuItem row
+// still says group "Legacy ERP" in existing databases (only the seeds changed); the shared menu merge
+// (components/layout/sidebar/administration-screens.ts, run by the sidebar AND this store) moves it.
+describe("General Settings is listed under Administration, not Legacy ERP", () => {
+  const GS = "/legacy-erp/general-settings";
+  const generalSettings = { title: "General Settings", href: GS, icon: "Settings" };
+  const adminGroup = { title: "Administration", items: [{ title: "Log Tracking", href: "/administration/log-tracking" }, { title: "User Defined Fields", href: "/administration/user-defined-fields" }] };
+  const launcher = (groups, module, term) => matches(flattenMenuTree(groups.filter((g) => g.title === module)), term);
+
+  const loadWith = async (menu, role = "admin") => {
+    useScreenIndexStore.setState({ entries: [], groups: [], loading: false, hasLoaded: false, rawEntries: [], rawGroups: [], rawLoading: false, rawLoaded: false });
+    globalThis.__currentUser = { role, companyId: 1, branchId: null };
+    globalThis.__menuItems = menu;
+    await useScreenIndexStore.getState().load();
+    return useScreenIndexStore.getState();
+  };
+
+  for (const role of ["admin", "user"]) {
+    it(`today's database (row in Legacy ERP): "genera" finds it in Administration only, same route (${role})`, async () => {
+      const legacy = legacyGroup(true);
+      const { entries, groups } = await loadWith([{ ...legacy, items: [...legacy.items, generalSettings] }, adminGroup], role);
+      assert.equal(launcher(groups, "Legacy ERP", "genera").some((h) => h.title === "General Settings"), false, "gone from the Legacy ERP launcher");
+      assert.deepEqual(launcher(groups, "Administration", "genera").map((h) => [h.title, h.href, h.moduleTitle]), [["General Settings", GS, "Administration"]]);
+      assert.deepEqual(matches(entries, "general settings").map((h) => [h.href, h.moduleTitle]), [[GS, "Administration"]], "global search: once");
+      assert.deepEqual(groups.find((g) => g.title === "Administration").items.map((i) => i.title), ["Log Tracking", "User Defined Fields", "General Settings"]);
+      assert.deepEqual(matches(entries, "packing").map((h) => [h.href, h.moduleTitle]), [[PACKING_HREF, "Legacy ERP"]], "other Legacy ERP screens stay");
+    });
+  }
+
+  it("fresh install (seeded straight into Administration): unchanged, still once", async () => {
+    const { entries, groups } = await loadWith([legacyGroup(true), { ...adminGroup, items: [...adminGroup.items, generalSettings] }]);
+    assert.equal(entries.filter((e) => e.href === GS).length, 1);
+    assert.deepEqual(groups.find((g) => g.title === "Administration").items.map((i) => i.title), ["Log Tracking", "User Defined Fields", "General Settings"]);
+  });
+
+  it("no Administration group in the response: one is created for it", async () => {
+    const legacy = legacyGroup(false);
+    const { groups } = await loadWith([{ ...legacy, items: [generalSettings, ...legacy.items] }]);
+    assert.deepEqual(groups.map((g) => g.title), ["Legacy ERP", "Administration"]);
+    assert.deepEqual(groups[1].items.map((i) => i.href), [GS]);
+    assert.equal(groups[0].items.some((i) => i.href === GS), false);
+  });
+
+  it("Screen Parameters (a different screen under the same route prefix) is not moved", async () => {
+    const legacy = legacyGroup(false);
+    const { groups } = await loadWith([{ ...legacy, items: [...legacy.items, { title: "Screen Parameters", href: `${GS}/screen-parameters` }] }, adminGroup]);
+    assert.ok(groups.find((g) => g.title === "Legacy ERP").items.some((i) => i.href === `${GS}/screen-parameters`));
+  });
+});

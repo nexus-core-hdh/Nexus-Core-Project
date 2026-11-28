@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { Building2 } from "lucide-react";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FormSection } from "@/components/forms/form-section";
 import { FormTextField, FormSelectField } from "@/components/forms/form-field";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
@@ -122,7 +123,7 @@ export default function AssetRegisterFormPage() {
 
   return (
     <div className="mx-auto max-w-[1300px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={Building2} title={isEdit ? `Asset ${assetIdLabel ?? ""}` : "New Fixed Asset"} subtitle="Register a fixed asset and its depreciation basis" />
+      <ModuleHeader actions={<ListButton href={"/finance-erp/fixed-assets/register-list"} />} icon={Building2} title={isEdit ? `Asset ${assetIdLabel ?? ""}` : "New Fixed Asset"} subtitle="Register a fixed asset and its depreciation basis" />
 
       <FormSection title="Asset Details">
         <FormTextField label="Asset Name *" value={form.name} onChange={(v) => set({ name: v })} span="wide" />

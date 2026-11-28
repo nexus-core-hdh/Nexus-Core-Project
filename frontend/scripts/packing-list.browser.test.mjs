@@ -79,6 +79,8 @@ const STUBS = {
     updateCurrentSettings: async (v) => { window.__prefs = Object.assign({}, window.__prefs, v.tablePreferences); return {}; },
   };`,
   "@/lib/app-navigation": `exports.useRouter = () => ({ push: (u) => { window.__pushed = u; }, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/packing-lists";`,
+  // The toolbar's List button (components/shared/list-button.tsx) — navigation only.
+  "@/lib/workspace/navigate": `exports.openListTab = (_r, href) => (window.__nav = window.__nav || []).push(href); exports.navigateOrOpenTab = (_r, href) => (window.__nav = window.__nav || []).push(href);`,
   "@/hooks/use-workspace-search-params": `exports.useWorkspaceSearchParams = () => { const p = window.__params || {}; return { get: (k) => (p[k] ?? null) }; };`,
   "@/hooks/use-workspace-dirty": `exports.useWorkspaceDirty = () => {};`,
   "@/hooks/use-workspace-tab-title": `exports.useWorkspaceRecordLabel = () => {}; exports.useWorkspaceTabTitle = () => {};`,

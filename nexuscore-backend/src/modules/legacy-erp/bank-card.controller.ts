@@ -7,7 +7,8 @@ import { BankCardService } from './bank-card.service';
 
 // Bank Cards / Bank Account Cards (FI_Bank / FI_BankAccount masters). Writes need the existing
 // 'master-data' permissions (same as Chart of Accounts / VAT Accounts); reads are open to signed-in
-// users of the company. Totals / integration are read-only. Not an approval screen.
+// users of the company. Integration mappings are editable (confirmed / stored types only); totals are
+// read-only. Not an approval screen.
 @ApiTags('Legacy ERP - Bank Cards')
 @PermissionModule('master-data', 'Master data')
 @Controller('legacy-erp/bank-cards')
@@ -40,10 +41,15 @@ export class BankAccountCardController {
   @Get('by-code/:code') byCode(@Param('code') code: string) { return this.svc.getAccountByCode(code); }
   @Get(':id') get(@Param('id', ParseIntPipe) id: number) { return this.svc.getAccount(id); }
   @Get(':id/integration') integration(@Param('id', ParseIntPipe) id: number) { return this.svc.integration(id); }
+  @Put(':id/integration/:typeNo') updateIntegration(@Param('id', ParseIntPipe) id: number, @Param('typeNo', ParseIntPipe) typeNo: number, @Body() dto: Record<string, any>, @CurrentUser('id') userId: string) {
+    return this.svc.updateIntegration(id, typeNo, dto, Number(userId) || 1);
+  }
   @Get(':id/totals-meta') totalsMeta(@Param('id', ParseIntPipe) id: number) { return this.svc.totalsMeta(id); }
   @Get(':id/status') status(@Param('id', ParseIntPipe) id: number, @Query('year') year?: string, @Query('forexId') forexId?: string) {
     return this.svc.status(id, { year, forexId });
   }
+  // Monthly = posted General Ledger of the Integration-mapped GL account(s); its own filter metadata.
+  @Get(':id/monthly-meta') monthlyMeta(@Param('id', ParseIntPipe) id: number) { return this.svc.monthlyMeta(id); }
   @Get(':id/monthly') monthly(@Param('id', ParseIntPipe) id: number, @Query('year') year?: string, @Query('forexId') forexId?: string, @Query('type') type?: string) {
     return this.svc.monthly(id, { year, forexId, type });
   }

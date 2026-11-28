@@ -3,13 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { ScrollableTabsList } from "@/components/shared/scrollable-tabs-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { RowContextMenu, RowActionsMenu } from "@/components/legacy-erp/row-actions";
-import { inwardGatePassAction } from "@/components/legacy-erp/inward-gate-pass";
+import { gatePassAction, gatePassKind } from "@/components/legacy-erp/inward-gate-pass";
 import { createInvoiceAction } from "@/components/legacy-erp/create-invoice-action";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -35,7 +36,7 @@ import { consumePlanningPrefillLines } from "@/lib/legacy-erp/planning-prefill";
 import { PendingOrdersDialog } from "./_components/pending-orders-dialog";
 import { RelatedReceiptImportDialog } from "./_components/related-receipt-import-dialog";
 import { CustomizedFieldsTab } from "./_components/customized-fields-tab";
-import { getReceiptTypeConfig, isInwardReceiptType, SUBCONTRACT_RECEIPT_TYPES } from "@/lib/legacy-erp/receipt-types";
+import { getReceiptTypeConfig, SUBCONTRACT_RECEIPT_TYPES } from "@/lib/legacy-erp/receipt-types";
 import { useUniversalActions, type RelatedReceiptRef } from "@/hooks/legacy-erp/use-universal-actions";
 import { useUniversalActionShortcuts } from "@/hooks/legacy-erp/use-universal-action-shortcuts";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
@@ -239,7 +240,10 @@ export default function InventoryReceiptPage() {
   // Replication type this page serves (see screenKeyFor() above and receipt-type.controller.ts's
   // new approval routes), not just the genuine Purchase Receipt.
   const [approvalRequired, setApprovalRequired] = useState(false);
-  const [approvalStatus, setApprovalStatus] = useState<{ status: string; remarks?: string | null } | null>(null);
+  // selfDecisionBlocked: the logged-in user submitted this pending receipt and self-approval is not
+  // allowed — another user must approve / reject it (the backend refuses it either way).
+  const [approvalStatus, setApprovalStatus] = useState<{ status: string; remarks?: string | null; selfDecisionBlocked?: boolean } | null>(null);
+  const selfDecisionBlocked = approvalStatus?.status === "pending_approval" && !!approvalStatus.selfDecisionBlocked;
   const [approving, setApproving] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectRemarks, setRejectRemarks] = useState("");
@@ -527,11 +531,11 @@ export default function InventoryReceiptPage() {
     onDelete: receiptId && !isApproved ? () => setDeleteConfirmOpen(true) : undefined,
   });
   useUniversalActionShortcuts(universalActions);
-  // Right-click / ⋮ menus: on inward receipt types the universal actions' own (placeholder) Print
-  // becomes Print → Inward Gate Pass — Manage Reports' Inward Gate Pass report for this saved
-  // receipt — in its usual place; other receipt types keep the placeholder unchanged.
-  const printActions = isInwardReceiptType(receiptType)
-    ? universalActions.map((a) => (a.key === "print" ? { ...inwardGatePassAction(router, { id: receiptId, receiptNo: form.receiptNo, receiptType }), separatorBefore: a.separatorBefore } : a))
+  // Right-click / ⋮ menus: the universal actions' own (placeholder) Print becomes Print → Inward Gate
+  // Pass (inward receipt types) or Print → Outward Gate Pass (outward types) — Manage Reports' report
+  // for this saved receipt — in its usual place; other receipt types keep the placeholder unchanged.
+  const printActions = gatePassKind(receiptType)
+    ? universalActions.map((a) => (a.key === "print" ? { ...gatePassAction(router, { id: receiptId, receiptNo: form.receiptNo, receiptType }), separatorBefore: a.separatorBefore } : a))
     : universalActions;
   // Create Invoice — added just before Delete; every existing action is kept as is.
   const deleteAt = printActions.findIndex((a) => a.key === "delete");
@@ -628,6 +632,7 @@ export default function InventoryReceiptPage() {
               </InputGroupAddon>
             </InputGroup>
             <div className="hidden h-6 w-px bg-border sm:block" />
+            <ListButton href={`/legacy-erp/inventory-receipts-list?receiptType=${receiptType}`} />
             <Button variant="outline" size="sm" onClick={newRecord}><FilePlus2 className="h-3.5 w-3.5 mr-2" />New</Button>
             {/* Approve / Unapprove — as on the Packing List (next to New, before Save). With an
                 Approval Configuration for this screen, Approve stays the pending-approval
@@ -642,7 +647,7 @@ export default function InventoryReceiptPage() {
             {/* Reuses the same authorized-approver pattern as receipt-master-data/page.tsx's row
                 action — backend (approval:approve/reject permission + pending-state + self-
                 approval check) is authoritative; an unauthorized click just surfaces a toast. */}
-            {approvalRequired && approvalStatus?.status === "pending_approval" && (
+            {approvalRequired && approvalStatus?.status === "pending_approval" && !selfDecisionBlocked && (
               <>
                 <div className="hidden h-6 w-px bg-border sm:block" />
                 <Button size="sm" onClick={runApproveReceipt} disabled={approving}>
@@ -671,6 +676,11 @@ export default function InventoryReceiptPage() {
           <div>
             <p className="font-semibold">Approval Required</p>
             <p className="text-amber-700/90 dark:text-amber-400/90">This transaction cannot be completed until it has been approved by an authorized user.</p>
+            {selfDecisionBlocked && (
+              <p className="mt-1 text-amber-700/90 dark:text-amber-400/90" data-self-submitted>
+                You submitted this {cfg.label}, so you cannot approve or reject it. Another user with approval permission must approve or reject it.
+              </p>
+            )}
           </div>
         </div>
       )}

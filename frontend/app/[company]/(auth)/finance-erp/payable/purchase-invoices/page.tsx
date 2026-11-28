@@ -7,6 +7,7 @@ import { FileText, CheckCircle2, AlertTriangle, XCircle, HelpCircle } from "luci
 import { toast } from "sonner";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel, FormSelectField, FormTextField } from "@/components/forms/form-field";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
 import { StatusBadge } from "@/components/finance-erp/status-badge";
@@ -112,7 +113,7 @@ export default function PurchaseInvoiceFormPage() {
 
   return (
     <div className="mx-auto max-w-[1200px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={FileText} size="lg" title={isEdit ? `Purchase Invoice ${existing?.invoiceNumber ?? ""}` : "New Purchase Invoice"} subtitle="Match against Purchase Order and GRN" />
+      <ModuleHeader actions={<ListButton href={LIST_PATH} />} icon={FileText} size="lg" title={isEdit ? `Purchase Invoice ${existing?.invoiceNumber ?? ""}` : "New Purchase Invoice"} subtitle="Match against Purchase Order and GRN" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-3">
         <FormSelectField label="Purchase Order" value={poId} onChange={onPickPo} options={pos.map((p) => ({ value: p.id, label: p.poNumber }))} />

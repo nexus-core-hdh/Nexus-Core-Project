@@ -12,12 +12,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription, EmptyContent } from "@/components/ui/empty";
-import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
-} from "@/components/ui/dialog";
 import { StatusBadge } from "@/components/finance-erp/status-badge";
 import { VatAccountsDialog } from "@/components/finance-erp/vat-accounts-dialog";
-import { FormTextField, FormSelectField } from "@/components/forms/form-field";
+import { ACCOUNT_CARD_PATH, CHART_OF_ACCOUNTS_PATH, ACCOUNT_TYPE_LABELS, CD_TYPE_LABELS } from "@/lib/finance-erp/general-ledger/account-card";
 import { cn } from "@/lib/utils";
 import { legacyErpApi } from "@/lib/nexuscore-api";
 import { useRouter } from "@/lib/app-navigation";
@@ -25,15 +22,16 @@ import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { useWorkspaceStore } from "@/lib/store/workspace-store";
 import { useWorkspaceLookupStore } from "@/lib/store/workspace-lookup-store";
 import { useWorkspaceTabContext } from "@/components/layout/workspace/workspace-tab-context";
-import { replaceWorkspaceUrl } from "@/lib/workspace/navigate";
+import { navigateOrOpenTab, replaceWorkspaceUrl } from "@/lib/workspace/navigate";
 import { resolveTabKey } from "@/lib/workspace/registry";
 
 // Chart of Accounts — real records from the legacy GL_Account table (legacyErpApi.glAccounts).
-// GL_Account has no parent column (so the list is flat, ordered by code) and no documented meaning
-// for AccountType / CDType (so they are plain numbers). Delete is a server-enforced soft delete,
-// refused while any ERP record references the account (deactivate it instead). Opened with ?mode=lookup from a
-// GL account picker (Current Account card), it also returns the chosen account to that field.
-const CHART_OF_ACCOUNTS_PATH = "/finance-erp/general-ledger/chart-of-accounts";
+// GL_Account has no parent column (so the list is flat, ordered by code); AccountType / CDType are
+// numbers, labelled only where verified (account-card.ts). Add / Edit open the Account Card
+// (account-card/page.tsx), which saves through the same create / update calls. Delete is a
+// server-enforced soft delete, refused while any ERP record references the account (deactivate it
+// instead). Opened with ?mode=lookup from a GL account picker (Current Account card), it also returns
+// the chosen account to that field.
 
 interface GlAccount {
   id: number;
@@ -59,46 +57,9 @@ const money = (v: string | undefined) => {
   return n === 0 ? "" : n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 };
 
-type AccountForm = {
-  accountCode: string; accountName: string; explanation: string; accountType: string; cdType: string;
-  specialCode: string; accessCode: string; status: "Active" | "Inactive";
-};
-
-const EMPTY_FORM: AccountForm = {
-  accountCode: "", accountName: "", explanation: "", accountType: "", cdType: "", specialCode: "", accessCode: "", status: "Active",
-};
-
-// GL_Account column limits (varchar lengths / smallint range) — same limits the API validates.
-const MAX_LEN: Partial<Record<keyof AccountForm, [number, string]>> = {
-  accountCode: [25, "Account Code"], accountName: [250, "Account Name"], explanation: [100, "Explanation"],
-  specialCode: [15, "Special Code"], accessCode: [15, "Access Code"],
-};
-
-function validate(form: AccountForm): string | null {
-  if (!form.accountCode.trim()) return "Account Code is required";
-  if (!form.accountName.trim()) return "Account Name is required";
-  for (const [key, [max, label]] of Object.entries(MAX_LEN) as [keyof AccountForm, [number, string]][]) {
-    if (form[key].trim().length > max) return `${label} must be at most ${max} characters`;
-  }
-  for (const [key, label] of [["accountType", "Account Type"], ["cdType", "C/D Type"]] as const) {
-    const v = form[key].trim();
-    if (v && !(Number.isInteger(Number(v)) && Number(v) >= -32768 && Number(v) <= 32767)) return `${label} must be a whole number`;
-  }
-  return null;
-}
-
-const toPayload = (form: AccountForm) => ({
-  accountCode: form.accountCode.trim(),
-  accountName: form.accountName.trim(),
-  explanation: form.explanation.trim(),
-  accountType: form.accountType.trim() === "" ? null : Number(form.accountType),
-  cdType: form.cdType.trim() === "" ? null : Number(form.cdType),
-  specialCode: form.specialCode.trim(),
-  accessCode: form.accessCode.trim(),
-  inUse: form.status === "Active",
-});
-
 const show = (v: unknown) => (v === null || v === undefined || v === "" ? "—" : String(v));
+/** Verified label, or the stored number. */
+const typeLabel = (labels: Record<number, string>, v: number | null) => (v == null ? "—" : labels[v] ?? `Type ${v} (unverified)`);
 
 export default function ChartOfAccountsPage() {
   const router = useRouter();
@@ -118,10 +79,6 @@ export default function ChartOfAccountsPage() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const rowRefs = useRef(new Map<number, HTMLTableRowElement>());
 
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [form, setForm] = useState<AccountForm>(EMPTY_FORM);
-  const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<GlAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -186,40 +143,10 @@ export default function ChartOfAccountsPage() {
 
   const selected = accounts.find((a) => a.id === selectedId) ?? null;
 
-  const openCreate = () => {
-    setEditingId(null);
-    setForm(EMPTY_FORM);
-    setDialogOpen(true);
-  };
-
-  const openEdit = (acc: GlAccount) => {
-    setEditingId(acc.id);
-    setForm({
-      accountCode: acc.accountCode ?? "", accountName: acc.accountName ?? "", explanation: acc.explanation ?? "",
-      accountType: acc.accountType == null ? "" : String(acc.accountType), cdType: acc.cdType == null ? "" : String(acc.cdType),
-      specialCode: acc.specialCode ?? "", accessCode: acc.accessCode ?? "", status: acc.inUse ? "Active" : "Inactive",
-    });
-    setDialogOpen(true);
-  };
-
-  const save = async () => {
-    const error = validate(form);
-    if (error) return toast.error(error);
-    setSaving(true);
-    try {
-      const saved: any = editingId
-        ? await legacyErpApi.glAccounts.update(editingId, toPayload(form))
-        : await legacyErpApi.glAccounts.create(toPayload(form));
-      toast.success(editingId ? "Account updated" : "Account created");
-      setDialogOpen(false);
-      await load();
-      if (saved?.id) setSelectedId(saved.id);
-    } catch (e: any) {
-      toast.error(e?.message || "Failed to save account");
-    } finally {
-      setSaving(false);
-    }
-  };
+  // New / existing accounts open the Account Card (its own workspace tab); it saves through the same
+  // create / update calls. Press Refresh here to see its changes in the grid.
+  const openCreate = () => navigateOrOpenTab(router, `${ACCOUNT_CARD_PATH}?mode=create`);
+  const openEdit = (acc: GlAccount) => navigateOrOpenTab(router, `${ACCOUNT_CARD_PATH}?id=${acc.id}`);
 
   const toggleStatus = async (acc: GlAccount) => {
     setTogglingId(acc.id);
@@ -430,7 +357,7 @@ export default function ChartOfAccountsPage() {
                           aria-selected={isSelected}
                           onClick={() => setSelectedId(acc.id)}
                           onContextMenu={() => setSelectedId(acc.id)}
-                          onDoubleClick={() => (mode === "lookup" ? returnAndClose(acc) : (setSelectedId(acc.id), setSidePanel("details")))}
+                          onDoubleClick={() => (mode === "lookup" ? returnAndClose(acc) : (setSelectedId(acc.id), openEdit(acc)))}
                           onKeyDown={(e) => handleRowKeyDown(e, acc, index)}
                           className={cn(
                             "cursor-pointer outline-none",
@@ -482,8 +409,8 @@ export default function ChartOfAccountsPage() {
                     <div><div className="text-xs text-muted-foreground">Code</div><div className="font-mono font-medium">{selected.accountCode}</div></div>
                     <div><div className="text-xs text-muted-foreground">Name</div><div className="font-medium">{selected.accountName}</div></div>
                     <div><div className="text-xs text-muted-foreground">Explanation</div><div>{show(selected.explanation)}</div></div>
-                    <div><div className="text-xs text-muted-foreground">Account Type</div><div>{show(selected.accountType)}</div></div>
-                    <div><div className="text-xs text-muted-foreground">C/D Type</div><div>{show(selected.cdType)}</div></div>
+                    <div><div className="text-xs text-muted-foreground">Account Type</div><div>{typeLabel(ACCOUNT_TYPE_LABELS, selected.accountType)}</div></div>
+                    <div><div className="text-xs text-muted-foreground">C/D Type</div><div>{typeLabel(CD_TYPE_LABELS, selected.cdType)}</div></div>
                     <div><div className="text-xs text-muted-foreground">Special Code</div><div>{show(selected.specialCode)}</div></div>
                     <div><div className="text-xs text-muted-foreground">Access Code</div><div>{show(selected.accessCode)}</div></div>
                     <div><div className="text-xs text-muted-foreground">Status</div><StatusBadge status={selected.inUse ? "Active" : "Inactive"} /></div>
@@ -557,29 +484,6 @@ export default function ChartOfAccountsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{editingId ? "Edit Account" : "Add Account"}</DialogTitle>
-            <DialogDescription>Account codes must be unique within the company.</DialogDescription>
-          </DialogHeader>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <FormTextField label="Account Code *" value={form.accountCode} onChange={(v) => setForm((f) => ({ ...f, accountCode: v }))} />
-            <FormTextField label="Account Name *" value={form.accountName} onChange={(v) => setForm((f) => ({ ...f, accountName: v }))} span="wide" />
-            <FormTextField label="Account Type" type="number" value={form.accountType} onChange={(v) => setForm((f) => ({ ...f, accountType: v }))} />
-            <FormTextField label="C/D Type" type="number" value={form.cdType} onChange={(v) => setForm((f) => ({ ...f, cdType: v }))} />
-            <FormTextField label="Explanation" value={form.explanation} onChange={(v) => setForm((f) => ({ ...f, explanation: v }))} span="wide" />
-            <FormTextField label="Special Code" value={form.specialCode} onChange={(v) => setForm((f) => ({ ...f, specialCode: v }))} />
-            <FormTextField label="Access Code" value={form.accessCode} onChange={(v) => setForm((f) => ({ ...f, accessCode: v }))} />
-            <FormSelectField label="Status" value={form.status} onChange={(v) => setForm((f) => ({ ...f, status: v as AccountForm["status"] }))} options={[{ value: "Active", label: "Active" }, { value: "Inactive", label: "Inactive" }]} />
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setDialogOpen(false)}>Cancel</Button>
-            <Button onClick={save} disabled={saving}>{saving ? "Saving..." : "Save Account"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <VatAccountsDialog open={vatOpen} onOpenChange={setVatOpen} accounts={accounts} />
     </div>

@@ -111,6 +111,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { ModuleLauncher } from "./module-launcher";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
+import { moveToAdministration } from "./administration-screens";
 
 export type NavItem = {
   title: string;
@@ -659,7 +660,7 @@ const administrationExtraItems: NavItem[] = [
     href: "/pages/pricing-plans",
     icon: CreditCardIcon
   },
-  // Not a second Decimal Parameters screen — the actual config UI still lives at Legacy ERP ->
+  // Not a second Decimal Parameters screen — the actual config UI still lives at
   // General Settings -> Screen Parameters (click its "Decimal" tab); this is just an
   // easier-to-find shortcut. Deliberately no ?tab=decimal query string here even though the page
   // supports it: screen-index-store's own permission-path normalizer (normalizeResourcePath)
@@ -680,13 +681,16 @@ const administrationExtraItems: NavItem[] = [
 // (built from screen-index-store's independently-fetched groups, extras NOT included) silently
 // disagreed: the button showed "Decimal Parameters"/"Pricing Plans", but searching for them in
 // the launcher always found nothing, since that store never ran this merge at all.
+// Screens whose database row sits in another module but belong to Administration (General
+// Settings) are moved here first — see administration-screens.ts.
 export function mergeAdministrationExtras(transformedMenus: NavGroup[]): NavGroup[] {
-  const hasAdminGroup = transformedMenus.some((g) => g.title === "Administration");
+  const menus = moveToAdministration(transformedMenus);
+  const hasAdminGroup = menus.some((g) => g.title === "Administration");
   return hasAdminGroup
-    ? transformedMenus.map((g) =>
+    ? menus.map((g) =>
         g.title === "Administration" ? { ...g, items: [...g.items, ...administrationExtraItems] } : g
       )
-    : [...transformedMenus, { title: "Administration", items: administrationExtraItems }];
+    : [...menus, { title: "Administration", items: administrationExtraItems }];
 }
 
 // Export navItems for backward compatibility with search.tsx

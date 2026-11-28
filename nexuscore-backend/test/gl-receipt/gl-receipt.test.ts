@@ -245,8 +245,12 @@ describe('read-only states, delete, resource, balance', () => {
     const linked = await newReceipt(A);
     const invNo = uniq('INV');
     await prisma.$executeRaw(Prisma.sql`INSERT INTO "IM_Invoice" ("CompanyId", "ReceiptType", "ReceiptNo", "GLReceiptId", "IsDeleted") VALUES (1, 11, ${invNo}, ${linked.id}, 0)`);
+    const invId = (await dbRow(Prisma.sql`SELECT "RecId"::int as id FROM "IM_Invoice" WHERE "ReceiptNo" = ${invNo}`)).id;
     const h = await as(A, () => svc.get(linked.id));
-    assert.deepEqual(h.resource, { resource: 'Invoice', resourceType: '11-Outside Process Receive Receipt', resourceNo: invNo });
+    assert.deepEqual(h.resource, {
+      resource: 'Invoice', resourceType: '11-Outside Process Receive Receipt', resourceNo: invNo,
+      resourceKind: 'invoice', resourceId: invId, resourceReceiptType: 11,
+    });
     await assert.rejects(as(A, () => svc.remove(linked.id, ACTOR)), /cannot be deleted because related Invoice/);
     assert.equal((await as(A, () => svc.get(linked.id))).id, linked.id, 'still there');
   });

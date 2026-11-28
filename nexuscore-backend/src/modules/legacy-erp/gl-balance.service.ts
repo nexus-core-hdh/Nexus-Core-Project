@@ -138,6 +138,65 @@ export class GlBalanceService {
     };
   }
 
+  /**
+   * Account Card › Monthly: POSTED debit / credit of one account per calendar month of `year` (by
+   * voucher date — no fiscal-year configuration exists), always 12 rows (months without postings are 0),
+   * plus totals and the years that have posted lines. `forexId` keeps only lines tagged with that
+   * currency (GL_ReceiptItem.ForexId); amounts are always the lines' Debit / Credit (base currency) — no
+   * conversion. balance = debit − credit of the month (debit-positive, as everywhere in this service).
+   * Unposted drafts are not included.
+   */
+  async monthly(accountId: number, q: { year: number; forexId?: number | null }) {
+    const cid = await this.cid();
+    const forexId = q.forexId ?? null;
+    const lines = Prisma.sql`
+      FROM "GL_ReceiptItem" i JOIN v ON v.id = i."GLReceiptId" AND v.status = 'posted'
+      WHERE i."AccountId" = ${accountId} AND COALESCE(i."IsDeleted", 0) = 0
+        AND (${forexId}::int IS NULL OR i."ForexId" = ${forexId}::int)`;
+    const months = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      WITH ${voucherStatusCte(cid)}
+      SELECT m.month::int as month,
+        COALESCE(SUM(COALESCE(i."Debit", 0)), 0)::text as debit,
+        COALESCE(SUM(COALESCE(i."Credit", 0)), 0)::text as credit,
+        COALESCE(SUM(COALESCE(i."Debit", 0) - COALESCE(i."Credit", 0)), 0)::text as balance
+      FROM generate_series(1, 12) m(month)
+      LEFT JOIN (SELECT extract(month from v.d)::int as month, i."Debit", i."Credit" ${lines}
+        AND extract(year from v.d)::int = ${q.year}) i ON i.month = m.month
+      GROUP BY m.month ORDER BY m.month`);
+    const [t] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      WITH ${voucherStatusCte(cid)}
+      SELECT COALESCE(SUM(COALESCE(i."Debit", 0)), 0)::text as debit, COALESCE(SUM(COALESCE(i."Credit", 0)), 0)::text as credit,
+        COALESCE(SUM(COALESCE(i."Debit", 0) - COALESCE(i."Credit", 0)), 0)::text as balance
+      ${lines} AND extract(year from v.d)::int = ${q.year}`);
+    const years = await this.prisma.$queryRaw<{ y: number }[]>(Prisma.sql`
+      WITH ${voucherStatusCte(cid)}
+      SELECT DISTINCT extract(year from v.d)::int as y ${lines} ORDER BY 1`);
+    const [fx] = forexId == null ? [] : await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT "ForexCode" as code FROM "MD_Forex" WHERE "RecId" = ${forexId}`);
+    return {
+      accountId, year: q.year, forexId, forexCode: fx?.code ?? null, basis: 'posted' as const,
+      rows: months, totals: t, years: years.map((r) => Number(r.y)),
+    };
+  }
+
+  /**
+   * Account Card › Forex Balance Breakdowns: POSTED debit / credit / balance of one account per month
+   * (and year when `yearBased`) and line currency tag (GL_ReceiptItem.ForexId; null = untagged). Base
+   * currency amounts, no conversion; only periods with postings are returned.
+   */
+  async forexBreakdown(accountId: number, q: { yearBased: boolean }) {
+    const cid = await this.cid();
+    const year = q.yearBased ? Prisma.sql`extract(year from v.d)::int` : Prisma.sql`NULL::int`;
+    return this.prisma.$queryRaw<any[]>(Prisma.sql`
+      WITH ${voucherStatusCte(cid)}
+      SELECT ${year} as year, extract(month from v.d)::int as month, i."ForexId" as "forexId", fx."ForexCode" as "forexCode",
+        COALESCE(SUM(COALESCE(i."Debit", 0)), 0)::text as debit, COALESCE(SUM(COALESCE(i."Credit", 0)), 0)::text as credit,
+        COALESCE(SUM(COALESCE(i."Debit", 0) - COALESCE(i."Credit", 0)), 0)::text as balance
+      FROM "GL_ReceiptItem" i JOIN v ON v.id = i."GLReceiptId" AND v.status = 'posted'
+      LEFT JOIN "MD_Forex" fx ON fx."RecId" = i."ForexId"
+      WHERE i."AccountId" = ${accountId} AND COALESCE(i."IsDeleted", 0) = 0
+      GROUP BY 1, 2, i."ForexId", fx."ForexCode" ORDER BY 1, 2, fx."ForexCode"`);
+  }
+
   /** Account ledger: opening, each posted line with its running balance, closing. */
   async accountLedger(accountId: number, q: { from?: string | null; to?: string | null } = {}) {
     const cid = await this.cid();

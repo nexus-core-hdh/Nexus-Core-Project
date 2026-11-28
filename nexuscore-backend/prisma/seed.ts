@@ -814,7 +814,6 @@ async function main() {
           { title: 'Trim Inventory Cards', href: '/legacy-erp/trim-inventory-cards-list', icon: 'Package', isNew: true },
           { title: 'Unit Sets', href: '/legacy-erp/unit-sets-list', icon: 'Ruler', isNew: true },
           { title: 'Warehouse Parameters', href: '/legacy-erp/warehouse-parameters', icon: 'SlidersHorizontal', isNew: true },
-          { title: 'General Settings', href: '/legacy-erp/general-settings', icon: 'Settings' },
           // Settings -> Screen Parameters — centralized, per-screen typed parameter management.
           // Its own screenKey (this href) is deliberately excluded from the screen picker inside
           // that page itself (see screen-parameter admin page's own filter) — configuring
@@ -826,6 +825,9 @@ async function main() {
       // .../project-management), previously built but never linked into the sidebar at all.
       { title: 'Finance', items: [{ title: 'Dashboard', href: '/finance', icon: 'Wallet', isNew: true }] },
       { title: 'Projects', items: [{ title: 'Dashboard', href: '/project-management', icon: 'ClipboardList', isNew: true }] },
+      // General Settings (Approval Configuration) is a system setting: listed under Administration,
+      // not Legacy ERP. Same route as before, so links, saved tabs and permissions are unchanged.
+      { title: 'Administration', items: [{ title: 'General Settings', href: '/legacy-erp/general-settings', icon: 'Settings' }] },
     ];
 
     async function seedNodes(nodes: MenuNode[], group: string, parentId: string | null, startOrder: number) {

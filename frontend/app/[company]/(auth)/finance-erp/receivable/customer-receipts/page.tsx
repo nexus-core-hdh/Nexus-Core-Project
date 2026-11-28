@@ -14,9 +14,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
+import { boundedTableFrame } from "@/components/finance-erp/line-items-table";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { formatAmount } from "@/lib/finance-erp/utils/format";
@@ -88,7 +90,7 @@ export default function CustomerReceiptFormPage() {
 
   return (
     <div className="mx-auto max-w-[1100px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={Landmark} title={isEdit ? `Receipt ${doc.receiptNumber ?? ""}` : "New Customer Receipt"} subtitle="Record and allocate an incoming customer payment" />
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={Landmark} title={isEdit ? `Receipt ${doc.receiptNumber ?? ""}` : "New Customer Receipt"} subtitle="Record and allocate an incoming customer payment" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-2"><FieldLabel>Customer *</FieldLabel>
@@ -115,7 +117,7 @@ export default function CustomerReceiptFormPage() {
         <div className="space-y-2 sm:col-span-2 lg:col-span-4"><FieldLabel>Notes</FieldLabel><Textarea value={doc.notes} onChange={(e) => set("notes", e.target.value)} rows={2} /></div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border">
+      <div className={`overflow-hidden rounded-lg border ${boundedTableFrame.className}`} style={boundedTableFrame.style}>
         <div className="border-b bg-muted/10 px-4 py-2 text-sm font-semibold">Invoice Allocation</div>
         <Table>
           <TableHeader><TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0"><TableHead>Invoice #</TableHead><TableHead className="text-right">Outstanding</TableHead><TableHead className="text-right w-40">Allocate</TableHead></TableRow></TableHeader>

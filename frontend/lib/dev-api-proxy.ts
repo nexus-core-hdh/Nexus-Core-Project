@@ -27,7 +27,14 @@ const HOP_BY_HOP_REQUEST = ["connection", "keep-alive", "proxy-authorization", "
 // fetch() already decoded the body, so the encoding/length headers no longer describe it.
 const STRIP_RESPONSE = ["connection", "keep-alive", "transfer-encoding", "content-encoding", "content-length"];
 
-export const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000];
+// How long a GET waits for the API to come back: about 15 s. A watch-mode restart keeps it offline
+// for 7 s at the median and 14 s at p90 (104 restarts measured in backend-run.log, from compile
+// done to "Nest application successfully started"). The old 3.5 s window was shorter than 101 of
+// those 104 restarts, so a screen opened during an ordinary restart showed "temporarily
+// unavailable" instead of just loading a few seconds later. Still bounded: an API that stays down
+// (crash, compile error) gets the 503 after ~15 s, and writes are never retried.
+export const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 1500, 2000, 2500, 3000, 4500];
+export const RETRY_WINDOW_MS = DEFAULT_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0);
 export const RETRY_AFTER_SECONDS = 3;
 
 /** The socket-level error code of a failed fetch (undici wraps it in `cause`, sometimes an AggregateError). */

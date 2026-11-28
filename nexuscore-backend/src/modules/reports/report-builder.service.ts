@@ -24,6 +24,7 @@ import { LegacySchemaCatalog, isTableSource, tableSourceSection } from './legacy
 import { WorkOrderOrderFormService } from '../legacy-erp/work-order-order-form.service';
 import { InventoryReceiptGatePassService } from '../legacy-erp/inventory-receipt-gate-pass.service';
 import { GATE_PASS_RECEIPT_FIELD, gatePassSections } from './inward-gate-pass.report';
+import { OUTWARD_GATE_PASS_RECEIPT_FIELD, OUTWARD_GATE_PASS_SOURCE_KEY, OUTWARD_GATE_PASS_TITLE, outwardGatePassSections } from './outward-gate-pass.report';
 import { RequirementMaterial, YarnRequirementReportService, YarnReportSelection } from '../legacy-erp/yarn-requirement-report.service';
 import { BOM_FALLBACK_FIELD, BOM_FALLBACK_YES, MATERIAL_REPORT_SOURCE_KEYS, YARN_REPORT_ORDER_NO_FIELD, YARN_REPORT_WORK_ORDERS_FIELD, yarnReportSections } from './yarn-requirement.report';
 import type { ReportDocumentInfo } from './document-sections';
@@ -39,6 +40,8 @@ import { CostingService } from '../costing/costing.service';
 import { COSTING_FORM_SHEET_FIELD, COSTING_FORM_SOURCE_KEY, costingFormSections } from './costing-form.report';
 import { PackingListReportService } from '../legacy-erp/packing-list-report.service';
 import { PACKING_LIST_FIELD, PACKING_LIST_SOURCE_KEY, packingListSections } from './packing-list.report';
+import { WorkOrderSummaryService } from '../legacy-erp/work-order-summary.service';
+import { ORDER_SUMMARY_WORK_ORDER_FIELD, orderSummarySections } from './work-order-summary.report';
 import { currentLegacyCompany } from '../legacy-erp/legacy-company-scope';
 import { accountingSchemaReady, ACCOUNTING_SCHEMA_MISSING } from '../legacy-erp/accounting-schema';
 import {
@@ -175,6 +178,8 @@ export class ReportBuilderService {
     // Builds the Packing List document source (Manage Reports, and the Packing List screen's Print
     // Packing List button — same report). Optional for the same reason.
     @Optional() private readonly packingListReport?: PackingListReportService,
+    // Builds the Work Order Order Summary document source (Work Orders list → Order Summary). Optional for the same reason.
+    @Optional() private readonly orderSummary?: WorkOrderSummaryService,
   ) {
     this.schema = new LegacySchemaCatalog(prisma);
   }
@@ -697,6 +702,19 @@ export class ReportBuilderService {
           };
         },
       },
+      // Read only: the right-clicked Work Order's summary (WorkOrderSummaryService — existing services only).
+      'work-order-summary': {
+        fields: [ORDER_SUMMARY_WORK_ORDER_FIELD], noun: 'Work Order',
+        build: async (values, _user, columns) => {
+          if (!this.orderSummary) throw new BadRequestException('This document report is not available here');
+          const data = await recordId(values, ORDER_SUMMARY_WORK_ORDER_FIELD, 'Work Order', (id) => this.orderSummary!.build(id));
+          return {
+            sections: orderSummarySections(data, columns),
+            applied: `Work Order ${data.header.workOrderNo}`,
+            document: { showTitle: true, companyAddress: null },
+          };
+        },
+      },
       'inward-gate-pass': {
         fields: [GATE_PASS_RECEIPT_FIELD], noun: 'Receipt',
         build: async (values, user, columns) => {
@@ -707,6 +725,20 @@ export class ReportBuilderService {
             applied: `Receipt ${data.header.receiptNo}`,
             // The printed form has no title line (removed on request); its header carries the company.
             document: { showTitle: false, companyAddress: data.company.address, showSectionTitles: false },
+          };
+        },
+      },
+      // Read only: one OUTWARD receipt (goods leaving the company) — the same receipt data as the
+      // Inward Gate Pass (InventoryReceiptGatePassService.buildOutward), titled "OUTWARD GATE PASS".
+      [OUTWARD_GATE_PASS_SOURCE_KEY]: {
+        fields: [OUTWARD_GATE_PASS_RECEIPT_FIELD], noun: 'Receipt',
+        build: async (values, user, columns) => {
+          if (!this.gatePass) throw new BadRequestException('This document report is not available here');
+          const data = await recordId(values, OUTWARD_GATE_PASS_RECEIPT_FIELD, 'Receipt', (id) => this.gatePass!.buildOutward(id, user.companyId));
+          return {
+            sections: outwardGatePassSections(data, columns),
+            applied: `Receipt ${data.header.receiptNo}`,
+            document: { showTitle: true, title: OUTWARD_GATE_PASS_TITLE, companyAddress: data.company.address, showSectionTitles: false },
           };
         },
       },

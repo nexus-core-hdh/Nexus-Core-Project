@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { CheckCircle2, FilePlus2, List, Lock, Pencil, RefreshCw, Save, Search, Trash2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -22,7 +23,7 @@ import { useWorkspaceDirty } from "@/hooks/use-workspace-dirty";
 import { useWorkspaceTabTitle } from "@/hooks/use-workspace-tab-title";
 import { useMasterLookupField } from "@/hooks/use-master-lookup-field";
 import { useDecimalParameters } from "@/hooks/use-decimal-parameters";
-import { GL_RECEIPT_PATH, GL_RECEIPTS_LIST_PATH, codeName, glReceiptStatus } from "@/lib/finance-erp/general-ledger/gl-receipt";
+import { GL_RECEIPT_PATH, GL_RECEIPTS_LIST_PATH, codeName, glReceiptSourceHref, glReceiptStatus, type GlReceiptResource } from "@/lib/finance-erp/general-ledger/gl-receipt";
 import { cn } from "@/lib/utils";
 import { GlReceiptLineGrid, type GlReceiptLineGridHandle, type LineParty } from "./_components/gl-receipt-line-grid";
 
@@ -62,7 +63,7 @@ interface Header {
   postingStatus?: "draft" | "posted" | "cancelled" | "closed" | "approved-not-posted";
   reversedBy?: { id: number; receiptNo: string } | null;
   reverses?: { id: number; receiptNo: string } | null;
-  resource: { resource: string; resourceType: string | null; resourceNo: string | null } | null;
+  resource: GlReceiptResource | null;
 }
 
 type Form = {
@@ -97,11 +98,16 @@ function FieldRow({ label, children, htmlFor }: { label: string; children: React
   );
 }
 
-function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {
+function InfoRow({ label, value, onOpen }: { label: string; value: React.ReactNode; onOpen?: () => void }) {
   return (
     <div className="grid grid-cols-[110px_minmax(0,1fr)] items-center gap-2 border-b border-border/60 py-[3px] last:border-b-0">
       <span className="truncate text-right text-[12px] text-foreground/80">{label}</span>
-      <span className="truncate text-[12px] text-muted-foreground" data-info={label}>{value || " "}</span>
+      <span
+        className={cn("truncate text-[12px] text-muted-foreground", onOpen && "cursor-pointer hover:text-foreground hover:underline")}
+        data-info={label}
+        onDoubleClick={onOpen}
+        title={onOpen ? "Double-click to open the source document" : undefined}
+      >{value || " "}</span>
     </div>
   );
 }
@@ -280,6 +286,11 @@ export default function GlReceiptPage() {
     if (sel?.id) navigateOrOpenTab(router, `${GL_RECEIPT_PATH}?id=${sel.id}&mode=edit`);
   }, GL_RECEIPTS_LIST_PATH);
 
+  // Resource Type / Resource No: double-click opens the source document (e.g. the invoice whose JV this
+  // is) on its own existing screen, in its own tab. Nothing when the resource has no screen here.
+  const sourceHref = glReceiptSourceHref(header?.resource);
+  const openSource = sourceHref ? () => navigateOrOpenTab(router, sourceHref) : undefined;
+
   const dirty = !readOnly && (JSON.stringify(form) !== JSON.stringify(saved.current) || (!receiptId && !!grid.current?.hasUnsaved()));
   useWorkspaceDirty(dirty, async () => { await save(); });
 
@@ -309,6 +320,7 @@ export default function GlReceiptPage() {
         {header && <Badge variant={header.readOnlyReason ? "secondary" : "outline"} className="h-5 text-[11px] font-normal">{glReceiptStatus(header)}</Badge>}
         {readOnly && <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal"><Lock className="h-2.5 w-2.5" />Read only</Badge>}
         <div className="ml-auto flex flex-wrap items-center gap-1">
+          <ListButton href={GL_RECEIPTS_LIST_PATH} className={btn} />
           <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${GL_RECEIPT_PATH}?mode=create`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>
           {mode === "view" && header && !header.readOnlyReason && (
             <Button variant="outline" size="sm" className={btn} onClick={() => setMode("edit")}><Pencil className="mr-1 h-3.5 w-3.5" />Edit</Button>
@@ -406,8 +418,8 @@ export default function GlReceiptPage() {
               <InfoRow label="RegBookNo" value={header?.regBookNo} />
               <InfoRow label="Workplace" value={header?.workplaceName} />
               <InfoRow label="Resource" value={header?.resource?.resource} />
-              <InfoRow label="Resource Type" value={header?.resource?.resourceType} />
-              <InfoRow label="Resource No" value={header?.resource?.resourceNo} />
+              <InfoRow label="Resource Type" value={header?.resource?.resourceType} onOpen={openSource} />
+              <InfoRow label="Resource No" value={header?.resource?.resourceNo} onOpen={openSource} />
             </div>
           </fieldset>
 

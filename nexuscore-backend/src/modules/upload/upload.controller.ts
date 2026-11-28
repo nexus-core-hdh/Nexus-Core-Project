@@ -39,8 +39,9 @@ export class UploadController {
   @Public()
   @UseGuards(FileAccessGuard)
   @Get(':id')
-  async content(@Param('id', new ParseUUIDPipe()) id: string, @Res() res: Response) {
-    const { fileName, buffer } = await this.svc.content(id);
+  async content(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser('id') userId: string, @Res() res: Response) {
+    // userId: set on req.user by FileAccessGuard; AI Chat documents are served to their owner only.
+    const { fileName, buffer } = await this.svc.content(id, userId);
     sendStoredFile(res, { fileName, buffer });
   }
 }

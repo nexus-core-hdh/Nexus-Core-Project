@@ -7,6 +7,7 @@ import { Receipt } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel, FormSelectField, FormTextField } from "@/components/forms/form-field";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
@@ -69,7 +70,7 @@ export default function VendorBillFormPage() {
 
   return (
     <div className="mx-auto max-w-[900px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={Receipt} size="lg" title={isEdit ? `Vendor Bill ${existing?.billNumber ?? ""}` : "New Vendor Bill"} subtitle="Record a vendor bill and its payment status" />
+      <ModuleHeader actions={<ListButton href={LIST_PATH} />} icon={Receipt} size="lg" title={isEdit ? `Vendor Bill ${existing?.billNumber ?? ""}` : "New Vendor Bill"} subtitle="Record a vendor bill and its payment status" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2">
         <FormSelectField label="Vendor" value={vendorId} onChange={setVendorId} options={VENDORS.map((v) => ({ value: v.id, label: v.name }))} />

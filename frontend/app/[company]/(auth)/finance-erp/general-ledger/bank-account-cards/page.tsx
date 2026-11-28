@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { FilePlus2, List, Lock, RefreshCw, Save, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -12,6 +13,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomplete-field";
+import { AutocompleteTextCell, type AutocompleteOption } from "@/components/legacy-erp/autocomplete-text-cell";
 import { ManagedGrid, type ManagedColumn } from "@/components/finance-erp/managed-grid";
 import { CARD_INPUT as INPUT, Check, FieldRow, ForexBreakdownTab } from "@/components/finance-erp/bank-card-parts";
 import { legacyErpApi } from "@/lib/nexuscore-api";
@@ -27,9 +29,10 @@ import { cn } from "@/lib/utils";
 // Bank Account Card — one FI_BankAccount of a bank (legacyErpApi.bankAccountCards / bank-card.service.ts).
 // Legacy layout: Code + name header; General (Name, Access / Special Code, Forex, Credit Card, Interest /
 // Stoppage / Fund Rate, Account No, IBAN, In Use), Credit Info (credit / cheque credit / bond credit /
-// guarantee letter limits and rates), and the read-only Integration (FI_BankAccountIA), Monthly, Status
-// and Forex Balance Breakdowns (FI_BankAccountTotal) tabs. The legacy account-type labels for
-// TypeNo / TotalType are not mapped, so those show "Type N". A new card is created from its bank's
+// guarantee letter limits and rates), Integration (FI_BankAccountIA — GL account / cost center / In Use per
+// account type, edited in place), and the read-only Monthly, Status and Forex Balance Breakdowns
+// (FI_BankAccountTotal). Account-type names come from bank-account-types.config.ts (empty until the
+// legacy type numbers are confirmed; until then stored types show as "Type N"). A new card is created from its bank's
 // Bank Accounts list (?bankId=).
 
 type Form = Record<string, any>;
@@ -51,56 +54,141 @@ const formOf = (h: any): Form => ({
   accountNo: s(h.accountNo), ibanNo: s(h.ibanNo), inUse: !!h.inUse, ...Object.fromEntries(NUMBER_FIELDS.map(([k]) => [k, s(h[k])])),
 });
 
-const INTEGRATION_COLUMNS: ManagedColumn<any>[] = [
-  { key: "type", label: "Account Type", width: 150, value: (r) => typeNoLabel(r.typeNo) },
-  { key: "glAccountCode", label: "Account Code", width: 130, value: (r) => r.glAccountCode },
-  { key: "glAccountName", label: "Account Name", width: 200, value: (r) => r.glAccountName },
-  { key: "costCenterCode", label: "Cost Center Code", width: 110, value: (r) => r.costCenterCode },
-  { key: "costCenterName", label: "Cost Center Name", width: 150, value: (r) => r.costCenterName },
-  { key: "inUse", label: "In Use", width: 70, align: "center", value: (r) => (r.inUse ? "Yes" : "No") },
-];
-const STATUS_COLUMNS: ManagedColumn<any>[] = [
-  { key: "type", label: "Type", width: 150, value: (r) => typeNoLabel(r.totalType) },
-  { key: "forex", label: "Forex", width: 70, value: (r) => r.forexCode },
-  { key: "debit", label: "Debit", width: 130, align: "right", value: (r) => amount(r.debit) },
-  { key: "credit", label: "Credit", width: 130, align: "right", value: (r) => amount(r.credit) },
-];
-const MONTHLY_COLUMNS: ManagedColumn<any>[] = [
-  { key: "year", label: "Year", width: 70, value: (r) => r.year ?? "" },
-  { key: "month", label: "Month", width: 110, value: (r) => monthName(r.month) },
-  { key: "debit", label: "Debit", width: 130, align: "right", value: (r) => amount(r.debit) },
-  { key: "credit", label: "Credit", width: 130, align: "right", value: (r) => amount(r.credit) },
-  { key: "balance", label: "Balance", width: 130, align: "right", value: (r) => amount(r.balance) },
-];
+/** Legacy type name, or the stored number clearly marked as unverified. */
+const typeText = (n: number | null | undefined, label?: string | null) => label || `${typeNoLabel(n)} (unverified)`;
 const sum = (rows: any[], k: string) => rows.reduce((t, r) => t + (Number(r[k]) || 0), 0);
+const SELECT = "h-[22px] rounded-[2px] border border-input bg-background px-1 text-[12px]";
+const LOOKUP_CELL = "h-[22px] [&_input]:h-[22px]! [&_input]:px-1.5! [&_input]:text-[12px]! [&_input]:font-normal!";
 
-function useRows(fetch: () => Promise<any>, deps: unknown[]) {
+function useRows(fetch: () => Promise<any>, deps: unknown[], enabled = true) {
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setError(null);
+    if (!enabled) { setRows([]); setLoading(false); return; }
+    let live = true;
+    setLoading(true);
+    setRows([]); // never show the previous account's / filter's rows while the new ones load
+    Promise.resolve().then(fetch)
+      .then((r: any) => live && setRows(Array.isArray(r) ? r : []))
+      .catch((e: any) => { if (live) { setRows([]); setError(e?.message || "Could not load the totals"); } })
+      .finally(() => live && setLoading(false));
+    return () => { live = false; };
+  }, deps); // eslint-disable-line react-hooks/exhaustive-deps
+  return { rows, loading, error };
+}
+
+/**
+ * Integration (FI_BankAccountIA): one row per account type with its GL Account Code / Name, Cost Center
+ * Code / Name and In Use — edited in place, each change saved at once (inserted on the first save of a
+ * type). Rows come from the server: the confirmed types (bank-account-types.config.ts) plus any stored.
+ */
+function IntegrationTab({ id, readOnly }: { id: number; readOnly: boolean }) {
+  const api = legacyErpApi.bankAccountCards;
+  const [data, setData] = useState<{ typesConfirmed: boolean; unconfirmedLabels: string[]; rows: any[] }>({ typesConfirmed: true, unconfirmedLabels: [], rows: [] });
+  const shape = (r: any) => ({ typesConfirmed: !!r?.typesConfirmed, unconfirmedLabels: Array.isArray(r?.unconfirmedLabels) ? r.unconfirmedLabels : [], rows: Array.isArray(r?.rows) ? r.rows : [] });
+  const [loading, setLoading] = useState(true);
+  const [glOptions, setGlOptions] = useState<AutocompleteOption[]>([]);
+  const [ccOptions, setCcOptions] = useState<AutocompleteOption[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [selected, setSelected] = useState<string | null>(null);
+  // A pick already saved — the blur that follows it must not save again from the stale row.
+  const picked = useRef<string | null>(null);
+
   useEffect(() => {
     let live = true;
     setLoading(true);
-    Promise.resolve().then(fetch).then((r: any) => live && setRows(Array.isArray(r) ? r : [])).catch(() => live && setRows([])).finally(() => live && setLoading(false));
+    Promise.resolve().then(() => api.integration(id))
+      .then((r: any) => live && setData(shape(r)))
+      .catch((e: any) => { if (live) { setData({ typesConfirmed: true, unconfirmedLabels: [], rows: [] }); toast.error(e?.message || "Could not load the integration accounts"); } })
+      .finally(() => live && setLoading(false));
     return () => { live = false; };
-  }, deps); // eslint-disable-line react-hooks/exhaustive-deps
-  return { rows, loading };
-}
+  }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (readOnly) return;
+    Promise.resolve().then(() => legacyErpApi.glAccounts.list())
+      .then((r: any) => setGlOptions((Array.isArray(r) ? r : []).filter((a: any) => a.inUse).map((a: any) => ({ id: String(a.id), code: a.accountCode, name: a.accountName })))).catch(() => {});
+    Promise.resolve().then(() => legacyErpApi.lookupTable("cost-center"))
+      .then((r: any) => setCcOptions((Array.isArray(r) ? r : []).map((o: any) => ({ id: String(o.id), code: o.code ?? o.name, name: o.name })))).catch(() => {});
+  }, [readOnly]);
 
-const SELECT = "h-[22px] rounded-[2px] border border-input bg-background px-1 text-[12px]";
-
-function IntegrationTab({ id }: { id: number }) {
-  const { rows, loading } = useRows(() => legacyErpApi.bankAccountCards.integration(id), [id]);
+  const save = async (typeNo: number, patch: { glAccountId?: number | null; costCenterId?: number | null; inUse?: boolean }) => {
+    try {
+      const r: any = await api.updateIntegration(id, typeNo, patch);
+      setData(shape(r));
+      setDrafts((d) => { const n = { ...d }; delete n[`gl${typeNo}`]; delete n[`cc${typeNo}`]; return n; });
+    } catch (e: any) {
+      toast.error(e?.message || "The integration account could not be saved");
+      setDrafts((d) => { const n = { ...d }; delete n[`gl${typeNo}`]; delete n[`cc${typeNo}`]; return n; });
+    }
+  };
+  const lookupCell = (r: any, kind: "gl" | "cc") => {
+    const code = kind === "gl" ? r.glAccountCode : r.costCenterCode;
+    const current = kind === "gl" ? r.glAccountId : r.costCenterId;
+    const field = kind === "gl" ? "glAccountId" : "costCenterId";
+    // Locked: read-only card, or a legacy type whose stored number is not verified (nothing can be saved).
+    if (readOnly || !r.editable) return code ?? "";
+    const key = `${kind}${r.typeNo}`;
+    const options = kind === "gl" ? glOptions : ccOptions;
+    return (
+      <div className={LOOKUP_CELL} onClick={(e) => e.stopPropagation()}>
+        <AutocompleteTextCell
+          value={drafts[key] ?? code ?? ""}
+          options={options}
+          showDropdownIcon startOpen={false} openOnFocus popoverClassName="min-w-[320px]" placeholder=""
+          onChange={(v) => setDrafts((d) => ({ ...d, [key]: v }))}
+          onCancel={() => setDrafts((d) => { const n = { ...d }; delete n[key]; return n; })}
+          onSelectOption={(o) => { picked.current = key; void save(r.typeNo, { [field]: Number(o.id) }); }}
+          onCommit={(v) => {
+            if (picked.current === key) { picked.current = null; return; }
+            const t = v.trim().toLowerCase();
+            if (!t) { if (current != null) void save(r.typeNo, { [field]: null }); else setDrafts((d) => { const n = { ...d }; delete n[key]; return n; }); return; }
+            if (t === String(code ?? "").toLowerCase()) { setDrafts((d) => { const n = { ...d }; delete n[key]; return n; }); return; }
+            const match = options.find((o) => String(o.code ?? "").toLowerCase() === t);
+            if (match) { void save(r.typeNo, { [field]: Number(match.id) }); return; }
+            setDrafts((d) => { const n = { ...d }; delete n[key]; return n; });
+            toast.error(`No ${kind === "gl" ? "account" : "cost center"} with code "${v}"`);
+          }}
+        />
+      </div>
+    );
+  };
+  const columns: ManagedColumn<any>[] = [
+    { key: "type", label: "Account Type", width: 190, value: (r) => typeText(r.typeNo, r.typeLabel) },
+    { key: "glAccountCode", label: "Account Code", width: 140, value: (r) => lookupCell(r, "gl") },
+    { key: "glAccountName", label: "Account Name", width: 220, value: (r) => r.glAccountName ?? "" },
+    { key: "costCenterCode", label: "Cost Center Code", width: 130, value: (r) => lookupCell(r, "cc") },
+    { key: "costCenterName", label: "Cost Center Name", width: 170, value: (r) => r.costCenterName ?? "" },
+    {
+      key: "inUse", label: "In Use", width: 70, align: "center",
+      value: (r) => <input type="checkbox" className="h-3.5 w-3.5 accent-primary" aria-label={`In Use — ${typeText(r.typeNo, r.typeLabel)}`} checked={!!r.inUse} disabled={readOnly || !r.editable}
+        title={r.editable ? undefined : "Locked until this type's stored number is verified"}
+        onClick={(e) => e.stopPropagation()} onChange={(e) => save(r.typeNo, { inUse: e.target.checked })} />,
+    },
+  ];
   return (
     <div className="flex min-h-[300px] flex-1 flex-col rounded-sm border">
-      <ManagedGrid storageKey="bankAccountIntegration" columns={INTEGRATION_COLUMNS} rows={rows} rowKey={(r) => r.id} required="type" loading={loading} testId="bac-integration"
-        empty={<p className="p-4 text-[12px] text-muted-foreground">No integration accounts recorded for this bank account.</p>} />
-      <p className="border-t px-2 py-1.5 text-[11px] text-muted-foreground">
-        Read only: the legacy account-type list (CHS-Current Account, THS-Collection Bonds, …) is not yet mapped to the stored type numbers, so rows are shown as recorded and can't be added here.
-      </p>
+      <ManagedGrid storageKey="bankAccountIntegration" columns={columns} rows={data.rows} rowKey={(r) => r.key} required="type" loading={loading} testId="bac-integration"
+        selectedKey={selected} onSelect={(r) => setSelected(r.key)}
+        empty={<p className="p-4 text-[12px] text-muted-foreground">{data.typesConfirmed ? "No account types." : "No integration accounts are stored for this bank account."}</p>} />
+      {!data.typesConfirmed && (
+        <p className="border-t px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-400" data-testid="bac-integration-unconfirmed">
+          Locked until their stored type numbers are verified from the legacy data: {data.unconfirmedLabels.join(", ")}.
+        </p>
+      )}
     </div>
   );
 }
 
+const STATUS_COLUMNS: ManagedColumn<any>[] = [
+  { key: "type", label: "Type", width: 190, value: (r) => typeText(r.totalType, r.typeLabel) },
+  { key: "forex", label: "Forex", width: 70, value: (r) => r.forexCode ?? "" },
+  { key: "debit", label: "Debit", width: 130, align: "right", value: (r) => amount(r.debit) },
+  { key: "credit", label: "Credit", width: 130, align: "right", value: (r) => amount(r.credit) },
+];
+
+/** Status (FI_BankAccountTotal): Debit / Credit per type and forex; Year and Forex filters; totals. */
 function StatusTab({ id, years }: { id: number; years: number[] }) {
   const [year, setYear] = useState<number | null>(null);
   const [forexId, setForexId] = useState<number | null>(null);
@@ -111,7 +199,7 @@ function StatusTab({ id, years }: { id: number; years: number[] }) {
     <div className="flex min-h-[300px] flex-1 flex-col rounded-sm border">
       <ManagedGrid storageKey="bankAccountStatus" columns={STATUS_COLUMNS} rows={rows} rowKey={(r) => `${r.totalType}-${r.forexId ?? ""}`} required="type" loading={loading} testId="bac-status"
         footer={{ debit: amount(sum(rows, "debit")), credit: amount(sum(rows, "credit")) }}
-        empty={<p className="p-4 text-[12px] text-muted-foreground">No totals recorded for this bank account.</p>} />
+        empty={<p className="p-4 text-[12px] text-muted-foreground">No totals recorded for this bank account{year || forexId ? " with these filters" : ""}.</p>} />
       <div className="flex flex-wrap items-center gap-4 border-t px-2 py-1.5">
         <label className="flex items-center gap-2">Year
           <select aria-label="Status year" className={SELECT} value={year ?? ""} onChange={(e) => setYear(e.target.value ? Number(e.target.value) : null)}>
@@ -128,26 +216,76 @@ function StatusTab({ id, years }: { id: number; years: number[] }) {
   );
 }
 
-function MonthlyTab({ id, years, types }: { id: number; years: number[]; types: number[] }) {
-  const [year, setYear] = useState<number | null>(null);
+const MONTHLY_COLUMNS: ManagedColumn<any>[] = [
+  { key: "month", label: "Month", width: 120, value: (r) => monthName(r.month) },
+  { key: "forex", label: "Forex", width: 70, value: (r) => r.forexCode ?? "" },
+  { key: "debit", label: "Debit", width: 130, align: "right", value: (r) => amount(r.debit) },
+  { key: "credit", label: "Credit", width: 130, align: "right", value: (r) => amount(r.credit) },
+  { key: "balance", label: "Balance", width: 130, align: "right", value: (r) => amount(r.balance) },
+];
+
+type MonthlyMeta = {
+  years: number[]; types: number[]; typeLabels: Record<string, string | null>;
+  accounts: Array<{ typeNo: number; glAccountCode: string; glAccountName: string; sharedWith: string[] }>;
+};
+
+/**
+ * Monthly: the POSTED General Ledger movements of the GL account(s) this bank account's Integration tab
+ * maps it to (bank-card.service.ts monthly — the Account Card's own calculation), per month of the chosen
+ * year; Type = the Integration Account Type. Its own filter metadata (monthlyMeta), not the legacy totals.
+ */
+function MonthlyTab({ id }: { id: number }) {
+  const [meta, setMeta] = useState<MonthlyMeta>({ years: [], types: [], typeLabels: {}, accounts: [] });
+  const [metaLoaded, setMetaLoaded] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setMetaLoaded(false);
+    Promise.resolve().then(() => legacyErpApi.bankAccountCards.monthlyMeta(id))
+      .then((m: any) => live && setMeta({ years: m?.years ?? [], types: m?.types ?? [], typeLabels: m?.typeLabels ?? {}, accounts: m?.accounts ?? [] }))
+      .catch(() => {})
+      .finally(() => live && setMetaLoaded(true));
+    return () => { live = false; };
+  }, [id]);
+  const { years, types, typeLabels } = meta;
+  const latest = years.length ? years[years.length - 1] : null;
+  const [year, setYear] = useState<number | null>(latest);
+  // Default to the latest year with data; keep the chosen year while it still exists (e.g. after a reload).
+  useEffect(() => { setYear((y) => (y != null && years.includes(y) ? y : latest)); }, [latest, years.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
   const [type, setType] = useState<number | null>(null);
-  const { rows, loading } = useRows(() => legacyErpApi.bankAccountCards.monthly(id, { year, type }), [id, year, type]);
+  useEffect(() => { if (type != null && !types.includes(type)) setType(null); }, [types.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { rows, loading, error } = useRows(() => legacyErpApi.bankAccountCards.monthly(id, { year: year!, type }), [id, year, type], metaLoaded && year != null);
   return (
-    <div className="flex min-h-[300px] flex-1 flex-col rounded-sm border">
-      <ManagedGrid storageKey="bankAccountMonthly" columns={MONTHLY_COLUMNS} rows={rows} rowKey={(r) => `${r.year}-${r.month}`} loading={loading} testId="bac-monthly"
+    <div className="flex min-h-[220px] flex-1 flex-col" data-testid="bac-monthly-panel">
+      <ManagedGrid storageKey="bankAccountMonthly" columns={MONTHLY_COLUMNS} rows={rows} rowKey={(r) => `${r.month}-${r.forexId ?? ""}`} required="month"
+        loading={!metaLoaded || loading} testId="bac-monthly"
         footer={{ month: "Total", debit: amount(sum(rows, "debit")), credit: amount(sum(rows, "credit")), balance: amount(sum(rows, "balance")) }}
-        empty={<p className="p-4 text-[12px] text-muted-foreground">No monthly totals recorded for this bank account.</p>} />
-      <div className="flex flex-wrap items-center gap-4 border-t px-2 py-1.5">
+        empty={error
+          ? <p className="px-4 py-3 text-[12px] text-destructive" role="alert" data-testid="bac-monthly-error">Could not load the monthly totals: {error}</p>
+          : <p className="px-4 py-3 text-[12px] text-muted-foreground" data-testid="bac-monthly-empty">No monthly totals recorded for this bank account.</p>} />
+      <div className="flex shrink-0 flex-wrap items-center gap-4 border-t px-2 py-1.5" data-testid="bac-monthly-filters">
         <label className="flex items-center gap-2">Year
-          <select aria-label="Monthly year" className={SELECT} value={year ?? ""} onChange={(e) => setYear(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">All</option>{years.map((y) => <option key={y} value={y}>{y}</option>)}
+          <select aria-label="Monthly year" className={SELECT} value={year ?? ""} disabled={!years.length} onChange={(e) => setYear(e.target.value ? Number(e.target.value) : null)}>
+            {!years.length && <option value="">—</option>}
+            {years.map((y) => <option key={y} value={y}>{y}</option>)}
           </select>
         </label>
         <label className="flex items-center gap-2">Type
           <select aria-label="Monthly type" className={SELECT} value={type ?? ""} onChange={(e) => setType(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">All types</option>{types.map((t) => <option key={t} value={t}>{typeNoLabel(t)}</option>)}
+            <option value="">All types</option>{types.map((t) => <option key={t} value={t}>{typeText(t, typeLabels[String(t)])}</option>)}
           </select>
         </label>
+        {metaLoaded && (
+          <span className="ml-auto text-[11px] text-muted-foreground" data-testid="bac-monthly-source">
+            {meta.accounts.length
+              ? <>Posted vouchers of {meta.accounts.filter((a) => type == null || a.typeNo === type).map((a) => `${a.glAccountCode} ${a.glAccountName}`).filter((v, i, all) => all.indexOf(v) === i).join(", ")} (Integration)</>
+              : "No In Use Integration GL account is mapped to this bank account."}
+            {meta.accounts.some((a) => a.sharedWith.length) && (
+              <span className="ml-2 text-amber-700 dark:text-amber-400" data-testid="bac-monthly-shared">
+                Also mapped to bank account {[...new Set(meta.accounts.flatMap((a) => a.sharedWith))].join(", ")} — totals include its postings.
+              </span>
+            )}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -171,7 +309,8 @@ export default function BankAccountCardPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [tab, setTab] = useState("General");
   const [findCode, setFindCode] = useState("");
-  const [meta, setMeta] = useState<{ years: number[]; types: number[] }>({ years: [], types: [] });
+  const [meta, setMeta] = useState<{ years: number[]; types: number[]; typeLabels: Record<string, string | null> }>({ years: [], types: [], typeLabels: {} });
+  const [metaLoaded, setMetaLoaded] = useState(false);
   const readOnly = !!header?.readOnly || !!bank?.readOnly;
   const set = (k: string, v: any) => setForm((p) => ({ ...p, [k]: v }));
   useWorkspaceTabTitle(header ? `Bank Account Card - ${header.accountCode}` : "New Bank Account Card");
@@ -183,7 +322,14 @@ export default function BankAccountCardPage() {
   }, [bankId]);
   useEffect(() => {
     if (!id) return;
-    Promise.resolve().then(() => client.totalsMeta(id)).then((m: any) => setMeta({ years: m?.years ?? [], types: m?.types ?? [] })).catch(() => {});
+    let live = true;
+    setMeta({ years: [], types: [], typeLabels: {} });
+    setMetaLoaded(false);
+    Promise.resolve().then(() => client.totalsMeta(id))
+      .then((m: any) => live && setMeta({ years: m?.years ?? [], types: m?.types ?? [], typeLabels: m?.typeLabels ?? {} }))
+      .catch(() => {})
+      .finally(() => live && setMetaLoaded(true));
+    return () => { live = false; };
   }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const apply = (h: any) => { setHeader(h); const f = formOf(h); setForm(f); saved.current = f; setId(h.id); setFindCode(h.accountCode ?? ""); };
@@ -264,7 +410,7 @@ export default function BankAccountCardPage() {
         )}
         {readOnly && <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal"><Lock className="h-2.5 w-2.5" />Shared legacy bank — read only</Badge>}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, bankId ? `${BANK_ACCOUNT_CARDS_LIST_PATH}?bankId=${bankId}` : BANK_ACCOUNT_CARDS_LIST_PATH)}><List className="mr-1 h-3.5 w-3.5" />List</Button>
+          <ListButton href={bankId ? `${BANK_ACCOUNT_CARDS_LIST_PATH}?bankId=${bankId}` : BANK_ACCOUNT_CARDS_LIST_PATH} className={btn} />
           {bankId && <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${BANK_ACCOUNT_CARD_PATH}?mode=create&bankId=${bankId}`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>}
           {!readOnly && <Button size="sm" className={btn} onClick={save} disabled={saving || loading} data-testid="bac-save"><Save className="mr-1 h-3.5 w-3.5" />{saving ? "Saving..." : "Save"}</Button>}
           {id && !readOnly && <Button variant="outline" size="sm" className={cn(btn, "text-destructive hover:text-destructive")} onClick={() => setConfirmDelete(true)}><Trash2 className="mr-1 h-3.5 w-3.5" />Delete</Button>}
@@ -288,9 +434,12 @@ export default function BankAccountCardPage() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-0">
-        <TabsList className="h-7 w-fit rounded-none bg-transparent p-0">
+        <TabsList className="relative z-10 -mb-px h-auto w-fit items-end gap-0.5 rounded-none bg-transparent p-0">
           {["General", "Credit Info", "Integration", "Monthly", "Status", "Forex Balance Breakdowns"].map((t) => (
-            <TabsTrigger key={t} value={t} className="h-7 rounded-none rounded-t-sm border border-b-0 px-3 text-[12px] data-[state=active]:bg-background data-[state=active]:text-primary data-[state=active]:shadow-none">{t}</TabsTrigger>
+            <TabsTrigger key={t} value={t}
+              className="h-7 flex-none rounded-none rounded-t-sm border border-b-0 border-border bg-muted/40 px-3 py-0 text-[12px] font-normal text-foreground/70 hover:text-foreground data-[state=active]:h-8 data-[state=active]:border-border data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-primary data-[state=active]:shadow-none">
+              {t}
+            </TabsTrigger>
           ))}
         </TabsList>
 
@@ -328,10 +477,10 @@ export default function BankAccountCardPage() {
         </TabsContent>
 
         <TabsContent value="Integration" className="flex min-h-0 flex-1 flex-col rounded-sm border bg-background p-2">
-          {id ? <IntegrationTab id={id} /> : <p className="p-4 text-[12px] text-muted-foreground">Save the bank account card first.</p>}
+          {id ? <IntegrationTab id={id} readOnly={readOnly} /> : <p className="p-4 text-[12px] text-muted-foreground">Save the bank account card first.</p>}
         </TabsContent>
-        <TabsContent value="Monthly" className="flex min-h-0 flex-1 flex-col rounded-sm border bg-background p-2">
-          {id ? <MonthlyTab id={id} years={meta.years} types={meta.types} /> : <p className="p-4 text-[12px] text-muted-foreground">Save the bank account card first.</p>}
+        <TabsContent value="Monthly" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-sm rounded-tl-none border bg-background">
+          {id ? <MonthlyTab key={id} id={id} /> : <p className="p-4 text-[12px] text-muted-foreground">Save the bank account card first.</p>}
         </TabsContent>
         <TabsContent value="Status" className="flex min-h-0 flex-1 flex-col rounded-sm border bg-background p-2">
           {id ? <StatusTab id={id} years={meta.years} /> : <p className="p-4 text-[12px] text-muted-foreground">Save the bank account card first.</p>}

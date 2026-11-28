@@ -2,6 +2,8 @@
 
 Review date: 12 Nov 2026 · Code reviewed: commit `37eefbe` · Read-only: nothing moved, edited, applied or written. Companion to [accounting-subledger-activation.md](accounting-subledger-activation.md).
 
+> **Status update — 15 Nov 2026:** the migration was renamed to **`20261116000000_accounting_subledger`**, promoted into `prisma/migrations/` with the three Prisma models, and applied to the **development database only** after a verified backup. Details are in the status update of [accounting-subledger-activation.md](accounting-subledger-activation.md). The backfill and the accountant decisions in §5 are still pending.
+
 ## Verdict
 
 - **Promoting the migration: GO (technical)** — after an approved, test-restored backup and with the Prisma models written in the same change. The SQL is additive and compatible with the development database.
@@ -10,7 +12,7 @@ Review date: 12 Nov 2026 · Code reviewed: commit `37eefbe` · Read-only: nothin
 
 ## 1. What the migration creates
 
-`prisma/staged-migrations/20261114000000_accounting_subledger/migration.sql`
+`prisma/staged-migrations/20261114000000_accounting_subledger/migration.sql` (now `prisma/migrations/20261116000000_accounting_subledger/migration.sql`)
 
 - **Tables:** `FI_PartyLedgerEntry` (posted supplier/customer entries), `GL_ReceiptItemParty` (party chosen on a draft manual line), `GL_ReceiptReversal` (which voucher reverses which).
 - **Unique:** `FI_PartyLedgerEntry.glReceiptItemId`, `FI_PartyLedgerEntry.reversesEntryId`, `GL_ReceiptItemParty.glReceiptItemId`, `GL_ReceiptReversal.originalGlReceiptId`, `GL_ReceiptReversal.reversalGlReceiptId`.

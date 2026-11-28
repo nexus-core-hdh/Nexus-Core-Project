@@ -15,9 +15,11 @@ export async function generateMetadata(): Promise<Metadata> {
 
 export default function Page() {
   return (
-    <div className="relative flex h-[calc(100vh-var(--header-height)-3rem)] rounded-md lg:border">
+    // --content-full-height (app layout): the content pane minus header, workspace tab bar, padding
+    // and margin — so this panel fits exactly and owns its scrolling (no outer page scrollbar).
+    <div className="relative flex h-[var(--content-full-height)] overflow-hidden rounded-md lg:border">
       <AIChatSidebar />
-      <div className="flex w-full grow flex-col">
+      <div className="flex min-w-0 w-full grow flex-col">
         <AIChatInterface />
       </div>
     </div>

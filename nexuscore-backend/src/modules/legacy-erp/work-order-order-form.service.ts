@@ -235,10 +235,12 @@ export class WorkOrderOrderFormService {
         colors: chart.colors,
       },
       fabricRecipe,
-      fabricRequirement: { source: fabricReq.source, rows: fabricRequirement },
-      yarnRequirement: { source: yarnReq.source, rows: yarnRequirement },
+      // staleCount: saved records no current calculated line matches (getRequirementDetail) —
+      // printed as saved, flagged so the reader knows the saved figure needs review.
+      fabricRequirement: { source: fabricReq.source, rows: fabricRequirement, staleCount: fabricReq.staleCount ?? 0 },
+      yarnRequirement: { source: yarnReq.source, rows: yarnRequirement, staleCount: yarnReq.staleCount ?? 0 },
       trimRecipe,
-      trimRequirement: { source: trimReq.source, rows: trimRequirement },
+      trimRequirement: { source: trimReq.source, rows: trimRequirement, staleCount: trimReq.staleCount ?? 0 },
       embellishments,
     };
   }

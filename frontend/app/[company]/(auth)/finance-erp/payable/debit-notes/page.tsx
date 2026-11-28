@@ -7,6 +7,7 @@ import { FileMinus } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel, FormSelectField, FormTextField } from "@/components/forms/form-field";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
 import { Textarea } from "@/components/ui/textarea";
@@ -70,7 +71,7 @@ export default function DebitNoteFormPage() {
 
   return (
     <div className="mx-auto max-w-[900px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={FileMinus} size="lg" title={isEdit ? `Debit Note ${existing?.debitNoteNumber ?? ""}` : "New Debit Note"} subtitle="Raise a debit note against a vendor invoice" />
+      <ModuleHeader actions={<ListButton href={LIST_PATH} />} icon={FileMinus} size="lg" title={isEdit ? `Debit Note ${existing?.debitNoteNumber ?? ""}` : "New Debit Note"} subtitle="Raise a debit note against a vendor invoice" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2">
         <FormSelectField label="Vendor" value={vendorId} onChange={setVendorId} options={VENDORS.map((v) => ({ value: v.id, label: v.name }))} />

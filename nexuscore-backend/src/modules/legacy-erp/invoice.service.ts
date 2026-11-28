@@ -100,6 +100,7 @@ const LABELS = Prisma.sql`
   rs.nos as "inventoryReceiptNo", COALESCE(rs.n, 0) as "receiptCount", r."ShipmentDate" as "shipmentDate", r."DocumentNo" as "receiptDocumentNo",
   r."PlateNumber" as "vehicleNo", r."DriverName" as "driverName",
   COALESCE(rs.approved, 0)::int as "receiptApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo",
+  r."ReceiptType"::int as "inventoryReceiptType", so."ReceiptType"::int as "orderReceiptType",
   jv."RecId"::int as "glReceiptId", jv."ReceiptNo" as "glReceiptNo"`;
 
 // The invoice's OWN line values (IM_InvoiceLine, invoice-line.service.ts): a row per (invoice,
@@ -270,7 +271,7 @@ export class InvoiceService {
         acc."CurrentAccountCode" as "currentAccountCode", acc."CurrentAccountName" as "currentAccountName",
         wh."WarehouseCode" as "warehouseCode", wh."WarehouseName" as "warehouseName",
         r."ShipmentDate" as "shipmentDate", r."PlateNumber" as "vehicleNo", r."DriverName" as "driverName",
-        COALESCE(r."IsApproved", 0)::int as "isApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo",
+        COALESCE(r."IsApproved", 0)::int as "isApproved", r."ScriptId" as "orderId", so."ReceiptNo" as "orderNo", so."ReceiptType"::int as "orderReceiptType",
         (SELECT count(*)::int FROM "IM_ReceiptItem" i WHERE i."InventoryReceiptId" = r."RecId" AND COALESCE(i."IsDeleted", 0) = 0) as lines,
         inv."RecId" as "invoiceId", inv."ReceiptNo" as "invoiceNo"
       FROM "IM_Receipt" r

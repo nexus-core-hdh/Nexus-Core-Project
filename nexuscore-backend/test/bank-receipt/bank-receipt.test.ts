@@ -277,7 +277,7 @@ describe('Read-only and delete', () => {
 });
 
 describe('Routes', () => {
-  test('writes need the financial-receipts permissions; reads are open to signed-in users; no post/approve route', () => {
+  test('writes need the financial-receipts permissions; reads are open to signed-in users; approval and posting routes are exactly these', () => {
     const reflector = new Reflector();
     const proto = BankReceiptController.prototype as any;
     const resolve = (method: string, http: string) =>
@@ -286,6 +286,8 @@ describe('Routes', () => {
     assert.deepEqual(resolve('updateItem', 'PUT'), { kind: 'permissions', permissions: [{ module: 'financial-receipts', action: 'update' }], source: 'module' });
     assert.deepEqual(resolve('remove', 'DELETE'), { kind: 'permissions', permissions: [{ module: 'financial-receipts', action: 'delete' }], source: 'module' });
     assert.deepEqual(resolve('list', 'GET'), { kind: 'authenticated' });
-    for (const name of Object.getOwnPropertyNames(proto)) assert.doesNotMatch(name, /post|approve|reverse/i);
+    // Approval and GL posting (bank-receipt-posting.test.ts covers their behaviour and permissions).
+    assert.deepEqual(Object.getOwnPropertyNames(proto).filter((n) => /post|approv|reverse|submit|reject/i.test(n)).sort(),
+      ['approvalStatus', 'approve', 'post', 'postingPreview', 'reject', 'reverse', 'submitForApproval', 'unapprove']);
   });
 });

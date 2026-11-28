@@ -13,9 +13,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel } from "@/components/forms/form-field";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
 import { FormActionsBar } from "@/components/finance-erp/form-actions-bar";
+import { boundedTableFrame } from "@/components/finance-erp/line-items-table";
 import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
@@ -73,7 +75,7 @@ export default function SalesTaxInvoiceFormPage() {
 
   return (
     <div className="mx-auto max-w-[1100px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={ReceiptText} title={isEdit ? `Sales Tax Invoice ${doc.invoiceNumber ?? ""}` : "New Sales Tax Invoice"} subtitle="Statutory tax invoice for a registered customer" />
+      <ModuleHeader actions={<ListButton href={LIST_HREF} />} icon={ReceiptText} title={isEdit ? `Sales Tax Invoice ${doc.invoiceNumber ?? ""}` : "New Sales Tax Invoice"} subtitle="Statutory tax invoice for a registered customer" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-2"><FieldLabel>Customer *</FieldLabel>
@@ -92,7 +94,7 @@ export default function SalesTaxInvoiceFormPage() {
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border">
+      <div className={`overflow-hidden rounded-lg border ${boundedTableFrame.className}`} style={boundedTableFrame.style}>
         <Table>
           <TableHeader><TableRow className="bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white [&>th]:border-r [&>th:last-child]:border-r-0"><TableHead>Item Code</TableHead><TableHead>Item Name</TableHead><TableHead className="text-right">Taxable Amount</TableHead><TableHead className="w-16" /></TableRow></TableHeader>
           <TableBody className="[&>tr>td]:border-r [&>tr>td:last-child]:border-r-0">

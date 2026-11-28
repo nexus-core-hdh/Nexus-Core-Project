@@ -4,6 +4,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { sanitizeRawRow } from './raw-row.util';
 import { ListPaging, runLegacyList } from './list-paging.util';
+import { BANK_ACCOUNT_IA_TYPES, BANK_ACCOUNT_TOTAL_TYPES, BankAccountTypeConfig, verifiedTypes } from './bank-account-types.config';
+import { GlBalanceService } from './gl-balance.service';
 
 // Bank Card / Bank Account Card — the existing legacy FI_Bank, FI_BankAccount, FI_BankAccountIA and
 // FI_BankAccountTotal tables (baseline migration; no new table or column). Backs Finance ERP ›
@@ -140,7 +142,15 @@ const REF_TABLES: Record<string, { table: string; code: string; name: string; pa
 
 @Injectable()
 export class BankCardService {
-  constructor(private readonly prisma: PrismaService) {}
+  /** Confirmed account types (bank-account-types.config.ts) — properties so a test can supply its own. */
+  iaTypes: BankAccountTypeConfig[] = BANK_ACCOUNT_IA_TYPES;
+  totalTypes: BankAccountTypeConfig[] = BANK_ACCOUNT_TOTAL_TYPES;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    // Monthly tab: the ONE general-ledger balance calculation (the Account Card's Monthly uses it too).
+    private readonly glBalances: GlBalanceService = new GlBalanceService(prisma),
+  ) {}
 
   private async cid() {
     return (await currentLegacyCompany(this.prisma)).legacyCompanyId;
@@ -397,20 +407,92 @@ export class BankCardService {
     return { message: 'Deleted' };
   }
 
-  /** Integration rows (FI_BankAccountIA) with their GL account / cost center. Read-only: the TypeNo →
-   *  account-type mapping is not verified, so rows can't be created or relabelled correctly here. */
-  async integration(accountId: number) {
-    await this.getAccount(accountId);
-    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT ia."RecId"::int as id, ia."TypeNo" as "typeNo", ia."GLAccountId" as "glAccountId", g."AccountCode" as "glAccountCode", g."AccountName" as "glAccountName",
+  private async storedIntegration(accountId: number) {
+    return sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT ia."RecId"::int as id, ia."TypeNo"::int as "typeNo", ia."GLAccountId" as "glAccountId", g."AccountCode" as "glAccountCode", g."AccountName" as "glAccountName",
         ia."CostCenterId" as "costCenterId", c."CostCenterCode" as "costCenterCode", c."CostCenterName" as "costCenterName",
         COALESCE(ia."InUse", 0) = 1 as "inUse"
       FROM "FI_BankAccountIA" ia
       LEFT JOIN "GL_Account" g ON g."RecId" = ia."GLAccountId"
       LEFT JOIN "FI_CostCenter" c ON c."RecId" = ia."CostCenterId"
       WHERE ia."BankAccountId" = ${accountId} AND COALESCE(ia."IsDeleted", 0) = 0
-      ORDER BY ia."TypeNo", ia."RecId"`);
-    return sanitizeRawRow(rows);
+      ORDER BY ia."TypeNo", ia."RecId"`)) as any[];
+  }
+
+  /**
+   * Integration tab: EVERY legacy account type in legacy order (bank-account-types.config.ts). A type with a
+   * verified number shows its stored mapping (or an empty row) and is editable; a type whose number is not
+   * verified is a locked placeholder (typeNo null, editable false — nothing can be saved for it). Then any
+   * other stored FI_BankAccountIA rows, unlabelled ("Type N"), still editable. `key` identifies each row.
+   * typesConfirmed = every legacy type's number is verified; unconfirmedLabels = the locked ones.
+   */
+  async integration(accountId: number) {
+    await this.getAccount(accountId);
+    const stored = await this.storedIntegration(accountId);
+    const byType = new Map<number, any>();
+    for (const r of stored) if (!byType.has(r.typeNo)) byType.set(r.typeNo, r);
+    const empty = { id: null, glAccountId: null, glAccountCode: null, glAccountName: null, costCenterId: null, costCenterCode: null, costCenterName: null };
+    const rows: any[] = this.iaTypes.map((t, i) => (t.typeNo == null
+      ? { ...empty, key: `pending-${i}`, typeNo: null, typeLabel: t.label, inUse: false, editable: false }
+      : { ...(byType.get(t.typeNo) ?? { ...empty, typeNo: t.typeNo, inUse: true }), key: `type-${t.typeNo}`, typeLabel: t.label, editable: true }));
+    const configured = new Set(verifiedTypes(this.iaTypes).map((t) => t.typeNo));
+    for (const r of byType.values()) if (!configured.has(r.typeNo)) rows.push({ ...r, key: `type-${r.typeNo}`, typeLabel: null, editable: true });
+    const unconfirmedLabels = this.iaTypes.filter((t) => t.typeNo == null).map((t) => t.label);
+    return { typesConfirmed: unconfirmedLabels.length === 0, unconfirmedLabels, rows };
+  }
+
+  /**
+   * Sets one account type's GL account / cost center / In Use (FI_BankAccountIA, inserted on first save).
+   * Allowed for a confirmed type or a type already stored for this account — never a guessed TypeNo.
+   * The GL account must be the company's own (and active when chosen); the cost center the company's own
+   * or shared (active when chosen). Needs master-data:update (controller).
+   */
+  async updateIntegration(accountId: number, typeNoRaw: number, dto: Record<string, any>, userId: number) {
+    await this.ownAccount(accountId);
+    const typeNo = Number(typeNoRaw);
+    if (!Number.isInteger(typeNo)) throw new BadRequestException('Invalid account type');
+    const stored = (await this.storedIntegration(accountId)).find((r) => r.typeNo === typeNo) ?? null;
+    if (!stored && !verifiedTypes(this.iaTypes).some((t) => t.typeNo === typeNo)) {
+      throw new BadRequestException(`Account type ${typeNo} is not a confirmed bank account integration type`);
+    }
+    const cid = await this.cid();
+    const v: Record<string, unknown> = {};
+    if (has(dto, 'glAccountId')) {
+      v.GLAccountId = this.id(dto.glAccountId, 'account');
+      if (v.GLAccountId != null) {
+        const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+          SELECT "AccountCode" as code, COALESCE("InUse", 0) = 1 as active FROM "GL_Account"
+          WHERE "RecId" = ${v.GLAccountId as number} AND "CompanyId" = ${cid} AND COALESCE("IsDeleted", 0) = 0`);
+        if (!rows.length) throw new BadRequestException('Account not found');
+        if (!rows[0].active && Number(stored?.glAccountId) !== v.GLAccountId) throw new BadRequestException(`Account ${rows[0].code} is inactive and cannot be selected`);
+      }
+    }
+    if (has(dto, 'costCenterId')) {
+      v.CostCenterId = this.id(dto.costCenterId, 'cost center');
+      if (v.CostCenterId != null) {
+        const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+          SELECT "CostCenterCode" as code, COALESCE("InUse", 0) = 1 as active FROM "FI_CostCenter"
+          WHERE "RecId" = ${v.CostCenterId as number} AND ("CompanyId" = ${cid} OR "CompanyId" IS NULL) AND COALESCE("IsDeleted", 0) = 0`);
+        if (!rows.length) throw new BadRequestException('Cost center not found');
+        if (!rows[0].active && Number(stored?.costCenterId) !== v.CostCenterId) throw new BadRequestException(`Cost center ${rows[0].code} is inactive and cannot be selected`);
+      }
+    }
+    if (has(dto, 'inUse')) v.InUse = flag(dto.inUse);
+    const cols = Object.keys(v);
+    if (stored) {
+      if (cols.length) {
+        await this.prisma.$executeRaw(Prisma.sql`
+          UPDATE "FI_BankAccountIA" SET ${Prisma.join(cols.map((c) => Prisma.sql`${Prisma.raw(`"${c}"`)} = ${v[c] as any}`))}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
+          WHERE "RecId" = ${stored.id}`);
+      }
+    } else {
+      if (!has(dto, 'inUse')) v.InUse = 1;
+      const all = Object.keys(v);
+      await this.prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "FI_BankAccountIA" ("BankAccountId", "TypeNo", ${Prisma.raw(all.map((c) => `"${c}"`).join(', '))}, "InsertedAt", "InsertedBy", "IsDeleted", "UUID")
+        VALUES (${accountId}, ${typeNo}, ${Prisma.join(all.map((c) => Prisma.sql`${v[c] as any}`))}, now(), ${userId}, 0, gen_random_uuid())`);
+    }
+    return this.integration(accountId);
   }
 
   // ── Totals (FI_BankAccountTotal, read-only) ─────────────────────────────────────────────
@@ -443,13 +525,95 @@ export class BankCardService {
       FROM "FI_BankAccountTotal" t LEFT JOIN "MD_Forex" fx ON fx."RecId" = t."ForexId"
       WHERE ${this.totalsWhere(this.accountIdsOf({ accountId }), q)}
       GROUP BY t."TotalType", t."ForexId", fx."ForexCode" ORDER BY t."TotalType", fx."ForexCode"`);
-    return sanitizeRawRow(rows);
+    const label = new Map(verifiedTypes(this.totalTypes).map((t) => [t.typeNo, t.label]));
+    return (sanitizeRawRow(rows) as any[]).map((r) => ({ ...r, typeLabel: label.get(Number(r.totalType)) ?? null }));
   }
 
-  /** Monthly: Debit / Credit / Balance per year + month, optionally for one TotalType / forex. */
+  // ── Monthly (posted General Ledger, through the Integration mapping) ──────────────────────
+  // The bank account's own monthly figures are the POSTED General Ledger movements of the GL account(s)
+  // its Integration tab maps it to (FI_BankAccountIA: live, In Use rows whose GL account is this company's
+  // and not deleted), computed by GlBalanceService.monthly — the same calculation as the Chart of Accounts
+  // Account Card › Monthly, so the two screens always agree. Type = the Integration Account Type
+  // (TypeNo — e.g. 1 CHS-Current Account); "all types" sums each DISTINCT mapped GL account once.
+  // Why not FI_BankAccountTotal: that legacy table was maintained only by the legacy ERP's database
+  // trigger (FI_BankReceiptItemInsert → EditBankAccountTotal); NexusCore has no such trigger and never
+  // writes it, so it stays empty while vouchers post to the mapped GL account. (Status and Forex Balance
+  // Breakdowns still read it — unchanged.)
+  // A GL account mapped by more than one bank account carries all of their postings: monthlyMeta lists
+  // those other bank accounts (sharedWith) so the screen can say so, never silently mixing them.
+  private async mappedGlAccounts(accountId: number, type: number | null) {
+    const cid = await this.cid();
+    return this.prisma.$queryRaw<{ typeNo: number; glAccountId: number; glAccountCode: string; glAccountName: string; sharedWith: string[] | null }[]>(Prisma.sql`
+      SELECT ia."TypeNo"::int as "typeNo", g."RecId"::int as "glAccountId", g."AccountCode"::text as "glAccountCode", g."AccountName"::text as "glAccountName",
+        (SELECT array_agg(DISTINCT oa."AccountCode"::text) FROM "FI_BankAccountIA" o JOIN "FI_BankAccount" oa ON oa."RecId" = o."BankAccountId" AND COALESCE(oa."IsDeleted", 0) = 0
+          WHERE o."GLAccountId" = ia."GLAccountId" AND o."BankAccountId" <> ia."BankAccountId" AND COALESCE(o."IsDeleted", 0) = 0 AND COALESCE(o."InUse", 0) = 1) as "sharedWith"
+      FROM "FI_BankAccountIA" ia
+      JOIN "GL_Account" g ON g."RecId" = ia."GLAccountId" AND g."CompanyId" = ${cid} AND COALESCE(g."IsDeleted", 0) = 0
+      WHERE ia."BankAccountId" = ${accountId} AND COALESCE(ia."IsDeleted", 0) = 0 AND COALESCE(ia."InUse", 0) = 1
+        ${type == null ? Prisma.empty : Prisma.sql`AND ia."TypeNo" = ${type}`}
+      ORDER BY ia."TypeNo", ia."RecId"`);
+  }
+
+  /** Monthly tab filters: years with posted lines on the mapped GL account(s), the mapped Account Types, the mapping itself. */
+  async monthlyMeta(accountId: number) {
+    await this.getAccount(accountId);
+    const mapped = await this.mappedGlAccounts(accountId, null);
+    const glIds = [...new Set(mapped.map((m) => m.glAccountId))];
+    const years = new Set<number>();
+    for (const glId of glIds) {
+      const r = await this.glBalances.monthly(glId, { year: new Date().getFullYear() });
+      for (const y of r.years) years.add(Number(y));
+    }
+    const label = new Map(verifiedTypes(this.iaTypes).map((t) => [t.typeNo, t.label]));
+    const types = [...new Set(mapped.map((m) => m.typeNo))].sort((a, b) => a - b);
+    return {
+      years: [...years].sort((a, b) => a - b), types, typeLabels: Object.fromEntries(types.map((t) => [t, label.get(t) ?? null])),
+      accounts: mapped.map((m) => ({ ...m, sharedWith: m.sharedWith ?? [] })),
+    };
+  }
+
+  /**
+   * Monthly: one year's POSTED Debit / Credit / Balance per calendar month (voucher date) of the mapped GL
+   * account(s), optionally one Account Type; months with no posted movement are omitted (as before).
+   * Balance = Debit − Credit of the month (the Account Card's rule). Exact decimal sums across GL accounts.
+   */
   async monthly(accountId: number, q: { year?: string; forexId?: string; type?: string } = {}) {
     await this.getAccount(accountId);
-    return this.periods({ accountId }, q, true);
+    const year = this.int(q.year, 'Year');
+    if (year == null) throw new BadRequestException('Year is required');
+    if (year < 1900 || year > 9999) throw new BadRequestException('Year must be a 4-digit year');
+    const type = this.int(q.type, 'Type');
+    const forexId = this.int(q.forexId, 'Forex');
+    const glIds = [...new Set((await this.mappedGlAccounts(accountId, type)).map((m) => m.glAccountId))];
+    // Decimal text → integer units of 1e-8 (the amount columns' scale), so sums stay exact.
+    const SCALE = 100_000_000n;
+    const units = (s: string) => {
+      const [i, f = ''] = String(s).replace(/^-/, '').split('.');
+      const v = BigInt(i || '0') * SCALE + BigInt((f + '00000000').slice(0, 8));
+      return String(s).startsWith('-') ? -v : v;
+    };
+    const text = (u: bigint) => {
+      const a = u < 0n ? -u : u;
+      return `${u < 0n ? '-' : ''}${a / SCALE}.${String(a % SCALE).padStart(8, '0')}`;
+    };
+    const byMonth = new Map<number, { debit: bigint; credit: bigint }>();
+    for (const glId of glIds) {
+      const r = await this.glBalances.monthly(glId, { year, forexId });
+      for (const m of r.rows as any[]) {
+        const t = byMonth.get(Number(m.month)) ?? { debit: 0n, credit: 0n };
+        t.debit += units(m.debit);
+        t.credit += units(m.credit);
+        byMonth.set(Number(m.month), t);
+      }
+    }
+    return [...byMonth.entries()]
+      .filter(([, t]) => t.debit !== 0n || t.credit !== 0n)
+      .sort(([a], [b]) => a - b)
+      .map(([month, t]) => ({
+        year: null, month, forexId: null, forexCode: null,
+        // Same JSON number contract as before (the grid formats them); computed exactly above.
+        debit: Number(text(t.debit)), credit: Number(text(t.credit)), balance: Number(text(t.debit - t.credit)),
+      }));
   }
 
   /** Forex Balance Breakdowns: per (year when yearBased) month and forex. */
@@ -481,7 +645,9 @@ export class BankCardService {
       SELECT array_agg(DISTINCT "TotalYear"::int) FILTER (WHERE "TotalYear" IS NOT NULL) as years,
         array_agg(DISTINCT "TotalType"::int) FILTER (WHERE "TotalType" IS NOT NULL) as types
       FROM "FI_BankAccountTotal" WHERE "BankAccountId" = ${accountId}`);
-    return { years: (rows[0]?.years ?? []).map(Number).sort(), types: (rows[0]?.types ?? []).map(Number).sort((x: number, y: number) => x - y) };
+    const label = new Map(verifiedTypes(this.totalTypes).map((t) => [t.typeNo, t.label]));
+    const types = (rows[0]?.types ?? []).map(Number).sort((x: number, y: number) => x - y);
+    return { years: (rows[0]?.years ?? []).map(Number).sort(), types, typeLabels: Object.fromEntries(types.map((t: number) => [t, label.get(t) ?? null])) };
   }
 
   /** Shared reference pickers with no generic Master Lookup key: main bank, district, town, street. */

@@ -19,6 +19,7 @@ import { GlReceiptAttachmentsService } from './gl-receipt-attachments.service';
 import { BankReceiptController } from './bank-receipt.controller';
 import { BankReceiptService } from './bank-receipt.service';
 import { BankReceiptAttachmentsService } from './bank-receipt-attachments.service';
+import { BankReceiptPostingService } from './bank-receipt-posting.service';
 import { CurrentAccountReceiptController } from './current-account-receipt.controller';
 import { CurrentAccountReceiptService } from './current-account-receipt.service';
 import { BankAccountCardController, BankCardController } from './bank-card.controller';
@@ -83,6 +84,8 @@ import { TrimPlanningService } from './trim-planning.service';
 import { CuttingCardController } from './cutting-card.controller';
 import { CuttingCardService } from './cutting-card.service';
 import { WorkOrderOrderFormService } from './work-order-order-form.service';
+import { WorkOrderSummaryService } from './work-order-summary.service';
+import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
 import { PackingListReportService } from './packing-list-report.service';
 import { YarnRequirementReportService } from './yarn-requirement-report.service';
@@ -190,6 +193,7 @@ import { AuditModule } from '../audit/audit.module';
     GlReceiptAttachmentsService,
     BankReceiptService,
     BankReceiptAttachmentsService,
+    BankReceiptPostingService,
     CurrentAccountReceiptService,
     BankCardService,
     AccountSatellitesService,
@@ -223,6 +227,8 @@ import { AuditModule } from '../audit/audit.module';
     FabricYarnRequirementsService,
     CuttingCardService,
     WorkOrderOrderFormService,
+    WorkOrderSummaryService,
+    WorkOrderHistoryService,
     InventoryReceiptGatePassService,
     PackingListReportService,
     YarnRequirementReportService,
@@ -254,6 +260,6 @@ import { AuditModule } from '../audit/audit.module';
   // and paging) instead of a second query of those tables.
   // WorkOrderOrderFormService / InventoryReceiptGatePassService build the Report Builder's Order Form
   // and Inward Gate Pass document sources (reports/work-order-order-form.report.ts, inward-gate-pass.report.ts).
-  exports: [LegacyMasterLookupService, PurchaseOrderService, FiReceiptService, InventoryReceiptService, WorkOrderOrderFormService, InventoryReceiptGatePassService, PackingListReportService, YarnRequirementReportService, DyeingFollowUpService, ProcessFollowUpService, OrderManufacturingService, LegacyCompanyContextService],
+  exports: [LegacyMasterLookupService, PurchaseOrderService, FiReceiptService, InventoryReceiptService, WorkOrderOrderFormService, WorkOrderSummaryService, InventoryReceiptGatePassService, PackingListReportService, YarnRequirementReportService, DyeingFollowUpService, ProcessFollowUpService, OrderManufacturingService, LegacyCompanyContextService],
 })
 export class LegacyErpModule {}

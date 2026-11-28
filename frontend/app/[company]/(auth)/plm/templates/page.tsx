@@ -1,448 +1,252 @@
 "use client";
 
-// PLM Template screen — redesigned to match the legacy ERP reference screenshot (dense "No" +
-// General header, grouped-by-Sample-Type Detail grid). Reuses the existing PlmTemplate backend
-// module end to end (plmApi.templates / plm-definitions.service.ts); the only change below the
-// data layer was extending PlmTemplate with the header FKs the reference needs and adding a real
-// PlmTemplateLine detail table — no new module, no duplicate CRUD. See schema.prisma's "PLM —
-// Templates" section and plm-definitions.service.ts's own "PLM Templates" section for the data
-// model this screen is bound to.
-import { useEffect, useMemo, useState } from "react";
+// PLM Templates — the list of the company's saved templates, laid out exactly like the Current Accounts list
+// (legacy-erp/current-accounts-list): icon + title + record-count badge, "Search by No or Name...", Refresh and
+// "+ Create New" on the right, then the shared WorklistTable + ListPager grid (sortable, resizable, horizontally
+// scrolling columns, rows per page, "Showing x–y of n").
+//
+// Data: GET plm/templates (plmApi.templates.list) — the server scopes it to the signed-in user's company and
+// branch (plm-definitions.service.ts listTemplates); nothing is hardcoded here. The API returns the whole
+// (small) list, so search / sort / paging run on it in the browser, through the same paging state and
+// footer the server-paged lists use.
+//
+// Opening a row or "+ Create New" opens the existing template form (/plm/templates/editor) in its own
+// workspace tab; the form tells this list to reload after every Save / Duplicate / Delete.
+import { cloneElement, isValidElement, useEffect, useMemo, useState } from "react";
+import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { Badge } from "@/components/ui/badge";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription, EmptyContent } from "@/components/ui/empty";
+import { RowContextMenu, RowActionsMenu, type RowAction } from "@/components/legacy-erp/row-actions";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { plmApi } from "@/lib/nexuscore-api";
-import { customerApi } from "@/lib/api";
-import { getCurrentUser } from "@/lib/auth";
+import { useServerPaging, type ServerPaging } from "@/hooks/legacy-erp/use-server-paging";
+import { ListPager } from "@/components/legacy-erp/list-pager";
+import { WorklistTable, type WorklistTableColumn } from "@/components/legacy-erp/worklist-table";
 import { toast } from "sonner";
-import { LookupField } from "@/components/legacy-erp/lookup-field";
-import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
-import { Plus, Trash2, Save, FilePlus2, Copy, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
+import { navigateOrOpenTab } from "@/lib/workspace/navigate";
+import { Search, RefreshCw, Plus, Pencil, Trash2, LayoutTemplate, SearchX, AlertTriangle } from "lucide-react";
+import { PLM_TEMPLATES_CHANGED_EVENT, notifyTemplatesChanged, templateEditorHref } from "./_lib/template-events";
 
-interface LineRow {
-  clientId: string;
-  __rowId: string | null;
-  previousOrderNo: string;
-  sampleTypeId: string;
-  activityTypeId: string;
-  mandatory: boolean;
-  selectSampleType: boolean;
-  duration: string;
-  resourceEmployeeId: string;
-  quantity: string;
-  explanation: string;
-  specialCode: string;
-  inUse: boolean;
-}
+type SortKey = "code" | "name" | "description";
+type Template = { id: string; code?: string | null; name?: string | null; description?: string | null };
 
-const uid = () => Math.random().toString(36).slice(2, 10);
-const emptyLine = (): LineRow => ({
-  clientId: uid(), __rowId: null, previousOrderNo: "", sampleTypeId: "", activityTypeId: "",
-  mandatory: false, selectSampleType: false, duration: "", resourceEmployeeId: "",
-  quantity: "", explanation: "", specialCode: "", inUse: true,
-});
+const text = (v: unknown) => String(v ?? "").toLowerCase();
 
-const emptyHeader = {
-  id: "", code: "", name: "", description: "", isActive: true,
-  departmentId: "", customerId: "", styleCardId: "", styleGroup: "", brand: "", styleDepartmentId: "", styleSpecialCode: "",
-};
+export default function PlmTemplatesListPage() {
+  const router = useRouter();
+  const [all, setAll] = useState<Template[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Template | null>(null);
+  const paging = useServerPaging({ defaultSortBy: "code", defaultSortDir: "asc" });
 
-function HField({ label, children, wide }: { label: string; children: React.ReactNode; wide?: boolean }) {
-  return (
-    <div className={cn("space-y-0.5", wide && "col-span-2")}>
-      <Label className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</Label>
-      {children}
-    </div>
-  );
-}
+  // A failed request is an error state (with Retry) — never shown as an empty list.
+  const load = async () => {
+    setStatus("loading");
+    setError("");
+    try {
+      const r: any = await plmApi.templates.list({});
+      setAll(Array.isArray(r) ? r : r?.data || []);
+      setStatus("ready");
+    } catch (e: any) {
+      setAll([]);
+      setError(e?.message || "Request failed");
+      setStatus("error");
+    }
+  };
 
-const inCls = "h-7 text-[13px]";
-const CELL = "border-r border-b border-border px-1.5 py-0.5 text-[12px]";
-const HEAD = "sticky top-0 z-10 border-r border-b border-border px-1.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground bg-muted whitespace-nowrap";
-
-export default function PlmTemplateScreen() {
-  const [header, setHeader] = useState<any>(emptyHeader);
-  const [customerLabel, setCustomerLabel] = useState("");
-  const [styleLabel, setStyleLabel] = useState("");
-  const [lines, setLines] = useState<LineRow[]>(() => [emptyLine()]);
-  const [saving, setSaving] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [confirmDeleteRow, setConfirmDeleteRow] = useState<string | null>(null);
-  const [noLookupOpen, setNoLookupOpen] = useState(false);
-
-  const [departments, setDepartments] = useState<any[]>([]);
-  const [sampleTypes, setSampleTypes] = useState<any[]>([]);
-  const [activityTypes, setActivityTypes] = useState<any[]>([]);
-  const [employees, setEmployees] = useState<any[]>([]);
-
+  useEffect(() => { void load(); }, []);
+  // The template form (another tab) saved / duplicated / deleted a template → show it now.
   useEffect(() => {
-    (async () => {
-      try {
-        const [deps, st, at, emp] = await Promise.all([
-          plmApi.departments.list(), plmApi.sampleTypes.list(), plmApi.activityTypes.list(), plmApi.employees.list(),
-        ]);
-        setDepartments(Array.isArray(deps) ? deps : (deps as any)?.data || []);
-        setSampleTypes(Array.isArray(st) ? st : (st as any)?.data || []);
-        setActivityTypes(Array.isArray(at) ? at : (at as any)?.data || []);
-        setEmployees(Array.isArray(emp) ? emp : (emp as any)?.data || []);
-      } catch (e: any) {
-        toast.error(e.message || "Failed to load lookups");
-      }
-    })();
+    const onChanged = () => { void load(); };
+    window.addEventListener(PLM_TEMPLATES_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(PLM_TEMPLATES_CHANGED_EVENT, onChanged);
   }, []);
 
-  const sampleTypeById = useMemo(() => new Map(sampleTypes.map((s) => [s.id, s])), [sampleTypes]);
-  const activityTypeById = useMemo(() => new Map(activityTypes.map((a) => [a.id, a])), [activityTypes]);
-  const employeeById = useMemo(() => new Map(employees.map((e) => [e.id, e])), [employees]);
+  const term = search.trim().toLowerCase();
+  const matching = useMemo(() => {
+    const list = term ? all.filter((t) => text(t.code).includes(term) || text(t.name).includes(term)) : all;
+    const key = (paging.sortBy as SortKey) || "code";
+    const dir = paging.sortDir === "desc" ? -1 : 1;
+    return [...list].sort((a, b) => dir * text(a[key]).localeCompare(text(b[key]), undefined, { numeric: true }));
+  }, [all, term, paging.sortBy, paging.sortDir]);
 
-  const hydrateFromRecord = (t: any) => {
-    setHeader({
-      id: t.id, code: t.code || "", name: t.name || "", description: t.description || "", isActive: t.isActive ?? true,
-      departmentId: t.departmentId || "", customerId: t.customerId || "", styleCardId: t.styleCardId || "",
-      styleGroup: t.styleGroup || "", brand: t.brand || "", styleDepartmentId: t.styleDepartmentId || "", styleSpecialCode: t.styleSpecialCode || "",
+  // The shared pager, fed from the list in hand (same footer and page sizes as Current Accounts).
+  const pageCount = Math.max(1, Math.ceil(matching.length / paging.pageSize));
+  const page = Math.min(paging.page, pageCount);
+  const pager: ServerPaging = { ...paging, page, total: matching.length, pageCount };
+  const rows = matching.slice((page - 1) * paging.pageSize, page * paging.pageSize);
+
+  const onSearchChange = (v: string) => { setSearch(v); paging.firstPage(); };
+  const refresh = () => { setSearch(""); paging.firstPage(); void load(); };
+
+  const createNew = () => navigateOrOpenTab(router, templateEditorHref());
+  const open = (row: Template) => navigateOrOpenTab(router, templateEditorHref(row.id));
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      await plmApi.templates.delete(deleteTarget.id);
+      toast.success("Template deleted");
+      setDeleteTarget(null);
+      notifyTemplatesChanged();
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to delete");
+    }
+  };
+
+  const columns: WorklistTableColumn<Template>[] = useMemo(() => [
+    {
+      key: "code", label: "No", sortable: true, defaultWidth: 200,
+      render: (row) => row.code
+        ? <span className="rounded-md bg-muted/60 px-2 py-1 font-mono text-xs">{row.code}</span>
+        : <span className="text-xs text-muted-foreground">(no code)</span>,
+    },
+    { key: "name", label: "Name", sortable: true, defaultWidth: 320, render: (row) => <span className="font-medium">{row.name}</span> },
+    { key: "description", label: "Description", sortable: true, defaultWidth: 480, render: (row) => row.description || <span className="text-muted-foreground">—</span> },
+  ], []);
+
+  const getRowActions = (row: Template): RowAction[] => [
+    { key: "open", label: "Open", icon: Pencil, onSelect: () => open(row) },
+    { key: "delete", label: "Delete", icon: Trash2, onSelect: () => setDeleteTarget(row), destructive: true, separatorBefore: true },
+  ];
+
+  const wrapRow = (row: Template, el: React.ReactNode) => {
+    if (!isValidElement(el)) return el;
+    const index = rows.indexOf(row);
+    const withNav = cloneElement(el as React.ReactElement<any>, {
+      tabIndex: 0,
+      "data-template-id": row.id,
+      onFocus: () => setSelectedRowKey(row.id),
+      onKeyDown: (e: React.KeyboardEvent) => {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const next = rows[index + (e.key === "ArrowDown" ? 1 : -1)];
+          if (next) setSelectedRowKey(next.id);
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          open(row);
+        }
+      },
+      className: cn((el as React.ReactElement<any>).props.className, "cursor-pointer", selectedRowKey === row.id && "bg-selected hover:bg-selected-hover"),
     });
-    setCustomerLabel(t.customer?.name || "");
-    setStyleLabel(t.styleCard ? `${t.styleCard.styleNumber} — ${t.styleCard.title}` : "");
-    const ls = Array.isArray(t.lines) ? t.lines : [];
-    setLines(ls.length ? ls.map((l: any) => ({
-      clientId: uid(), __rowId: l.id,
-      previousOrderNo: l.previousOrderNo || "", sampleTypeId: l.sampleTypeId || "", activityTypeId: l.activityTypeId || "",
-      mandatory: !!l.mandatory, selectSampleType: !!l.selectSampleType,
-      duration: l.duration != null ? String(l.duration) : "", resourceEmployeeId: l.resourceEmployeeId || "",
-      quantity: l.quantity != null ? String(l.quantity) : "", explanation: l.explanation || "", specialCode: l.specialCode || "", inUse: l.inUse ?? true,
-    })) : [emptyLine()]);
+    return <RowContextMenu key={row.id} actions={getRowActions(row)}>{withNav}</RowContextMenu>;
   };
 
-  const openTemplate = async (id: string) => {
-    setLoading(true);
-    try {
-      const t = await plmApi.templates.get(id);
-      hydrateFromRecord(t);
-    } catch (e: any) {
-      toast.error(e.message || "Failed to load template");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const startNew = () => {
-    setHeader(emptyHeader);
-    setCustomerLabel("");
-    setStyleLabel("");
-    setLines([emptyLine()]);
-  };
-
-  const set = (patch: any) => setHeader((h: any) => ({ ...h, ...patch }));
-
-  const addRow = () => setLines((prev) => [...prev, emptyLine()]);
-  const removeRow = (clientId: string) => setLines((prev) => prev.filter((r) => r.clientId !== clientId));
-  // Copy Line: the line's values as a new line (fresh clientId, no saved row id); save() rewrites the list.
-  const copyRow = (clientId: string) => setLines((prev) => { const i = prev.findIndex((r) => r.clientId === clientId); return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null }); });
-  const updateRow = (clientId: string, patch: Partial<LineRow>) =>
-    setLines((prev) => prev.map((r) => (r.clientId === clientId ? { ...r, ...patch } : r)));
-
-  const isBlank = (r: LineRow) => !r.sampleTypeId && !r.activityTypeId && !r.previousOrderNo && !r.explanation;
-
-  const save = async () => {
-    if (!header.code.trim()) return toast.error("No (Template Code) is required");
-    if (!header.name.trim()) return toast.error("Name required");
-    setSaving(true);
-    try {
-      const user = getCurrentUser();
-      const payload = {
-        code: header.code.trim(),
-        name: header.name.trim(),
-        description: header.description || null,
-        isActive: header.isActive,
-        departmentId: header.departmentId || null,
-        customerId: header.customerId || null,
-        styleCardId: header.styleCardId || null,
-        styleGroup: header.styleGroup || null,
-        brand: header.brand || null,
-        styleDepartmentId: header.styleDepartmentId || null,
-        styleSpecialCode: header.styleSpecialCode || null,
-        // Required-but-unused-by-this-screen legacy fields on the generic template registry —
-        // defaulted rather than dropped, so the column's NOT NULL constraint stays satisfied.
-        type: "style-card",
-        structure: {},
-        branchId: user?.branchId,
-      };
-      let id = header.id;
-      if (id) {
-        await plmApi.templates.update(id, payload);
-      } else {
-        const created: any = await plmApi.templates.create(payload);
-        id = created.id;
-      }
-      const realLines = lines.filter((r) => !isBlank(r));
-      const linesPayload = realLines.map((r, i) => ({
-        sequence: i,
-        previousOrderNo: r.previousOrderNo || null,
-        sampleTypeId: r.sampleTypeId || null,
-        activityTypeId: r.activityTypeId || null,
-        mandatory: r.mandatory,
-        selectSampleType: r.selectSampleType,
-        duration: r.duration === "" ? null : Number(r.duration),
-        resourceEmployeeId: r.resourceEmployeeId || null,
-        quantity: r.quantity === "" ? null : Number(r.quantity),
-        explanation: r.explanation || null,
-        specialCode: r.specialCode || null,
-        inUse: r.inUse,
-      }));
-      await plmApi.templates.upsertLines(id, linesPayload);
-      toast.success("Saved");
-      await openTemplate(id);
-    } catch (e: any) {
-      toast.error(e.message || "Failed to save");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const duplicate = async () => {
-    if (!header.id) return;
-    try {
-      const copy: any = await plmApi.templates.duplicate(header.id);
-      toast.success("Duplicated");
-      await openTemplate(copy.id);
-    } catch (e: any) {
-      toast.error(e.message || "Failed to duplicate");
-    }
-  };
-
-  const remove = async () => {
-    if (!header.id) return;
-    try {
-      await plmApi.templates.delete(header.id);
-      toast.success("Deleted");
-      startNew();
-    } catch (e: any) {
-      toast.error(e.message || "Failed to delete");
-    }
-  };
-
-  // Visual grouping by Sample Type — consecutive rows sharing the same sampleTypeId only show
-  // the Sample Type / Sample Type Explanation values on the group's first row, matching the
-  // reference screenshot. Reuses the existing per-line sampleTypeId, no separate group entity.
-  const groupStarts = useMemo(() => {
-    const starts = new Set<string>();
-    let lastType: string | null = null;
-    for (const r of lines) {
-      if (r.sampleTypeId && r.sampleTypeId !== lastType) { starts.add(r.clientId); lastType = r.sampleTypeId; }
-      else if (!r.sampleTypeId) lastType = null;
-    }
-    return starts;
-  }, [lines]);
+  const emptyState = status === "error" ? (
+    <Empty data-list-state="error">
+      <EmptyHeader>
+        <EmptyMedia variant="icon"><AlertTriangle className="text-destructive" /></EmptyMedia>
+        <EmptyTitle>Couldn&apos;t load saved templates</EmptyTitle>
+        <EmptyDescription role="alert">{error}</EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="h-3.5 w-3.5 mr-2" />Retry</Button>
+      </EmptyContent>
+    </Empty>
+  ) : term && all.length ? (
+    <Empty data-list-state="no-match">
+      <EmptyHeader>
+        <EmptyMedia variant="icon"><SearchX /></EmptyMedia>
+        <EmptyTitle>No template matches &quot;{search.trim()}&quot;</EmptyTitle>
+        <EmptyDescription>Search looks at the template No and Name.</EmptyDescription>
+      </EmptyHeader>
+    </Empty>
+  ) : (
+    <Empty data-list-state="empty">
+      <EmptyHeader>
+        <EmptyMedia variant="icon"><LayoutTemplate /></EmptyMedia>
+        <EmptyTitle>No templates saved yet</EmptyTitle>
+        <EmptyDescription>Click &quot;Create New&quot; to add your first PLM Template.</EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <Button size="sm" onClick={createNew}><Plus className="h-3.5 w-3.5 mr-2" />Create New</Button>
+      </EmptyContent>
+    </Empty>
+  );
 
   return (
-    <div className="flex h-[calc(100vh-56px)] flex-col overflow-hidden bg-background text-sm">
-      {/* No / top bar */}
-      <div className="flex items-center gap-3 border-b bg-card px-3 py-2">
-        <div className="w-72 space-y-0.5">
-          <Label className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">No</Label>
-          <InputGroup className="h-7 cursor-text">
-            <InputGroupInput
-              value={header.code}
-              onChange={(e) => set({ code: e.target.value })}
-              placeholder="e.g. TAO NEW Merchandising"
-              className="text-[13px]"
-            />
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton size="icon-xs" aria-label="Find template" onClick={() => setNoLookupOpen(true)}>
-                <Search className="h-3.5 w-3.5" />
-              </InputGroupButton>
-            </InputGroupAddon>
-          </InputGroup>
-          <LookupDialog
-            open={noLookupOpen}
-            onOpenChange={setNoLookupOpen}
-            title="PLM Template"
-            fetchOptions={(t) => plmApi.templates.list({}).then((r: any) => (Array.isArray(r) ? r : r?.data || []).filter((x: any) =>
-              !t || x.code?.toLowerCase().includes(t.toLowerCase()) || x.name?.toLowerCase().includes(t.toLowerCase())))}
-            getLabel={(o: any) => `${o.code || "(no code)"} — ${o.name}`}
-            getValue={(o: any) => o.id}
-            onSelect={(o: any) => openTemplate(o.id)}
-          />
-        </div>
-        <div className="flex-1" />
-        <Button variant="outline" size="sm" onClick={startNew}><FilePlus2 className="h-3.5 w-3.5 mr-1.5" />New</Button>
-        <Button variant="outline" size="sm" onClick={duplicate} disabled={!header.id}><Copy className="h-3.5 w-3.5 mr-1.5" />Duplicate</Button>
-        <Button variant="outline" size="sm" className="text-destructive" onClick={remove} disabled={!header.id}><Trash2 className="h-3.5 w-3.5 mr-1.5" />Delete</Button>
-        <Button size="sm" onClick={save} disabled={saving || loading}><Save className="h-3.5 w-3.5 mr-1.5" />{saving ? "Saving..." : "Save"}</Button>
-      </div>
-
-      {/* General */}
-      <div className="border-b bg-card px-3 py-2">
-        <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">General</p>
-        <div className="grid grid-cols-6 gap-x-3 gap-y-1.5">
-          <HField label="Explanation" wide>
-            <Input className={inCls} value={header.name} onChange={(e) => set({ name: e.target.value })} placeholder="Template name" />
-          </HField>
-          <HField label="Department">
-            <Select value={header.departmentId || "none"} onValueChange={(v) => set({ departmentId: v === "none" ? "" : v })}>
-              <SelectTrigger className={inCls}><SelectValue placeholder="—" /></SelectTrigger>
-              <SelectContent><SelectItem value="none">—</SelectItem>{departments.map((d) => <SelectItem key={d.id} value={d.id}>{d.code} — {d.name}</SelectItem>)}</SelectContent>
-            </Select>
-          </HField>
-          <HField label="Customer">
-            <LookupField
-              label="" displayValue={customerLabel}
-              fetchOptions={(t) => customerApi.getCustomers({ search: t }).then((r: any) => (Array.isArray(r) ? r : r?.data || []))}
-              getLabel={(o: any) => o.name} getValue={(o: any) => o.id}
-              onSelect={(o: any) => { set({ customerId: String(o.id) }); setCustomerLabel(o.name); }}
-            />
-          </HField>
-          <HField label="Style">
-            <LookupField
-              label="" displayValue={styleLabel}
-              fetchOptions={(t) => plmApi.styleCards.list({ search: t }).then((r: any) => r?.data || [])}
-              getLabel={(o: any) => `${o.styleNumber} — ${o.title}`} getValue={(o: any) => o.id}
-              onSelect={(o: any) => { set({ styleCardId: String(o.id) }); setStyleLabel(`${o.styleNumber} — ${o.title}`); }}
-            />
-          </HField>
-          <HField label="Style Group">
-            <Input className={inCls} value={header.styleGroup} onChange={(e) => set({ styleGroup: e.target.value })} />
-          </HField>
-          <HField label="Brand">
-            <Input className={inCls} value={header.brand} onChange={(e) => set({ brand: e.target.value })} />
-          </HField>
-          <HField label="Style Department">
-            <Select value={header.styleDepartmentId || "none"} onValueChange={(v) => set({ styleDepartmentId: v === "none" ? "" : v })}>
-              <SelectTrigger className={inCls}><SelectValue placeholder="—" /></SelectTrigger>
-              <SelectContent><SelectItem value="none">—</SelectItem>{departments.map((d) => <SelectItem key={d.id} value={d.id}>{d.code} — {d.name}</SelectItem>)}</SelectContent>
-            </Select>
-          </HField>
-          <HField label="Style Special Code">
-            <Input className={inCls} value={header.styleSpecialCode} onChange={(e) => set({ styleSpecialCode: e.target.value })} />
-          </HField>
-          <div className="flex items-end gap-1.5 pb-0.5">
-            <Switch checked={header.isActive} onCheckedChange={(v) => set({ isActive: v })} />
-            <Label className="text-[11px]">In Use</Label>
+    <div className="mx-auto max-w-[1600px] space-y-5 p-6 lg:p-8" data-plm-templates-list data-list-status={status}>
+      <div className="flex flex-col gap-4 border-b pb-6 lg:flex-row lg:items-end lg:justify-between">
+        <div className="flex items-center gap-4">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary/15 to-primary/5 ring-1 ring-primary/10">
+            <LayoutTemplate className="h-5 w-5 text-primary" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold leading-tight tracking-tight">PLM Templates</h1>
+            <div className="mt-0.5 flex items-center gap-2">
+              <p className="text-xs text-muted-foreground">Sample development templates and their Detail activities</p>
+              {status === "ready" && (
+                <Badge variant="secondary" className="h-5 text-[11px] font-normal" data-template-count={all.length}>
+                  {all.length.toLocaleString()} {all.length === 1 ? "template" : "templates"}
+                </Badge>
+              )}
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Detail */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5">
-          <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Detail</span>
-          <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={addRow}><Plus className="h-3 w-3 mr-1" />Add Row</Button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-auto">
-          <table className="w-max min-w-full border-collapse text-left">
-            <thead>
-              <tr>
-                <th className={cn(HEAD, "w-14 text-right")}>Item</th>
-                <th className={cn(HEAD, "w-24")}>Prev Order No</th>
-                <th className={cn(HEAD, "w-16")}>Sample Type</th>
-                <th className={cn(HEAD, "w-40")}>Sample Type Explanation</th>
-                <th className={cn(HEAD, "w-28")}>Process</th>
-                <th className={cn(HEAD, "w-56")}>Activity Explanation</th>
-                <th className={cn(HEAD, "w-16 text-center")}>Mandatory</th>
-                <th className={cn(HEAD, "w-16 text-center")}>Select Sample Type</th>
-                <th className={cn(HEAD, "w-16 text-right")}>Duration</th>
-                <th className={cn(HEAD, "w-20")}>Resource</th>
-                <th className={cn(HEAD, "w-44")}>Resource Explanation</th>
-                <th className={cn(HEAD, "w-20 text-right")}>Quantity</th>
-                <th className={cn(HEAD, "w-32")}>Explanation</th>
-                <th className={cn(HEAD, "w-24")}>Special Code</th>
-                <th className={cn(HEAD, "w-14 text-center")}>In Use</th>
-                <th className={cn(HEAD, "w-14")} />
-              </tr>
-            </thead>
-            <tbody>
-              {lines.map((r, idx) => {
-                const showGroup = groupStarts.has(r.clientId);
-                const sampleType = sampleTypeById.get(r.sampleTypeId);
-                const activityType = activityTypeById.get(r.activityTypeId);
-                const resourceEmp = employeeById.get(r.resourceEmployeeId);
-                return (
-                  <tr key={r.clientId} className={cn("group hover:bg-primary/5", showGroup && "bg-muted/20")}>
-                    <td className={cn(CELL, "text-right tabular-nums text-muted-foreground")}>{idx + 1}</td>
-                    <td className={CELL}>
-                      <Input className={cn(inCls, "border-0 shadow-none px-1")} value={r.previousOrderNo} onChange={(e) => updateRow(r.clientId, { previousOrderNo: e.target.value })} />
-                    </td>
-                    <td className={CELL}>
-                      <Select value={r.sampleTypeId || "none"} onValueChange={(v) => updateRow(r.clientId, { sampleTypeId: v === "none" ? "" : v })}>
-                        <SelectTrigger className={cn(inCls, "border-0 shadow-none px-1", !showGroup && "text-transparent")}><SelectValue placeholder="—" /></SelectTrigger>
-                        <SelectContent><SelectItem value="none">—</SelectItem>{sampleTypes.map((s) => <SelectItem key={s.id} value={s.id}>{s.code}</SelectItem>)}</SelectContent>
-                      </Select>
-                    </td>
-                    <td className={cn(CELL, "truncate text-muted-foreground")}>{showGroup ? (sampleType?.name || sampleType?.description || "") : ""}</td>
-                    <td className={cn(CELL, "truncate text-muted-foreground")} title={activityType?.process ? `${activityType.process.code}-${activityType.process.name}` : ""}>
-                      {activityType?.process ? `${activityType.process.code}-${activityType.process.name}` : "—"}
-                    </td>
-                    <td className={CELL}>
-                      <Select value={r.activityTypeId || "none"} onValueChange={(v) => updateRow(r.clientId, { activityTypeId: v === "none" ? "" : v })}>
-                        <SelectTrigger className={cn(inCls, "border-0 shadow-none px-1")}><SelectValue placeholder="Select activity..." /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">—</SelectItem>
-                          {activityTypes.map((a) => <SelectItem key={a.id} value={a.id}>{a.code}-{a.explanation || a.name}</SelectItem>)}
-                        </SelectContent>
-                      </Select>
-                    </td>
-                    <td className={cn(CELL, "text-center")}>
-                      <Switch className="scale-75" checked={r.mandatory} onCheckedChange={(v) => updateRow(r.clientId, { mandatory: v })} />
-                    </td>
-                    <td className={cn(CELL, "text-center")}>
-                      <Switch className="scale-75" checked={r.selectSampleType} onCheckedChange={(v) => updateRow(r.clientId, { selectSampleType: v })} />
-                    </td>
-                    <td className={CELL}>
-                      <Input type="number" className={cn(inCls, "border-0 shadow-none px-1 text-right tabular-nums")} value={r.duration} onChange={(e) => updateRow(r.clientId, { duration: e.target.value })} />
-                    </td>
-                    <td className={CELL}>
-                      <Select value={r.resourceEmployeeId || "none"} onValueChange={(v) => updateRow(r.clientId, { resourceEmployeeId: v === "none" ? "" : v })}>
-                        <SelectTrigger className={cn(inCls, "border-0 shadow-none px-1")}><SelectValue placeholder="—" /></SelectTrigger>
-                        <SelectContent><SelectItem value="none">—</SelectItem>{employees.map((e) => <SelectItem key={e.id} value={e.id}>{e.employeeNumber}</SelectItem>)}</SelectContent>
-                      </Select>
-                    </td>
-                    <td className={cn(CELL, "truncate text-muted-foreground")}>{resourceEmp?.name || ""}</td>
-                    <td className={CELL}>
-                      <Input type="number" className={cn(inCls, "border-0 shadow-none px-1 text-right tabular-nums")} value={r.quantity} onChange={(e) => updateRow(r.clientId, { quantity: e.target.value })} />
-                    </td>
-                    <td className={CELL}>
-                      <Input className={cn(inCls, "border-0 shadow-none px-1")} value={r.explanation} onChange={(e) => updateRow(r.clientId, { explanation: e.target.value })} />
-                    </td>
-                    <td className={CELL}>
-                      <Input className={cn(inCls, "border-0 shadow-none px-1")} value={r.specialCode} onChange={(e) => updateRow(r.clientId, { specialCode: e.target.value })} />
-                    </td>
-                    <td className={cn(CELL, "text-center")}>
-                      <Switch className="scale-75" checked={r.inUse} onCheckedChange={(v) => updateRow(r.clientId, { inUse: v })} />
-                    </td>
-                    <td className={cn(CELL, "px-0.5")}>
-                      <div className="flex items-center">
-                        <CopyLineButton className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" iconClassName="h-3 w-3" onCopy={() => copyRow(r.clientId)} />
-                        <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Delete" aria-label="Delete line" onClick={() => setConfirmDeleteRow(r.clientId)}>
-                          <Trash2 className="h-3 w-3 text-destructive" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="flex flex-wrap items-center gap-2">
+          <InputGroup className="h-9 w-72 shrink-0">
+            <InputGroupAddon>
+              <Search className="h-3.5 w-3.5 text-muted-foreground" />
+            </InputGroupAddon>
+            <InputGroupInput
+              placeholder="Search by No or Name..."
+              aria-label="Search templates"
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              className="text-sm"
+            />
+          </InputGroup>
+          <Button variant="outline" size="sm" onClick={refresh} title="Refresh" aria-label="Refresh">
+            <RefreshCw className="h-3.5 w-3.5" />
+          </Button>
+          <div className="hidden h-6 w-px bg-border sm:block" />
+          <Button size="sm" onClick={createNew}>
+            <Plus className="h-3.5 w-3.5 mr-2" />Create New
+          </Button>
         </div>
       </div>
 
-      <AlertDialog open={!!confirmDeleteRow} onOpenChange={(o) => !o && setConfirmDeleteRow(null)}>
+      <div className="overflow-hidden rounded-xl border shadow-sm">
+        <WorklistTable
+          columns={columns}
+          rows={rows}
+          storageKey="plmTemplatesList"
+          getRowKey={(row) => row.id}
+          loading={status === "loading"}
+          sortKey={paging.sortBy}
+          sortDir={paging.sortDir}
+          onSort={(key) => paging.toggleSort(key)}
+          onRowClick={(row) => open(row)}
+          wrapRow={wrapRow}
+          renderRowActions={(row) => (
+            <span onClick={(e) => e.stopPropagation()}>
+              <RowActionsMenu actions={getRowActions(row)} className="opacity-60 group-hover:opacity-100 transition-opacity" />
+            </span>
+          )}
+          emptyState={emptyState}
+        />
+        <ListPager paging={pager} loading={status === "loading"} />
+      </div>
+
+      <AlertDialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete line</AlertDialogTitle>
-            <AlertDialogDescription>Remove this detail row? This takes effect when you Save.</AlertDialogDescription>
+            <AlertDialogTitle>Delete PLM Template</AlertDialogTitle>
+            <AlertDialogDescription>Delete template {deleteTarget?.code || deleteTarget?.name} and its Detail rows?</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>No</AlertDialogCancel>
-            <AlertDialogAction className="bg-destructive hover:bg-destructive/90" onClick={() => { if (confirmDeleteRow) removeRow(confirmDeleteRow); setConfirmDeleteRow(null); }}>Yes</AlertDialogAction>
+            <AlertDialogAction className="bg-destructive hover:bg-destructive/90" onClick={confirmDelete}>Yes</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

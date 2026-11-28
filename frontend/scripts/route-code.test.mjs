@@ -49,8 +49,9 @@ describe("the screens use it", () => {
   const bom = read("../app/[company]/(auth)/plm/style-cards/[id]/_components/bom-tab.tsx");
   it("Work Order: create-from-Style, Select Style, Refresh and reopening an existing Work Order all use the effective code", () => {
     assert.ok(!/routeCode:\s*card\.bomRouteCode/.test(wo), "no Route Code taken from the free-text field alone");
-    assert.equal((wo.match(/effectiveRouteCode\(card\)/g) ?? []).length, 3, "auto-select, Select Style, Refresh");
+    assert.equal((wo.match(/effectiveRouteCode\(card\)/g) ?? []).length, 4, "auto-select, Select Style, Refresh, each later Style row's own link on load");
     assert.match(wo, /routeCode: effectiveRouteCode\(linkedStyleCard\) \|\| r\.routeCode/, "existing Work Order load");
+    assert.match(wo, /routeCode: effectiveRouteCode\(card\) \|\| r\.routeCode/, "a later Style row's own Style Card on load");
   });
   it("Style Card: the Route picker applies the rule and the blank Route Code shows the Route's code", () => {
     assert.match(bom, /bomRouteCode: routeCodeAfterRouteChange\(h\.bomRouteCode,/);

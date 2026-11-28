@@ -4,7 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { accountingSchemaReady, assertAccountingSchema } from './accounting-schema';
 
-// Supplier / customer subledger — FI_PartyLedgerEntry (staged migration 20261114000000).
+// Supplier / customer subledger — FI_PartyLedgerEntry (migration 20261116000000_accounting_subledger).
 //
 // WHY A DEDICATED TABLE (not the legacy FI_ReceiptItem): FI_ReceiptItem is also the editable line
 // table of the Financial Receipt screen, so it holds DRAFT party lines that never reached the GL,
@@ -26,7 +26,8 @@ import { accountingSchemaReady, assertAccountingSchema } from './accounting-sche
 //  - Every query is limited to the caller's legacy company.
 
 export type PartyRole = 'supplier' | 'customer';
-export type PartySourceType = 'invoice' | 'invoice-reversal' | 'financial-receipt' | 'financial-receipt-reversal' | 'gl-voucher' | 'gl-voucher-reversal';
+export type PartySourceType = 'invoice' | 'invoice-reversal' | 'financial-receipt' | 'financial-receipt-reversal' | 'gl-voucher' | 'gl-voucher-reversal'
+  | 'bank-receipt' | 'bank-receipt-reversal'; // the last two need staged migration 20261117000000_bank_receipt_party_ledger_source
 
 export interface PartyEntryInput {
   companyId: number;

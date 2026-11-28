@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { validateUpload } from '../../common/security/file-safety';
+import { isAiFileMime } from '../../common/security/ai-file-marker';
 
 // Coarse category only — used to build a display-ish "type" in the upload response (the
 // PLM attachment record itself stores the browser's own File.type, not this), and to keep
@@ -34,9 +35,15 @@ export class UploadService {
     };
   }
 
-  async content(id: string) {
+  async content(id: string, requesterId?: string) {
     const row = await this.prisma.uploadedFile.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('File not found');
+    // AI Chat documents (ai-file-marker.ts) are private to the user who uploaded them; anyone else
+    // gets the same 404 as a missing file, so their existence is not revealed. Every other stored
+    // file keeps its existing behaviour (any authenticated user holding the link).
+    if (isAiFileMime(row.mimeType) && (!requesterId || row.createdBy !== requesterId)) {
+      throw new NotFoundException('File not found');
+    }
     return { fileName: row.fileName, mimeType: row.mimeType, buffer: row.data as Buffer };
   }
 }

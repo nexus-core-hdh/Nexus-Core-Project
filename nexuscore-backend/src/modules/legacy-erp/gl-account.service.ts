@@ -18,20 +18,23 @@ import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 // can only be deactivated (InUse = 0); its saved references keep resolving.
 // Deliberately NOT here:
 //  - Hierarchy: GL_Account has no parent column.
-//  - AccountType/CDType meanings: undocumented in the schema/code, stored as given.
+//  - AccountType/CDType meanings: stored as given (numbers); the screen labels only the verified ones.
+//  - Monthly / Forex Balance Breakdowns read GlBalanceService (posted vouchers), not the legacy
+//    GL_AccountTotal, which nothing writes (empty here and in the legacy export).
 const TABLE = 'GL_Account';
 
 const ROW_SELECT = Prisma.raw(`
   "RecId" as id, "AccountCode" as "accountCode", "AccountName" as "accountName",
   "Explanation" as "explanation", "AccountType" as "accountType", "CDType" as "cdType",
   "SpecialCode" as "specialCode", "AccessCode" as "accessCode",
-  (COALESCE("InUse", 0) = 1) as "inUse"
+  (COALESCE("InUse", 0) = 1) as "inUse", "ForexId" as "forexId",
+  (SELECT fx."ForexCode" FROM "MD_Forex" fx WHERE fx."RecId" = "GL_Account"."ForexId") as "forexCode"
 `);
 
 // DTO field -> GL_Account column. accountCode/accountName are handled separately (required, trimmed).
 const OPTIONAL_COLUMNS: Array<[keyof CreateGlAccountDto, string]> = [
   ['explanation', 'Explanation'], ['accountType', 'AccountType'], ['cdType', 'CDType'],
-  ['specialCode', 'SpecialCode'], ['accessCode', 'AccessCode'], ['inUse', 'InUse'],
+  ['specialCode', 'SpecialCode'], ['accessCode', 'AccessCode'], ['inUse', 'InUse'], ['forexId', 'ForexId'],
 ];
 
 @Injectable()
@@ -102,10 +105,38 @@ export class GlAccountService {
     return v;
   }
 
+  // MD_Forex is a shared (company-less) master; a deleted currency cannot be chosen.
+  private async assertForex(forexId: number | null | undefined) {
+    if (forexId == null) return;
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT 1 FROM "MD_Forex" WHERE "RecId" = ${forexId} AND COALESCE("IsDeleted", 0) = 0`);
+    if (!rows.length) throw new BadRequestException('Forex not found');
+  }
+
+  /**
+   * Account Card › Monthly: posted debit / credit per calendar month of `year` (GlBalanceService —
+   * the one GL balance calculation; read-only, nothing is written).
+   */
+  async monthly(id: number, q: { year?: string; forexId?: string }) {
+    await this.get(id); // company isolation
+    const year = Number(q.year);
+    if (!Number.isInteger(year) || year < 1900 || year > 9999) throw new BadRequestException('Year must be a 4-digit year');
+    const forexId = q.forexId == null || q.forexId === '' ? null : Number(q.forexId);
+    if (forexId != null && !(Number.isInteger(forexId) && forexId > 0)) throw new BadRequestException('Forex must be a whole number');
+    return this.glBalances.monthly(id, { year, forexId });
+  }
+
+  /** Account Card › Forex Balance Breakdowns: posted totals per (year,) month and line forex. */
+  async forexBreakdown(id: number, q: { yearBased?: string }) {
+    await this.get(id);
+    return this.glBalances.forexBreakdown(id, { yearBased: q.yearBased === '1' || q.yearBased === 'true' });
+  }
+
   async create(dto: CreateGlAccountDto, userId: number) {
     const code = this.required(dto.accountCode, 'Account Code');
     const name = this.required(dto.accountName, 'Account Name');
     await this.assertCodeFree(code);
+    await this.assertForex(dto.forexId);
     const toDb = await this.toDb();
     const ctx = await currentLegacyCompany(this.prisma);
     const optional = OPTIONAL_COLUMNS.filter(([k, col]) => toDb(col, dto[k]) !== undefined && k !== 'inUse');
@@ -133,6 +164,7 @@ export class GlAccountService {
       sets.push(Prisma.sql`"AccountCode" = ${code}`);
     }
     if (dto.accountName !== undefined) sets.push(Prisma.sql`"AccountName" = ${this.required(dto.accountName, 'Account Name')}`);
+    await this.assertForex(dto.forexId);
     for (const [k, col] of OPTIONAL_COLUMNS) {
       const v = toDb(col, dto[k]);
       if (v === undefined) continue;

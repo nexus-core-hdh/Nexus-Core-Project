@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { BankCardService } from '../../src/modules/legacy-erp/bank-card.service';
+import { GlBalanceService } from '../../src/modules/legacy-erp/gl-balance.service';
 import { BankAccountCardController, BankCardController } from '../../src/modules/legacy-erp/bank-card.controller';
 import { resolveRequiredPermissions } from '../../src/common/decorators/permissions.decorator';
 import { LegacyCompanyContext } from '../../src/modules/legacy-erp/legacy-company-context.service';
@@ -119,32 +120,176 @@ describe('Bank Account Card', () => {
     await assert.rejects(as(B, () => svc.updateAccount(a.id, { accountName: 'x' }, 7)), /not found/);
   });
 
-  test('Integration, Status, Monthly and Forex Balance Breakdowns read the legacy rows (read-only)', async () => {
+  test('Status and Forex Balance Breakdowns: totals from FI_BankAccountTotal, filters and calculations', async () => {
+    const b = await newBank(A);
+    const a = await newAccount(A, b.id);
+    const usd = await one(Prisma.sql`INSERT INTO "MD_Forex" ("ForexCode", "ForexName", "InUse", "IsDeleted", "UUID") VALUES (${uniq('U')}, 'US Dollar', 1, 0, gen_random_uuid()) RETURNING "RecId"::int as id`);
+    const ins = (y: number, m: number, type: number, d: number, c: number, fx = forex) => prisma.$executeRaw(Prisma.sql`
+      INSERT INTO "FI_BankAccountTotal" ("BankAccountId", "TotalYear", "TotalMonth", "ForexId", "TotalType", "Debit", "Credit", "UUID")
+      VALUES (${a.id}, ${y}, ${m}, ${fx}, ${type}, ${d}, ${c}, gen_random_uuid())`);
+    await ins(2026, 3, 1, 1000, 1000);
+    await ins(2026, 4, 1, 100, 0);
+    await ins(2026, 4, 1, 20, 5, usd);
+    await ins(2025, 3, 2, 50, 0);
+    // Status: per type + forex, all years by default; year and forex filters.
+    const st = await as(A, () => svc.status(a.id, {}));
+    assert.deepEqual(st.map((r: any) => [r.totalType, r.forexId, r.debit, r.credit, r.typeLabel]).sort(),
+      [[1, forex, 1100, 1000, null], [1, usd, 20, 5, null], [2, forex, 50, 0, null]].sort());
+    assert.deepEqual((await as(A, () => svc.status(a.id, { year: '2026' }))).map((r: any) => r.totalType), [1, 1]);
+    assert.deepEqual((await as(A, () => svc.status(a.id, { forexId: String(usd) }))).map((r: any) => [r.totalType, r.debit]), [[1, 20]]);
+    // Monthly no longer reads FI_BankAccountTotal (see the Monthly test below): these legacy rows add nothing.
+    assert.deepEqual(await as(A, () => svc.monthly(a.id, { year: '2026' })), []);
+    await assert.rejects(as(A, () => svc.monthly(a.id, {})), /Year is required/);
+    // Forex Balance Breakdowns (account and bank).
+    const fbYears = await as(A, () => svc.forexBreakdown({ accountId: a.id }, { yearBased: '1' }));
+    assert.deepEqual(fbYears.map((r: any) => [r.year, r.month]), [[2025, 3], [2026, 3], [2026, 4], [2026, 4]]);
+    const bankFb = await as(A, () => svc.forexBreakdown({ bankId: b.id }, {}));
+    assert.equal(bankFb.reduce((t: number, r: any) => t + r.debit, 0), 1170);
+    assert.deepEqual(await as(A, () => svc.totalsMeta(a.id)), { years: [2025, 2026], types: [1, 2], typeLabels: { 1: null, 2: null } });
+    await assert.rejects(as(B, () => svc.status(a.id, {})), /not found/);
+    await assert.rejects(as(B, () => svc.monthly(a.id, { year: '2026' })), /not found/);
+    // With confirmed TotalType labels (bank-account-types.config.ts), Status names the types.
+    const labelled = new BankCardService(prisma);
+    labelled.totalTypes = [{ typeNo: 1, label: 'Label one' }];
+    assert.equal((await as(A, () => labelled.status(a.id, { forexId: String(usd) })))[0].typeLabel, 'Label one');
+  });
+
+  test('Monthly = posted General Ledger of the Integration-mapped GL account(s) — the Account Card\'s own calculation', async () => {
+    const glAccount = (cid: number, name: string) => one(Prisma.sql`
+      INSERT INTO "GL_Account" ("CompanyId", "AccountCode", "AccountName", "InUse", "IsDeleted") VALUES (${cid}, ${uniq('GL-')}, ${name}, 1, 0) RETURNING "RecId"::int as id`);
+    const ia = (accountId: number, typeNo: number, glAccountId: number, inUse = 1, deleted = 0) => prisma.$executeRaw(Prisma.sql`
+      INSERT INTO "FI_BankAccountIA" ("BankAccountId", "TypeNo", "GLAccountId", "InUse", "InsertedAt", "InsertedBy", "IsDeleted", "UUID")
+      VALUES (${accountId}, ${typeNo}, ${glAccountId}, ${inUse}, now(), 7, ${deleted}, gen_random_uuid())`);
+    /** A GL voucher of company `cid` with [account, debit, credit] lines; locked = posted when balanced. */
+    const voucher = async (cid: number, date: string, lines: Array<[number, string, string]>, locked = 1) => {
+      const h = await one(Prisma.sql`
+        INSERT INTO "GL_Receipt" ("CompanyId", "WorkplaceId", "ReceiptType", "ReceiptNo", "ReceiptDate", "IsLocked", "IsDeleted")
+        VALUES (${cid}, 1, 1, ${uniq('V')}, ${date}::timestamp, ${locked}, 0) RETURNING "RecId"::int as id`);
+      let n = 0;
+      for (const [acc, d, c] of lines) {
+        await prisma.$executeRaw(Prisma.sql`
+          INSERT INTO "GL_ReceiptItem" ("GLReceiptId", "ReceiptType", "ReceiptDate", "ItemOrderNo", "AccountId", "Debit", "Credit", "IsDeleted")
+          VALUES (${h}, 1, ${date}::timestamp, ${++n}, ${acc}, ${d}::numeric, ${c}::numeric, 0)`);
+      }
+    };
+    const b = await newBank(A);
+    const a = await newAccount(A, b.id); // the bank account under test
+    const other = await newAccount(A, b.id); // another bank account with its own GL account
+    const sharer = await newAccount(A, b.id); // a bank account mapped to the SAME GL account as `a`
+    const glBank = await glAccount(1, 'Meezan current Account'); // type 1 (CHS-Current Account)
+    const glType7 = await glAccount(1, 'Clearing cheques'); // type 7
+    const glNotInUse = await glAccount(1, 'Not in use mapping');
+    const glDeleted = await glAccount(1, 'Deleted mapping');
+    const glOtherBank = await glAccount(1, 'Other bank');
+    const glContra = await glAccount(1, 'Supplier');
+    const glB = await glAccount(B.legacyCompanyId, 'Company B account');
+    await ia(a.id, 1, glBank);
+    await ia(a.id, 7, glType7);
+    await ia(a.id, 9, glNotInUse, 0);
+    await ia(a.id, 10, glDeleted, 1, 1);
+    await ia(a.id, 11, glB); // another company's GL account: never used
+    await ia(other.id, 1, glOtherBank);
+    await ia(sharer.id, 1, glBank);
+    // Posted, balanced vouchers (company A = legacy 1).
+    await voucher(1, '2026-11-18', [[glContra, '15096', '0'], [glBank, '0', '15096']]); // the Bank Payment: Cr bank 15,096
+    await voucher(1, '2026-03-05', [[glBank, '1000.10', '0'], [glContra, '0', '1000.10']]);
+    await voucher(1, '2026-03-20', [[glType7, '0.20', '0'], [glContra, '0', '0.20']]); // 1000.10 + 0.20 = 1000.30 exactly
+    await voucher(1, '2025-11-10', [[glBank, '50', '0'], [glContra, '0', '50']]); // another year
+    await voucher(1, '2026-11-02', [[glNotInUse, '7', '0'], [glDeleted, '0', '7']]); // only unmapped / deleted mappings
+    await voucher(1, '2026-11-03', [[glOtherBank, '333', '0'], [glContra, '0', '333']]); // the other bank account
+    // Never counted: a draft (not locked) and a locked but unbalanced voucher.
+    await voucher(1, '2026-11-01', [[glBank, '999', '0'], [glContra, '0', '999']], 0);
+    await voucher(1, '2026-11-04', [[glBank, '888', '0'], [glContra, '0', '1']]);
+    await voucher(B.legacyCompanyId, '2026-11-05', [[glB, '444', '0'], [glB, '0', '444']]);
+
+    const rows = (r: any[]) => r.map((x) => [x.month, x.debit, x.credit, x.balance]);
+    // All types: each DISTINCT mapped GL account once; months with movements only; balance = debit − credit.
+    assert.deepEqual(rows(await as(A, () => svc.monthly(a.id, { year: '2026' }))), [[3, 1000.3, 0, 1000.3], [11, 0, 15096, -15096]]);
+    // Type = Integration Account Type.
+    assert.deepEqual(rows(await as(A, () => svc.monthly(a.id, { year: '2026', type: '1' }))), [[3, 1000.1, 0, 1000.1], [11, 0, 15096, -15096]]);
+    assert.deepEqual(rows(await as(A, () => svc.monthly(a.id, { year: '2026', type: '7' }))), [[3, 0.2, 0, 0.2]]);
+    assert.deepEqual(await as(A, () => svc.monthly(a.id, { year: '2026', type: '9' })), [], 'a mapping that is not In Use shows nothing');
+    assert.deepEqual(rows(await as(A, () => svc.monthly(a.id, { year: '2025' }))), [[11, 50, 0, 50]]);
+    // The other bank account sees only its own GL account.
+    assert.deepEqual(rows(await as(A, () => svc.monthly(other.id, { year: '2026' }))), [[11, 333, 0, 333]]);
+    // Identical to the Chart of Accounts Account Card › Monthly for the mapped GL account.
+    const card = await as(A, () => new GlBalanceService(prisma).monthly(glBank, { year: 2026 }));
+    assert.deepEqual(card.rows.filter((m: any) => Number(m.debit) || Number(m.credit)).map((m: any) => [m.month, Number(m.debit), Number(m.credit), Number(m.balance)]),
+      rows(await as(A, () => svc.monthly(a.id, { year: '2026', type: '1' }))));
+    // Filter metadata: years with posted lines, mapped In Use types, the GL accounts and who else shares one.
+    const meta: any = await as(A, () => svc.monthlyMeta(a.id));
+    assert.deepEqual([meta.years, meta.types], [[2025, 2026], [1, 7]]);
+    assert.equal(meta.typeLabels[1], 'CHS-Current Account');
+    assert.deepEqual(meta.accounts.map((x: any) => [x.typeNo, x.glAccountId, x.sharedWith]), [[1, glBank, [sharer.accountCode]], [7, glType7, []]]);
+    // Company isolation.
+    await assert.rejects(as(B, () => svc.monthly(a.id, { year: '2026' })), /not found/);
+    await assert.rejects(as(B, () => svc.monthlyMeta(a.id)), /not found/);
+    await assert.rejects(as(A, () => svc.monthly(a.id, { year: '26' })), /4-digit year/);
+  });
+
+  test('Integration (shipped config): all 13 legacy labels in order; only CHS (TypeNo 1) editable and savable; unknown stored TypeNo kept, unlabelled and editable', async () => {
     const b = await newBank(A);
     const a = await newAccount(A, b.id);
     const gl = await one(Prisma.sql`INSERT INTO "GL_Account" ("CompanyId", "AccountCode", "AccountName", "InUse", "IsDeleted") VALUES (1, ${uniq('02-02-')}, 'Soneri Bank GL', 1, 0) RETURNING "RecId" as id`);
-    await prisma.$executeRaw(Prisma.sql`INSERT INTO "FI_BankAccountIA" ("BankAccountId", "TypeNo", "GLAccountId", "InUse", "IsDeleted", "UUID") VALUES (${a.id}, 1, ${gl}, 1, 0, gen_random_uuid())`);
-    const ins = (y: number, m: number, type: number, d: number, c: number) => prisma.$executeRaw(Prisma.sql`
-      INSERT INTO "FI_BankAccountTotal" ("BankAccountId", "TotalYear", "TotalMonth", "ForexId", "TotalType", "Debit", "Credit", "UUID")
-      VALUES (${a.id}, ${y}, ${m}, ${forex}, ${type}, ${d}, ${c}, gen_random_uuid())`);
-    await ins(2026, 3, 1, 1000, 1000);
-    await ins(2026, 4, 1, 100, 0);
-    await ins(2025, 3, 2, 50, 0);
+    const fresh = await as(A, () => svc.integration(a.id));
+    assert.equal(fresh.typesConfirmed, false);
+    // All 13 labels, exact legacy order, unique keys.
+    assert.deepEqual(fresh.rows.map((r: any) => r.typeLabel), ['CHS-Current Account', 'THS-Collection Bonds', 'TMS-Guarantee Bonds', 'TMC-Guarantee Cheques', 'SKK-Bonds Response Credit',
+      'CKK-Cheque Response Credit', 'TKS-Clearing Cheques', 'CEK-Settled Cheques', 'Credit Card Account', 'Exchange Profit', 'Exchange Loss',
+      'Bank Credits Account', 'Long Term Bank Credits Account']);
+    assert.equal(new Set(fresh.rows.map((r: any) => r.key)).size, 13);
+    // Only CHS carries a (verified) number and is editable; the 12 others are locked placeholders with NO id.
+    assert.deepEqual(fresh.rows[0], { ...fresh.rows[0], id: null, typeNo: 1, editable: true, inUse: true });
+    assert.ok(fresh.rows.slice(1).every((r: any) => r.typeNo === null && r.id === null && r.editable === false && r.glAccountId === null));
+    assert.deepEqual(fresh.unconfirmedLabels, ['CHS-Current Account', 'THS-Collection Bonds', 'TMS-Guarantee Bonds', 'TMC-Guarantee Cheques', 'SKK-Bonds Response Credit',
+      'CKK-Cheque Response Credit', 'TKS-Clearing Cheques', 'CEK-Settled Cheques', 'Credit Card Account', 'Exchange Profit', 'Exchange Loss',
+      'Bank Credits Account', 'Long Term Bank Credits Account'].slice(1));
+    // Reading never writes anything.
+    assert.equal((await prisma.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int n FROM "FI_BankAccountIA" WHERE "BankAccountId" = ${a.id}`))[0].n, 0);
+    // CHS saves under the verified TypeNo 1 (inserted), exactly like the legacy rows.
+    const saved = await as(A, () => svc.updateIntegration(a.id, 1, { glAccountId: gl }, 7));
+    assert.deepEqual([saved.rows[0].typeNo, saved.rows[0].glAccountName, typeof saved.rows[0].id], [1, 'Soneri Bank GL', 'number']);
+    assert.deepEqual(await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "TypeNo"::int t, "GLAccountId" g, "InUse" u FROM "FI_BankAccountIA" WHERE "BankAccountId" = ${a.id}`), [{ t: 1, g: gl, u: 1 }]);
+    // No unverified number can be saved (any of the numbers the 12 locked types might have).
+    for (const guess of [0, 2, 3, 8, 13, 255]) {
+      await assert.rejects(as(A, () => svc.updateIntegration(a.id, guess, { glAccountId: gl }, 7)), /not a confirmed bank account integration type/, String(guess));
+    }
+    assert.deepEqual(await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "TypeNo"::int t FROM "FI_BankAccountIA" WHERE "BankAccountId" = ${a.id}`), [{ t: 1 }], 'nothing written for a guessed number');
+    // A stored row of an unverified type is listed as "Type N" and stays editable.
+    await prisma.$executeRaw(Prisma.sql`INSERT INTO "FI_BankAccountIA" ("BankAccountId", "TypeNo", "GLAccountId", "InUse", "IsDeleted", "UUID") VALUES (${a.id}, 7, ${gl}, 1, 0, gen_random_uuid())`);
     const ia = await as(A, () => svc.integration(a.id));
-    assert.deepEqual(ia.map((r: any) => [r.typeNo, r.glAccountName, r.inUse]), [[1, 'Soneri Bank GL', true]]);
-    const st = await as(A, () => svc.status(a.id, {}));
-    assert.deepEqual(st.map((r: any) => [r.totalType, r.debit, r.credit]), [[1, 1100, 1000], [2, 50, 0]]);
-    assert.deepEqual((await as(A, () => svc.status(a.id, { year: '2026' }))).map((r: any) => r.totalType), [1]);
-    const mo = await as(A, () => svc.monthly(a.id, { type: '1' }));
-    assert.deepEqual(mo.map((r: any) => [r.year, r.month, r.balance]), [[2026, 3, 0], [2026, 4, 100]]);
-    const fb = await as(A, () => svc.forexBreakdown({ accountId: a.id }, { type: '1' }));
-    assert.deepEqual(fb.map((r: any) => [r.year, r.month, r.debit, r.credit]), [[null, 3, 1000, 1000], [null, 4, 100, 0]]);
-    const fbYears = await as(A, () => svc.forexBreakdown({ accountId: a.id }, { yearBased: '1' }));
-    assert.deepEqual(fbYears.map((r: any) => [r.year, r.month]), [[2025, 3], [2026, 3], [2026, 4]]);
-    const bankFb = await as(A, () => svc.forexBreakdown({ bankId: b.id }, {}));
-    assert.equal(bankFb.reduce((s: number, r: any) => s + r.debit, 0), 1150);
-    assert.deepEqual(await as(A, () => svc.totalsMeta(a.id)), { years: [2025, 2026], types: [1, 2] });
-    await assert.rejects(as(B, () => svc.status(a.id, {})), /not found/);
+    assert.equal(ia.rows.length, 14, '13 legacy rows + the unknown stored one');
+    assert.deepEqual([ia.rows[0].typeNo, ia.rows[0].typeLabel, ia.rows[0].glAccountName], [1, 'CHS-Current Account', 'Soneri Bank GL']);
+    const unknown = ia.rows[13];
+    assert.deepEqual([unknown.typeNo, unknown.typeLabel, unknown.glAccountName, unknown.editable], [7, null, 'Soneri Bank GL', true], 'kept, not given a label');
+    const after = await as(A, () => svc.updateIntegration(a.id, 7, { inUse: false, glAccountId: null }, 7));
+    assert.deepEqual([after.rows[0].glAccountId, after.rows[13].typeNo, after.rows[13].glAccountId, after.rows[13].inUse], [gl, 7, null, false]);
+    assert.deepEqual(await prisma.$queryRaw<any[]>(Prisma.sql`SELECT "TypeNo"::int t FROM "FI_BankAccountIA" WHERE "BankAccountId" = ${a.id} ORDER BY 1`), [{ t: 1 }, { t: 7 }], 'stored number unchanged');
+  });
+
+  test('Integration: with confirmed types — one row per type in order, saving inserts then updates, references validated', async () => {
+    const b = await newBank(A);
+    const a = await newAccount(A, b.id);
+    const cfg = new BankCardService(prisma);
+    cfg.iaTypes = [{ typeNo: 10, label: 'First type' }, { typeNo: 11, label: 'Second type' }];
+    const gl = await one(Prisma.sql`INSERT INTO "GL_Account" ("CompanyId", "AccountCode", "AccountName", "InUse", "IsDeleted") VALUES (1, ${uniq('02-02-')}, 'Bank GL', 1, 0) RETURNING "RecId" as id`);
+    const glOff = await one(Prisma.sql`INSERT INTO "GL_Account" ("CompanyId", "AccountCode", "AccountName", "InUse", "IsDeleted") VALUES (1, ${uniq('09-')}, 'Closed', 0, 0) RETURNING "RecId" as id`);
+    const glB = await one(Prisma.sql`INSERT INTO "GL_Account" ("CompanyId", "AccountCode", "AccountName", "InUse", "IsDeleted") VALUES (${B.legacyCompanyId}, ${uniq('02-')}, 'Other company', 1, 0) RETURNING "RecId" as id`);
+    const cc = await one(Prisma.sql`INSERT INTO "FI_CostCenter" ("CompanyId", "CostCenterCode", "CostCenterName", "InUse", "IsDeleted") VALUES (1, ${uniq('CC')}, 'Main', 1, 0) RETURNING "RecId" as id`);
+    let ia = await as(A, () => cfg.integration(a.id));
+    assert.equal(ia.typesConfirmed, true);
+    assert.deepEqual(ia.unconfirmedLabels, []);
+    assert.deepEqual(ia.rows.map((r: any) => [r.id, r.typeNo, r.typeLabel, r.glAccountId, r.inUse]), [[null, 10, 'First type', null, true], [null, 11, 'Second type', null, true]]);
+    ia = await as(A, () => cfg.updateIntegration(a.id, 10, { glAccountId: gl, costCenterId: cc }, 7));
+    const first = ia.rows[0];
+    assert.deepEqual([first.typeNo, first.glAccountName, first.costCenterName, first.inUse, typeof first.id], [10, 'Bank GL', 'Main', true, 'number']);
+    ia = await as(A, () => cfg.updateIntegration(a.id, 10, { inUse: false }, 7));
+    assert.deepEqual([ia.rows[0].id, ia.rows[0].inUse, ia.rows[0].glAccountName], [first.id, false, 'Bank GL'], 'second save updates the same row');
+    assert.equal((await prisma.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int n FROM "FI_BankAccountIA" WHERE "BankAccountId" = ${a.id}`))[0].n, 1);
+    await assert.rejects(as(A, () => cfg.updateIntegration(a.id, 11, { glAccountId: glOff }, 7)), /inactive/);
+    await assert.rejects(as(A, () => cfg.updateIntegration(a.id, 11, { glAccountId: glB }, 7)), /Account not found/);
+    await assert.rejects(as(A, () => cfg.updateIntegration(a.id, 12, { glAccountId: gl }, 7)), /not a confirmed/);
+    await assert.rejects(as(B, () => cfg.updateIntegration(a.id, 11, { glAccountId: gl }, 7)), /not found/);
   });
 
   test('delete is refused while referenced; otherwise soft delete', async () => {
@@ -163,6 +308,9 @@ describe('Bank Account Card', () => {
     assert.ok((await svc.refs('main-bank', 'Soneri')).some((r: any) => r.id === metaBank));
     await assert.rejects(svc.refs('nope'), /Unknown lookup/);
     const reflector = new Reflector();
+    const ia = (BankAccountCardController.prototype as any).updateIntegration;
+    assert.deepEqual(resolveRequiredPermissions(<T>(k: string) => reflector.getAllAndOverride<T>(k, [ia, BankAccountCardController]), 'PUT'),
+      { kind: 'permissions', permissions: [{ module: 'master-data', action: 'update' }], source: 'module' });
     for (const ctrl of [BankCardController, BankAccountCardController]) {
       const proto = ctrl.prototype as any;
       const resolve = (m: string, http: string) => resolveRequiredPermissions(<T>(k: string) => reflector.getAllAndOverride<T>(k, [proto[m], ctrl]), http);

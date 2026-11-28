@@ -188,6 +188,8 @@ export const plmApi = {
   templates: {
     list: (q?: any) => api.get(plm('/templates', q)), create: (d: any) => api.post(plm('/templates'), d), get: (id: string) => api.get(plm(`/templates/${id}`)), update: (id: string, d: any) => api.put(plm(`/templates/${id}`), d), delete: (id: string) => api.delete(plm(`/templates/${id}`)), duplicate: (id: string) => api.post(plm(`/templates/${id}/duplicate`)),
     upsertLines: (id: string, lines: any[]) => api.put(plm(`/templates/${id}/lines`), lines), deleteLine: (id: string, lineId: string) => api.delete(plm(`/templates/${id}/lines/${lineId}`)),
+    // Whether this database can keep a Process on a detail line (staged migration on the backend).
+    lineProcessStatus: (): Promise<{ available: boolean }> => api.get(plm(`/templates/line-process-status`)),
   },
   costingSheets: {
     list: (q?: any) => api.get(plm('/costing-sheets', q)),
@@ -685,12 +687,15 @@ export const legacyErpApi = {
       return api.get(withPaging(`/legacy-erp/work-orders${q ? `?${q}` : ""}`, paging));
     },
     get: (id: number) => api.get(`/legacy-erp/work-orders/${id}`),
+    // Order History — every saved receipt / order line of this Work Order (read only, company scoped).
+    history: (id: number) => api.get(`/legacy-erp/work-orders/${id}/history`),
     previewNextCode: () => api.get(`/legacy-erp/work-orders/next-code`),
     create: (d: any) => api.post('/legacy-erp/work-orders', d),
     update: (id: number, d: any) => api.put(`/legacy-erp/work-orders/${id}`, d),
     remove: (id: number) => api.delete(`/legacy-erp/work-orders/${id}`),
     listItems: (id: number) => api.get(`/legacy-erp/work-orders/${id}/items`),
     upsertItems: (id: number, lines: any[]) => api.put(`/legacy-erp/work-orders/${id}/items`, lines),
+    styleRowLinks: () => api.get(`/legacy-erp/work-orders/style-row-links`),
     listItemVariants: (itemId: number) => api.get(`/legacy-erp/work-orders/items/${itemId}/variants`),
     upsertItemVariants: (itemId: number, lines: any[]) => api.put(`/legacy-erp/work-orders/items/${itemId}/variants`, lines),
     listTab: (id: number, tab: string) => api.get(`/legacy-erp/work-orders/${id}/${tab}`),
@@ -703,6 +708,11 @@ export const legacyErpApi = {
     // Nothing is written; the lines are persisted by the Work Order's Save (BomTab → upsertBom).
     previewBomTransferFromStyleCard: (id: number, styleCardId: string, lineType?: "fabric" | "trim" | "ornament" | "process") =>
       api.get(`/legacy-erp/work-orders/${id}/bom/style-card-transfer?styleCardId=${encodeURIComponent(styleCardId)}${lineType ? `&lineType=${lineType}` : ""}`),
+    // Read only — per BOM type: { initialized (own MA_Recipe header), lines (saved count) }.
+    bomStatus: (id: number) => api.get(`/legacy-erp/work-orders/${id}/bom-status`),
+    // Read only — every (material, Material Color) of this BOM type ever saved with a Production Color.
+    bomMappingHistory: (id: number, lineType: "fabric" | "trim" | "ornament" | "process") =>
+      api.get(`/legacy-erp/work-orders/${id}/bom/${lineType}/mapping-history`),
     // Cutting Card / Cutting Entry — one per (Work Order, Production Color, Fabric); see
     // cutting-card.service.ts. get() is also the get-or-create call (idempotent, safe to call on
     // every screen open — it never creates a duplicate card for the same Work Order + Color + Fabric).
@@ -877,6 +887,8 @@ export const legacyErpApi = {
     submitForApproval: (id: number) => api.post(`/legacy-erp/purchase-orders/${id}/submit-for-approval`, {}),
     approve: (id: number, remarks?: string) => api.post(`/legacy-erp/purchase-orders/${id}/approve`, { remarks }),
     reject: (id: number, remarks: string) => api.post(`/legacy-erp/purchase-orders/${id}/reject`, { remarks }),
+    // Approved -> Draft (reopens editing; the next Save resubmits) — approval:approve permission.
+    unapprove: (id: number) => api.post(`/legacy-erp/purchase-orders/${id}/unapprove`, {}),
   },
   // Order Screen Replication — same shape as `purchaseOrders` above (drop-in for
   // PurchaseOrderLineGrid's `api` prop), hitting order-type.controller.ts's generic
@@ -1193,6 +1205,11 @@ export const legacyErpApi = {
     create: (d: Record<string, any>) => api.post(`/legacy-erp/gl-accounts`, d),
     update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/gl-accounts/${id}`, d),
     delete: (id: number) => api.delete(`/legacy-erp/gl-accounts/${id}`),
+    // Account Card tabs (read-only, posted vouchers only — gl-balance.service.ts).
+    monthly: (id: number, q: { year: number; forexId?: number | null }) =>
+      api.get(`/legacy-erp/gl-accounts/${id}/monthly?year=${q.year}${q.forexId ? `&forexId=${q.forexId}` : ''}`),
+    forexBreakdown: (id: number, q: { yearBased?: boolean } = {}) =>
+      api.get(`/legacy-erp/gl-accounts/${id}/forex-breakdown${q.yearBased ? '?yearBased=1' : ''}`),
   },
   // VAT accounts (gl-vat-account.service.ts → GL_VatAccountSetting): the company's Input / Output VAT
   // GL account that invoice JVs post VAT to. { inputVatAccountId, inputVatAccountCode/Name, output… }.
@@ -1257,6 +1274,14 @@ export const legacyErpApi = {
     createItem: (id: number, d: Record<string, any>) => api.post(`/legacy-erp/bank-receipts/${id}/items`, d),
     updateItem: (id: number, itemId: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-receipts/${id}/items/${itemId}`, d),
     removeItem: (id: number, itemId: number) => api.delete(`/legacy-erp/bank-receipts/${id}/items/${itemId}`),
+    // Approval (shared ApprovalService) and General Ledger posting (type 4 Bank Payment only).
+    approve: (id: number, remarks?: string) => api.post(`/legacy-erp/bank-receipts/${id}/approve`, { remarks }),
+    unapprove: (id: number) => api.post(`/legacy-erp/bank-receipts/${id}/unapprove`, {}),
+    submitForApproval: (id: number) => api.post(`/legacy-erp/bank-receipts/${id}/submit-for-approval`, {}),
+    approvalStatus: (id: number) => api.get(`/legacy-erp/bank-receipts/${id}/approval-status`),
+    postingPreview: (id: number) => api.get(`/legacy-erp/bank-receipts/${id}/posting-preview`),
+    post: (id: number) => api.post(`/legacy-erp/bank-receipts/${id}/post`, {}),
+    reverse: (id: number) => api.post(`/legacy-erp/bank-receipts/${id}/reverse`, {}),
     listAttachments: (id: number, kind: "document" | "picture") => api.get(`/legacy-erp/bank-receipts/${id}/attachments?kind=${kind}`),
     uploadAttachment: (id: number, d: { kind: "document" | "picture"; fileName: string; dataUrl: string }) => api.post(`/legacy-erp/bank-receipts/${id}/attachments`, d),
     removeAttachment: (id: number, attId: number) => api.delete(`/legacy-erp/bank-receipts/${id}/attachments/${attId}`),
@@ -1320,11 +1345,18 @@ export const legacyErpApi = {
     create: (d: Record<string, any>) => api.post('/legacy-erp/bank-account-cards', d),
     update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/bank-account-cards/${id}`, d),
     delete: (id: number) => api.delete(`/legacy-erp/bank-account-cards/${id}`),
+    /** { typesConfirmed, rows } — one row per confirmed account type plus any stored ones. */
     integration: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}/integration`),
+    /** Sets one account type's GL account / cost center / In Use (inserted on first save). */
+    updateIntegration: (id: number, typeNo: number, d: { glAccountId?: number | null; costCenterId?: number | null; inUse?: boolean }) =>
+      api.put(`/legacy-erp/bank-account-cards/${id}/integration/${typeNo}`, d),
     totalsMeta: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}/totals-meta`),
+    // Monthly tab: years / Account Types / GL accounts of the Integration mapping (posted GL, as the Account Card).
+    monthlyMeta: (id: number) => api.get(`/legacy-erp/bank-account-cards/${id}/monthly-meta`),
     status: (id: number, q: { year?: number | null; forexId?: number | null } = {}) =>
       api.get(`/legacy-erp/bank-account-cards/${id}/status?${new URLSearchParams({ ...(q.year ? { year: String(q.year) } : {}), ...(q.forexId ? { forexId: String(q.forexId) } : {}) })}`),
-    monthly: (id: number, q: { year?: number | null; type?: number | null } = {}) =>
+    /** One year (required) per month and forex. */
+    monthly: (id: number, q: { year: number; type?: number | null }) =>
       api.get(`/legacy-erp/bank-account-cards/${id}/monthly?${new URLSearchParams({ ...(q.year ? { year: String(q.year) } : {}), ...(q.type ? { type: String(q.type) } : {}) })}`),
     forexBreakdown: (id: number, q: { type?: number | null; yearBased?: boolean } = {}) =>
       api.get(`/legacy-erp/bank-account-cards/${id}/forex-breakdown?${new URLSearchParams({ ...(q.type ? { type: String(q.type) } : {}), ...(q.yearBased ? { yearBased: '1' } : {}) })}`),
@@ -1540,8 +1572,27 @@ export interface OrderKpisResponse {
   spark: Record<keyof OrderKpiCounts, number[]>;
 }
 
+// Total Purchases card (dashboard.service.ts purchaseKpi): NET = booked purchase invoices − booked
+// purchase return invoices in the range. Amounts are exact decimal strings in the base currency (PKR).
+export interface PurchaseKpiResponse {
+  from: string; to: string; previousFrom: string; previousTo: string;
+  total: string; purchasesTotal: string; returnsTotal: string;
+  count: number; returnCount: number;
+  previousTotal: string; previousCount: number;
+  spark: string[];
+}
+
+// Inventory Value card (dashboard.service.ts inventoryValue): the current stock value. Items with stock
+// but no priced receipt are counted in unpricedItems and NOT included in value.
+export interface InventoryValueResponse {
+  value: string; valuedItems: number; unpricedItems: number; negativeStockItems: number; asOf: string;
+}
+
 export const dashboardApi = {
   recentActivity: (take = 8) => api.get<RecentActivityItem[]>(`/dashboard/recent-activity?take=${take}`),
+  purchaseKpi: (from: Date, to: Date) =>
+    api.get<PurchaseKpiResponse>(`/dashboard/purchase-kpi?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`),
+  inventoryValue: () => api.get<InventoryValueResponse>("/dashboard/inventory-value"),
   // from/to are exact instants: the caller's local start of the first day / end of the last day.
   orderKpis: (from: Date, to: Date) =>
     api.get<OrderKpisResponse>(`/dashboard/order-kpis?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`),
@@ -1688,7 +1739,7 @@ export interface ReportResult {
   /** Why there is nothing to show yet (e.g. no Work Order chosen). */
   notice?: string | null;
   /** Document reports: how the document prints around its sections. */
-  document?: { showTitle: boolean; companyAddress: string | null; showSectionTitles?: boolean };
+  document?: { showTitle: boolean; title?: string; companyAddress: string | null; showSectionTitles?: boolean };
 }
 /** One section of a document report: label / value fields (with picture and stamps) or a table. */
 export interface ReportSection {
@@ -1772,8 +1823,12 @@ export const REPORT_MODULE_UI: Record<ReportModuleKey, { label: string; basePath
 /** The Work Order Order Form document source (backend reports/work-order-order-form.report.ts):
  *  its data source key and the filter field that takes the Work Order's id. */
 export const ORDER_FORM_REPORT = { dataSource: 'work-order-order-form', workOrderField: 'workOrderId' } as const;
+/** The Work Order Order Summary document report (backend reports/work-order-summary.report.ts). */
+export const ORDER_SUMMARY_REPORT = { dataSource: 'work-order-summary', workOrderField: 'workOrderId', reportName: 'Order Summary' } as const;
 /** The Inward Gate Pass document source (backend reports/inward-gate-pass.report.ts). */
 export const GATE_PASS_REPORT = { dataSource: 'inward-gate-pass', receiptField: 'receiptId' } as const;
+/** The Outward Gate Pass document source (backend reports/outward-gate-pass.report.ts). */
+export const OUTWARD_GATE_PASS_REPORT = { dataSource: 'outward-gate-pass', receiptField: 'receiptId' } as const;
 /** One Costing Sheet as the Initial Cost picker lists it (backend CostingService.lookup). */
 export interface CostingSheetOption {
   id: string; costingNo: string; costingDate: string | null; styleCode: string | null; styleName: string | null;

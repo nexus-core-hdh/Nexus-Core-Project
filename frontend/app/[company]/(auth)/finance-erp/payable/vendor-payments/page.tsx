@@ -7,6 +7,7 @@ import { Wallet } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
+import { ListButton } from "@/components/shared/list-button";
 import { FieldLabel, FormSelectField, FormTextField } from "@/components/forms/form-field";
 import { LineItemsTable, type LineColumn } from "@/components/finance-erp/line-items-table";
 import { EditableGridInput } from "@/components/ui/editable-grid-input";
@@ -126,7 +127,7 @@ export default function VendorPaymentFormPage() {
 
   return (
     <div className="mx-auto max-w-[1100px] space-y-5 p-6 pb-24 lg:p-8">
-      <ModuleHeader icon={Wallet} size="lg" title={isEdit ? `Vendor Payment ${existing?.paymentNumber ?? ""}` : "New Vendor Payment"} subtitle="Record a payment and allocate it against outstanding bills" />
+      <ModuleHeader actions={<ListButton href={LIST_PATH} />} icon={Wallet} size="lg" title={isEdit ? `Vendor Payment ${existing?.paymentNumber ?? ""}` : "New Vendor Payment"} subtitle="Record a payment and allocate it against outstanding bills" />
 
       <div className="grid grid-cols-1 gap-4 rounded-lg border p-4 sm:grid-cols-2 lg:grid-cols-3">
         <FormSelectField label="Vendor" value={vendorId} onChange={setVendorId} options={VENDORS.map((v) => ({ value: v.id, label: v.name }))} />
@@ -141,7 +142,7 @@ export default function VendorPaymentFormPage() {
       <div>
         <div className="mb-2 text-sm font-semibold">Invoice Allocation</div>
         {vendorId ? (
-          <LineItemsTable
+          <LineItemsTable boundedScroll
             columns={columns}
             rows={allocations}
             footer={

@@ -3429,6 +3429,7 @@ model ProcessCard {
   criticalPaths CriticalPathTask[]
   activityTypes ActivityTypeCard[]
   routeLines    RouteCardLine[]
+  templateLines PlmTemplateLine[]
 }
 
 model EmployeeCard {
@@ -4184,6 +4185,74 @@ model GL_ReceiptItemSourceSnapshot {
   @@index([sourceReceiptItemId])
 }
 
+// Accounting subledger (migration 20261116000000_accounting_subledger; party-ledger.service.ts,
+// gl-receipt.service.ts, invoice-journal.service.ts, fi-receipt-posting.service.ts — raw SQL). The
+// application checks the three tables exist before posting (accounting-schema.ts).
+// Not expressible here, enforced in SQL only: CHECK constraints (role, amounts, sourceType) and the
+// NOT VALID FKs into legacy tables that aren't Prisma models — currentAccountId = FI_Account.RecId,
+// glReceiptId = GL_Receipt.RecId, glReceiptItemId = GL_ReceiptItem.RecId, glAccountId =
+// GL_Account.RecId. companyId is the legacy company (MD_Company.RecId).
+
+// One row per posted GL voucher line carrying a supplier / customer balance, written in the same
+// transaction as the voucher. role IN ('supplier','customer'); exactly one of debit / credit > 0;
+// sourceType IN ('invoice','invoice-reversal','financial-receipt','financial-receipt-reversal',
+// 'gl-voucher','gl-voucher-reversal'). glReceiptItemId UNIQUE: a GL line counts once;
+// reversesEntryId UNIQUE: an entry is reversed at most once (validated self-FK, no cascade).
+model FI_PartyLedgerEntry {
+  id               BigInt    @id @default(autoincrement())
+  companyId        Int
+  currentAccountId Int
+  role             String    @db.VarChar(10)
+  glReceiptId      BigInt
+  glReceiptItemId  BigInt    @unique
+  glAccountId      Int
+  entryDate        DateTime  @db.Date
+  dueDate          DateTime? @db.Date
+  debit            Decimal   @default(0) @db.Decimal(28, 8)
+  credit           Decimal   @default(0) @db.Decimal(28, 8)
+  sourceType       String    @db.VarChar(30)
+  sourceId         BigInt?
+  invoiceId        BigInt?
+  documentNo       String?   @db.VarChar(50)
+  explanation      String?   @db.VarChar(100)
+  reversesEntryId  BigInt?   @unique
+  createdAt        DateTime  @default(now())
+  createdBy        Int?
+
+  reverses   FI_PartyLedgerEntry? @relation("FI_PartyLedgerEntryReversal", fields: [reversesEntryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy FI_PartyLedgerEntry? @relation("FI_PartyLedgerEntryReversal")
+
+  @@index([companyId, currentAccountId, entryDate], map: "FI_PartyLedgerEntry_party_idx")
+  @@index([companyId, glAccountId], map: "FI_PartyLedgerEntry_account_idx")
+  @@index([glReceiptId], map: "FI_PartyLedgerEntry_receipt_idx")
+}
+
+// Party chosen on a DRAFT manual GL voucher line; copied into FI_PartyLedgerEntry when posted.
+// role IN ('supplier','customer') (CHECK in SQL).
+model GL_ReceiptItemParty {
+  id               BigInt   @id @default(autoincrement())
+  glReceiptItemId  BigInt   @unique
+  companyId        Int
+  currentAccountId Int
+  role             String   @db.VarChar(10)
+  createdAt        DateTime @default(now())
+  createdBy        Int?
+  updatedAt        DateTime @default(now())
+  updatedBy        Int?
+}
+
+// Which posted voucher reverses which (manual GL vouchers, invoice JVs, Financial Receipts): both
+// sides UNIQUE — a voucher is reversed at most once and a reversal reverses exactly one.
+model GL_ReceiptReversal {
+  id                  BigInt   @id @default(autoincrement())
+  companyId           Int
+  originalGlReceiptId BigInt   @unique(map: "GL_ReceiptReversal_original_key")
+  reversalGlReceiptId BigInt   @unique(map: "GL_ReceiptReversal_reversal_key")
+  sourceType          String   @db.VarChar(30)
+  createdAt           DateTime @default(now())
+  createdBy           Int?
+}
+
 // Fabric Card Yarn Recipe — the detailed, multi-row yarn composition for a Fabric Card. The
 // legacy IM_Item columns (UD_FabYarnCount1-4 / UD_FyarnRatio1-4) only ever support a fixed 4
 // slots with no room for Explanation/Variant/Process/Waste%/Dye Wastage% per yarn, so they can't
@@ -4585,6 +4654,9 @@ model PlmTemplateLine {
   sequence           Int      @default(0)
   previousOrderNo    String?
   sampleTypeId       String?
+  // The line's own Process (PLM process master) — the Detail grid's PROCESS dropdown.
+  // Migration 20261123000000_plm_template_line_process.
+  processId          String?
   activityTypeId     String?
   mandatory          Boolean  @default(false)
   selectSampleType   Boolean  @default(false)
@@ -4597,8 +4669,11 @@ model PlmTemplateLine {
 
   template         PlmTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   sampleType       StyleSampleType?  @relation(fields: [sampleTypeId], references: [id])
+  process          ProcessCard?      @relation(fields: [processId], references: [id], onDelete: SetNull)
   activityType     ActivityTypeCard? @relation(fields: [activityTypeId], references: [id])
   resourceEmployee EmployeeCard?     @relation(fields: [resourceEmployeeId], references: [id])
+
+  @@index([processId])
 }
 
 // ── PLM — Orders & Tasks ──────────────────────────────────────────────────────

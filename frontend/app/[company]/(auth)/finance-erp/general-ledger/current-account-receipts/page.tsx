@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { FilePlus2, List, Lock, Pencil, RefreshCw, Save, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -248,7 +249,7 @@ export default function CurrentAccountReceiptPage() {
         {header?.readOnlyReason && <Badge variant="secondary" className="h-5 text-[11px] font-normal">{header.readOnlyReason[0].toUpperCase() + header.readOnlyReason.slice(1)}</Badge>}
         {readOnly && <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal"><Lock className="h-2.5 w-2.5" />Read only</Badge>}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, CA_RECEIPTS_LIST_PATH)}><List className="mr-1 h-3.5 w-3.5" />List</Button>
+          <ListButton href={CA_RECEIPTS_LIST_PATH} className={btn} />
           {receiptType && <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${CA_RECEIPT_PATH}?mode=create&receiptType=${receiptType}`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>}
           {mode === "view" && header && !header.readOnlyReason && <Button variant="outline" size="sm" className={btn} onClick={() => setMode("edit")}><Pencil className="mr-1 h-3.5 w-3.5" />Edit</Button>}
           {!readOnly && <Button size="sm" className={btn} onClick={save} disabled={saving || loading} data-testid="car-save"><Save className="mr-1 h-3.5 w-3.5" />{saving ? "Saving..." : "Save"}</Button>}

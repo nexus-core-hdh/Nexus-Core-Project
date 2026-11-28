@@ -1,18 +1,20 @@
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Put, Query, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { PermissionModule } from '../../common/decorators/permissions.decorator';
+import { PermissionModule, Permissions } from '../../common/decorators/permissions.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { sendStoredFile } from '../../common/security/file-safety';
 import { ListPaging, Paging } from './list-paging.util';
 import { BankReceiptActor, BankReceiptService } from './bank-receipt.service';
 import { BankReceiptAttachmentsService } from './bank-receipt-attachments.service';
+import { BankReceiptPostingService } from './bank-receipt-posting.service';
 
 // Bank Receipts (FI_BankReceipt / FI_BankReceiptItem / FI_BankReceiptAttachment). Writes use the
 // existing 'financial-receipts' permission module — like GL Receipts, the other legacy finance
 // vouchers — so no new permission rows or role grants are needed. Reads are open to any signed-in
 // user of the company; the global LegacyCompanyGuard plus the service's CompanyId filters keep
-// companies apart. There is no post / approve / reverse route.
+// companies apart. Approve / Unapprove need approval:approve (as Inventory Receipts); Post / Reverse
+// need the same permissions as Financial Receipt posting (bank-receipt-posting.service.ts).
 @ApiTags('Legacy ERP - Bank Receipts')
 @PermissionModule('financial-receipts', 'Financial receipts')
 @Controller('legacy-erp/bank-receipts')
@@ -20,6 +22,7 @@ export class BankReceiptController {
   constructor(
     private readonly svc: BankReceiptService,
     private readonly attachments: BankReceiptAttachmentsService,
+    private readonly posting: BankReceiptPostingService,
   ) {}
 
   private actor(userId: string, companyId: string): BankReceiptActor {
@@ -66,6 +69,51 @@ export class BankReceiptController {
 
   @Delete(':id') remove(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
     return this.svc.remove(id, this.actor(userId, companyId));
+  }
+
+  // Approval (shared ApprovalService — General Settings › Approval Configuration)
+  @Get(':id/approval-status') approvalStatus(@Param('id', ParseIntPipe) id: number) {
+    return this.svc.getApprovalStatus(id);
+  }
+
+  @Post(':id/submit-for-approval') submitForApproval(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.svc.submitForApproval(id, userId, companyId);
+  }
+
+  @Permissions({ module: 'approval', action: 'approve' })
+  @Post(':id/approve')
+  approve(@Param('id', ParseIntPipe) id: number, @Body() dto: { remarks?: string }, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.svc.approve(id, userId, dto?.remarks, companyId);
+  }
+
+  @Permissions({ module: 'approval', action: 'approve' })
+  @Post(':id/unapprove')
+  unapprove(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.svc.unapprove(id, userId, companyId);
+  }
+
+  @Permissions({ module: 'approval', action: 'reject' })
+  @Post(':id/reject')
+  reject(@Param('id', ParseIntPipe) id: number, @Body() dto: { remarks: string }, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.svc.reject(id, userId, dto?.remarks, companyId);
+  }
+
+  // General Ledger posting (Type 4 Bank Payment only — bank-receipt-posting.service.ts)
+  /** The voucher posting would create, with every error / warning. Reads only. */
+  @Get(':id/posting-preview') postingPreview(@Param('id', ParseIntPipe) id: number) {
+    return this.posting.preview(id);
+  }
+
+  @Post(':id/post')
+  @Permissions({ module: 'financial-receipts', action: 'update' }, { module: 'approval', action: 'approve' })
+  post(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.posting.post(id, this.actor(userId, companyId));
+  }
+
+  @Post(':id/reverse')
+  @Permissions({ module: 'approval', action: 'approve' }, { module: 'financial-receipts', action: 'create' })
+  reverse(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.posting.reverse(id, this.actor(userId, companyId));
   }
 
   // Lines

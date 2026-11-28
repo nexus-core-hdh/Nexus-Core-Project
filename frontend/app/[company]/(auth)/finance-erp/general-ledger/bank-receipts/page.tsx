@@ -2,8 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { FilePlus2, List, Lock, Pencil, RefreshCw, Save, Search, Trash2 } from "lucide-react";
+import { BookCheck, CheckCircle2, FilePlus2, List, Lock, Pencil, RefreshCw, RotateCcw, Save, Search, Trash2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -33,7 +34,10 @@ import { BankReceiptLineGrid, type BankReceiptLineGridHandle } from "./_componen
 // Debit / Credit totals.
 // The receipt type comes from the list's New selector (?receiptType=) and never changes once saved.
 // Read-only in view mode, or when the receipt is approved / locked / closed / cancelled / already
-// linked to a GL receipt (the server enforces the same). Nothing here posts or approves.
+// linked to a GL receipt (the server enforces the same).
+// Workflow (separate, explicit steps — bank-receipt.service.ts / bank-receipt-posting.service.ts):
+// Approve → Post (General Ledger voucher; 4-Bank Payment only, after a server-side preview of the exact
+// voucher with its errors / warnings) → Reverse (mirrored voucher; back to approved) → Unapprove.
 
 interface Header {
   id: number;
@@ -56,7 +60,25 @@ interface Header {
   glReceiptDate: string | null;
   debit: number; credit: number;
   readOnlyReason: string | null;
+  isApproved?: boolean;
+  isLocked?: boolean;
+  glReceiptId?: number | null;
 }
+
+/** GET /bank-receipts/:id/posting-preview — the voucher posting would write (bank-receipt-posting.service.ts). */
+interface PostingPreview {
+  receiptNo: string;
+  postable: boolean;
+  status: "posted" | "approved" | "unapproved" | "closed";
+  errors: string[];
+  warnings: string[];
+  lines: Array<{ receiptLine: number; side: "opposite" | "bank"; accountCode: string; accountName: string; debit: string; credit: string }>;
+  totalDebit: string;
+  totalCredit: string;
+}
+
+/** Only these receipt types can be posted (BANK_RECEIPT_POSTING on the server). */
+const POSTABLE_TYPES = new Set([4]);
 
 type Form = {
   receiptNo: string; receiptDate: string; documentNo: string; controlCode: string; specialCode: string; accessCode: string;
@@ -124,6 +146,9 @@ export default function BankReceiptPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [busy, setBusy] = useState<null | "approve" | "unapprove" | "post" | "reverse">(null);
+  const [preview, setPreview] = useState<PostingPreview | null>(null);
+  const [confirmReverse, setConfirmReverse] = useState(false);
   const [tab, setTab] = useState("General");
   const grid = useRef<BankReceiptLineGridHandle>(null);
   const [totals, setTotals] = useState({ debit: 0, credit: 0, forexDebit: 0, forexCredit: 0 });
@@ -216,6 +241,45 @@ export default function BankReceiptPage() {
     }
   };
 
+  // ── Approval and posting ────────────────────────────────────────────────────────────────
+  const posted = !!header?.glReceiptId;
+  const status = !header ? null : posted ? "Posted" : header.isApproved ? "Approved" : "Unapproved";
+  const run = async (kind: NonNullable<typeof busy>, fn: () => Promise<any>, done: (r: any) => string) => {
+    if (!receiptId) return;
+    setBusy(kind);
+    try {
+      const r = await fn();
+      toast.success(done(r));
+      for (const w of (r?.warnings as string[] | undefined) ?? []) toast.warning(w);
+      await load(receiptId);
+    } catch (e: any) {
+      toast.error(e?.message || `Could not ${kind} the bank receipt`);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const approve = () => run("approve", () => client.approve(receiptId!), () => `Bank receipt ${header?.receiptNo} approved`);
+  const unapprove = () => run("unapprove", () => client.unapprove(receiptId!), () => `Bank receipt ${header?.receiptNo} unapproved`);
+  const openPostDialog = async () => {
+    if (!receiptId) return;
+    setBusy("post");
+    try {
+      setPreview(await client.postingPreview(receiptId));
+    } catch (e: any) {
+      toast.error(e?.message || "Could not prepare the posting");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const post = () => {
+    setPreview(null);
+    return run("post", () => client.post(receiptId!), (r) => `Posted to the General Ledger as voucher ${r?.glReceiptNo ?? ""}`.trim());
+  };
+  const reverse = () => {
+    setConfirmReverse(false);
+    return run("reverse", () => client.reverse(receiptId!), (r) => `Posting reversed by voucher ${r?.reversal?.receiptNo ?? ""}`.trim());
+  };
+
   // Receipt No search (this receipt type): opens the match in its own tab.
   const find = async () => {
     const no = (receiptId ? findNo : form.receiptNo).trim();
@@ -259,9 +323,29 @@ export default function BankReceiptPage() {
         <span className="mr-2 text-sm font-semibold" data-testid="br-title">{header ? `Bank Receipt [${typeText}] - ${header.receiptNo}` : `New Bank Receipt [${typeText}]`}</span>
         {header?.readOnlyReason && <Badge variant="secondary" className="h-5 text-[11px] font-normal">{header.readOnlyReason[0].toUpperCase() + header.readOnlyReason.slice(1)}{header.glReceiptNo ? ` · GL ${header.glReceiptNo}` : ""}</Badge>}
         {readOnly && <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal"><Lock className="h-2.5 w-2.5" />Read only</Badge>}
+        {status && (
+          <Badge variant="outline" data-testid="br-status"
+            className={cn("h-5 text-[11px] font-normal", status === "Posted" ? "border-emerald-600/50 text-emerald-700 dark:text-emerald-400" : status === "Approved" ? "border-primary/50 text-primary" : "text-muted-foreground")}>
+            {status}
+          </Badge>
+        )}
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, BANK_RECEIPTS_LIST_PATH)}><List className="mr-1 h-3.5 w-3.5" />List</Button>
+          <ListButton href={BANK_RECEIPTS_LIST_PATH} className={btn} />
           {receiptType && <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${BANK_RECEIPT_PATH}?mode=create&receiptType=${receiptType}`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>}
+          {/* Approval / posting: saved receipts only, never while there are unsaved edits. */}
+          {header && !header.isApproved && !header.readOnlyReason && mode !== "view" && (
+            <Button variant="outline" size="sm" className={btn} onClick={approve} disabled={!!busy || loading || dirty} data-testid="br-approve"
+              title={dirty ? "Save your changes first" : "Approve this receipt (it becomes read-only)"}><CheckCircle2 className="mr-1 h-3.5 w-3.5" />Approve</Button>
+          )}
+          {header?.isApproved && !posted && (
+            <Button variant="outline" size="sm" className={btn} onClick={unapprove} disabled={!!busy || loading} data-testid="br-unapprove"><Undo2 className="mr-1 h-3.5 w-3.5" />Unapprove</Button>
+          )}
+          {header?.isApproved && !posted && POSTABLE_TYPES.has(header.receiptType) && (
+            <Button size="sm" className={btn} onClick={openPostDialog} disabled={!!busy || loading} data-testid="br-post"><BookCheck className="mr-1 h-3.5 w-3.5" />Post</Button>
+          )}
+          {posted && (
+            <Button variant="outline" size="sm" className={btn} onClick={() => setConfirmReverse(true)} disabled={!!busy || loading} data-testid="br-reverse"><RotateCcw className="mr-1 h-3.5 w-3.5" />Reverse</Button>
+          )}
           {mode === "view" && header && !header.readOnlyReason && (
             <Button variant="outline" size="sm" className={btn} onClick={() => setMode("edit")}><Pencil className="mr-1 h-3.5 w-3.5" />Edit</Button>
           )}
@@ -402,6 +486,75 @@ export default function BankReceiptPage() {
           <AlertDialogFooter>
             <AlertDialogCancel>No</AlertDialogCancel>
             <AlertDialogAction className="bg-destructive hover:bg-destructive/90" onClick={remove}>Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Post: the server's preview of the exact voucher, with every error / warning, before anything is written. */}
+      <AlertDialog open={!!preview} onOpenChange={(o) => { if (!o) setPreview(null); }}>
+        <AlertDialogContent className="sm:max-w-2xl" data-testid="br-post-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Post bank receipt {preview?.receiptNo} to the General Ledger?</AlertDialogTitle>
+            <AlertDialogDescription>
+              A journal voucher is created and the receipt is locked. Reverse it later to undo the posting.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {!!preview?.errors.length && (
+            <ul className="space-y-1 rounded-sm border border-destructive/40 bg-destructive/5 p-2 text-[12px] text-destructive" data-testid="br-post-errors">
+              {preview.errors.map((e) => <li key={e}>{e}</li>)}
+            </ul>
+          )}
+          {!!preview?.warnings.length && (
+            <ul className="space-y-1 rounded-sm border border-amber-500/50 bg-amber-500/10 p-2 text-[12px] text-amber-800 dark:text-amber-300" data-testid="br-post-warnings">
+              {preview.warnings.map((w) => <li key={w}>{w}</li>)}
+            </ul>
+          )}
+          {!!preview?.lines.length && (
+            <div className="max-h-[40vh] overflow-auto rounded-sm border">
+              <table className="w-full border-collapse text-[12px]" data-testid="br-post-lines">
+                <thead className="sticky top-0 bg-muted">
+                  <tr className="[&>th]:border-b [&>th]:px-2 [&>th]:py-1 [&>th]:text-left [&>th]:font-medium">
+                    <th>Line</th><th>Account</th><th className="text-right!">Debit</th><th className="text-right!">Credit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {preview.lines.map((l, i) => (
+                    <tr key={i} className="[&>td]:border-b [&>td]:px-2 [&>td]:py-1">
+                      <td className="text-muted-foreground">{l.receiptLine} · {l.side === "bank" ? "Bank" : "Opposite"}</td>
+                      <td>{l.accountCode} — {l.accountName}</td>
+                      <td className="text-right tabular-nums">{Number(l.debit) ? format(Number(l.debit), "amount") : ""}</td>
+                      <td className="text-right tabular-nums">{Number(l.credit) ? format(Number(l.credit), "amount") : ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="font-semibold [&>td]:px-2 [&>td]:py-1">
+                    <td colSpan={2} className="text-right">Total</td>
+                    <td className="text-right tabular-nums">{format(Number(preview.totalDebit), "amount")}</td>
+                    <td className="text-right tabular-nums">{format(Number(preview.totalCredit), "amount")}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={post} disabled={!preview?.postable} data-testid="br-post-confirm">Post</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmReverse} onOpenChange={setConfirmReverse}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reverse the posting of bank receipt {header?.receiptNo}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              A mirrored journal voucher cancels voucher {header?.glReceiptNo}. The receipt stays approved and can be posted again, or unapproved to edit it.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>No</AlertDialogCancel>
+            <AlertDialogAction onClick={reverse} data-testid="br-reverse-confirm">Reverse</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

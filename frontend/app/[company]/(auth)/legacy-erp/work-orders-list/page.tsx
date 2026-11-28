@@ -13,10 +13,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { legacyErpApi } from "@/lib/nexuscore-api";
 import { openWorkOrderOrderForm } from "@/components/legacy-erp/work-order-order-form";
+import { openWorkOrderSummary } from "@/components/legacy-erp/work-order-summary";
 import { materialRequirementActions } from "@/components/legacy-erp/yarn-requirement-report";
 import { toast } from "sonner";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
-import { Search, RefreshCw, Plus, Eye, Pencil, Trash2, ClipboardList, SearchX, ChevronRight, MousePointerClick, XCircle, Printer, FileText } from "lucide-react";
+import { Search, RefreshCw, Plus, Eye, Pencil, Trash2, ClipboardList, SearchX, ChevronRight, MousePointerClick, XCircle, Printer, FileText, FileBarChart } from "lucide-react";
 import { WorklistTable, type WorklistTableColumn } from "@/components/legacy-erp/worklist-table";
 import { workOrderListColumns } from "@/components/legacy-erp/work-orders-lookup";
 import { formatCell } from "@/lib/legacy-erp/humanize";
@@ -125,6 +126,8 @@ export default function WorkOrderListPage() {
   const getRowActions = (row: any): RowAction[] => [
     { key: "view", label: "View", icon: Eye, onSelect: () => view(row.id) },
     { key: "update", label: "Update", icon: Pencil, onSelect: () => update(row.id) },
+    // Read-only summary of THIS row's Work Order (its own id — never the previously selected one).
+    { key: "order-summary", label: "Order Summary", icon: FileBarChart, onSelect: () => openWorkOrderSummary(router, row) },
     {
       key: "print", label: "Print", icon: Printer, onSelect: () => {}, separatorBefore: true,
       subActions: [

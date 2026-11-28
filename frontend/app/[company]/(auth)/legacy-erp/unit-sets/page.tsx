@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 
 import { legacyErpApi, fetchAllPages } from "@/lib/nexuscore-api";
 import { Button } from "@/components/ui/button";
+import { ListButton } from "@/components/shared/list-button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -394,6 +395,7 @@ export default function UnitSetDetailPage() {
           <Button type="button" variant="outline" size="icon" className="h-7 w-7" onClick={refresh} disabled={searching} title="Refresh">
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
+          <ListButton href={"/legacy-erp/unit-sets-list"} className="h-7 text-xs" />
           <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={newRecord}>
             <FilePlus2 className="h-3.5 w-3.5" />New
           </Button>

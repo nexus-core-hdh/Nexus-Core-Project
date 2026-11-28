@@ -154,6 +154,10 @@ describe('linking rules', () => {
     const inv: any = await invoices.create(11, { inventoryReceiptId: r.id }, USER);
     const [{ no }] = await prisma.$queryRaw<any[]>`SELECT "ReceiptNo" AS no FROM "IM_OrderReceipt" WHERE "RecId" = ${so}`;
     assert.deepEqual([Number(inv.orderId), inv.orderNo], [so, no]);
+    // The linked documents' own types, so the screen can open each on its own screen.
+    assert.deepEqual([inv.inventoryReceiptType, inv.orderReceiptType], [11, 3]);
+    const got: any = await invoices.get(inv.id, 11);
+    assert.deepEqual([Number(got.inventoryReceiptId), got.inventoryReceiptType, Number(got.orderId), got.orderReceiptType], [r.id, 11, so, 3]);
     // A Purchase Order (type 1) is not accepted as the receipt's Order (receipt rule, unchanged).
     const po = await one(Prisma.sql`INSERT INTO "IM_OrderReceipt" ("CompanyId", "ReceiptNo", "ReceiptType", "IsDeleted") VALUES (1, ${uniq('PO-')}, 1, 0) RETURNING "RecId" as id`);
     assert.equal(await status(receipts.update(r.id, { scriptId: po }, USER, 11)), 400);

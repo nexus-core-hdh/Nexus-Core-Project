@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,6 +14,10 @@ import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomp
 import { FormGrid } from "@/components/forms/form-grid";
 import { FormTextField as FieldText, FormSelectField } from "@/components/forms/form-field";
 import { SelectSizesDialog } from "../../../_components/select-sizes-dialog";
+import { useRecordDraft } from "@/hooks/use-record-draft";
+import { DraftNotice } from "@/components/forms/draft-notice";
+import { draftKey } from "@/lib/drafts/record-drafts";
+import { styleCardDraftScope } from "./draft-scope";
 
 // General tab, rewired to match the reference screenshot's grouped layout (unlabeled top
 // field grid, "Customer Info" / Access-Special-Code / Designer-Representative-Wash-Dye
@@ -45,6 +49,30 @@ function CardFieldLabel({ children }: { children: React.ReactNode }) {
   return <Label className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground/80">{children}</Label>;
 }
 
+/** The General tab's editable fields as the saved card holds them (attachments excluded — see the draft below). */
+function generalFormOf(card: any) {
+  return {
+    brand: card.brand || "",
+    departmentId: card.departmentId || "",
+    groupCode: card.groupCode || "",
+    season: card.season || "",
+    gender: card.gender || "",
+    category: card.category || "",
+    customerId: card.customerId || "",
+    customerStyleNo: card.customerStyleNo || "",
+    contactPerson: card.contactPerson || "",
+    accessCode: card.accessCode || "",
+    specialCode: card.specialCode || "",
+    designerId: card.designerId || "",
+    representativeId: card.representativeId || "",
+    garmentWash: card.garmentWash || "",
+    garmentDye: card.garmentDye || "",
+    masterSize: card.masterSize || "",
+    sizes: Array.isArray(card.sizes) ? card.sizes : [],
+    colorways: Array.isArray(card.colorways) ? card.colorways : [],
+  };
+}
+
 export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: string; card: any; onReloadCard: () => void }) {
   const [form, setForm] = useState<any>({});
   const [saving, setSaving] = useState(false);
@@ -74,30 +102,27 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
   }, []);
   const colorById = new Map(colorCards.map((c) => [String(c.id), c]));
 
+  // Unsaved-draft preservation (lib/drafts/record-drafts.ts): this tab unmounts when the user leaves it
+  // (another inner tab or another workspace tab); its edits are kept per Style Card and restored. The
+  // card is the server value — a reload of the card never overwrites unsaved edits. Attachments are not
+  // part of the draft (the Attachments tab owns them), so a restored draft never brings back an old list.
+  const generalScope = useMemo(() => styleCardDraftScope(styleCardId, "general"), [styleCardId]);
+  const generalServer = useMemo(
+    () => (generalScope ? { key: draftKey(generalScope), value: { form: generalFormOf(card), customerLabel: card.customer?.name || "" } } : null),
+    [generalScope, card],
+  );
+  const generalValue = useMemo(() => {
+    const { attachments: _attachments, ...fields } = form;
+    return { form: fields, customerLabel };
+  }, [form, customerLabel]);
+  const draft = useRecordDraft(generalScope, generalServer, generalValue, (v) => {
+    setForm({ ...v.form, attachments: Array.isArray(card.attachments) ? card.attachments : [] });
+    setCustomerLabel(v.customerLabel);
+  });
   useEffect(() => {
-    setForm({
-      brand: card.brand || "",
-      departmentId: card.departmentId || "",
-      groupCode: card.groupCode || "",
-      season: card.season || "",
-      gender: card.gender || "",
-      category: card.category || "",
-      customerId: card.customerId || "",
-      customerStyleNo: card.customerStyleNo || "",
-      contactPerson: card.contactPerson || "",
-      accessCode: card.accessCode || "",
-      specialCode: card.specialCode || "",
-      designerId: card.designerId || "",
-      representativeId: card.representativeId || "",
-      garmentWash: card.garmentWash || "",
-      garmentDye: card.garmentDye || "",
-      masterSize: card.masterSize || "",
-      sizes: Array.isArray(card.sizes) ? card.sizes : [],
-      colorways: Array.isArray(card.colorways) ? card.colorways : [],
-      attachments: Array.isArray(card.attachments) ? card.attachments : [],
-    });
-    setCustomerLabel(card.customer?.name || "");
+    setForm((f: any) => ({ ...f, attachments: Array.isArray(card.attachments) ? card.attachments : [] }));
   }, [card]);
+
 
   useEffect(() => {
     (async () => {
@@ -133,6 +158,7 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
   const removeColorway = (swatchCardId: string) => set({ colorways: form.colorways.filter((c: any) => c.swatchCardId !== swatchCardId) });
 
   const save = async () => {
+    const savedValue = generalValue; // what this save writes — edits made while it runs stay a draft
     setSaving(true);
     try {
       await plmApi.styleCards.update(styleCardId, {
@@ -143,6 +169,7 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
         representativeId: form.representativeId || null,
       });
       toast.success("Saved");
+      draft.markSaved(savedValue);
       onReloadCard();
     } catch (e: any) {
       toast.error(e.message || "Failed to save");
@@ -232,7 +259,8 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
           <FieldText label="Garment Dye" value={form.garmentDye} onChange={(v) => set({ garmentDye: v })} />
         </Section>
 
-        <div className="flex justify-end pt-2">
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+          <DraftNotice draft={draft} />
           {/* Distinct label from the page header's own "Save" button (which only persists
               Title/In Use) — this one is what actually persists Brand/Season/Gender/Sizes/
               Colorways/Explanations. Same label collision existed before; naming it clearly

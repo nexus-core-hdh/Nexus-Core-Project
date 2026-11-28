@@ -9,7 +9,7 @@ import { nextLegacySeqCode, previewLegacySeqCode } from './legacy-code-sequence.
 import { CuttingCardService } from './cutting-card.service';
 import { WorkOrderService } from './work-order.service';
 import {
-  PackingLineInput, isShippedPackingList, overlappingBoxRanges, packingTotals, parseVariantKey, sizeSummary, variantKey,
+  PackingLineInput, isShippedPackingList, lineTotals, overlappingBoxRanges, packingTotals, parseVariantKey, sizeSummary, variantKey,
 } from './packing-list.calc';
 
 // Packing List — the legacy IM_PackagingList (header) / IM_PackagingListItem (box-range lines)
@@ -420,6 +420,29 @@ export class PackingListService {
     const weights = packingTotals(toInputs(lines), sizes);
     const shipped = await this.shippedBySize(workOrderId, sizes);
     return { ...sizeSummary(sizes, { order, willBeCut, cut, packed: weights.bySize, shipped }), weights };
+  }
+
+  /** READ ONLY. Shipped quantity per Production Color: the packed totals (lineTotals — In-Box Qty ×
+   *  boxes) of every SHIPPED (isShippedPackingList) Packing List of the Work Order, by each line's
+   *  color — the same packing lists and formula as shippedBySize, split by color instead of size.
+   *  Keys are lower-cased colors; `labels` keeps each color as written. */
+  async shippedByColor(workOrderId: number): Promise<{ byColor: Map<string, number>; labels: Map<string, string> }> {
+    const headers = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT "RecId" as id, "InventoryReceiptId" as "inventoryReceiptId", "IsApproved" as "isApproved"
+      FROM "IM_PackagingList" WHERE "WorkOrderId" = ${workOrderId} AND "IsDeleted" = 0
+    `).then(sanitizeRawRow);
+    const byColor = new Map<string, number>();
+    const labels = new Map<string, string>();
+    for (const h of headers.filter((x: any) => isShippedPackingList(x))) {
+      const { sizes, lines } = await this.getLines(Number(h.id));
+      for (const l of lines) {
+        const key = l.color.trim().toLowerCase();
+        const { totalQuantity } = lineTotals({ startBox: l.startBox, endBox: l.endBox, styleWeight: l.styleWeight, packageWeight: l.packageWeight, sizes: l.quantities }, sizes);
+        byColor.set(key, (byColor.get(key) ?? 0) + totalQuantity);
+        if (!labels.has(key)) labels.set(key, l.color.trim());
+      }
+    }
+    return { byColor, labels };
   }
 
   /** Packed quantities of every SHIPPED (isShippedPackingList) Packing List of the Work Order. */

@@ -109,17 +109,18 @@ const ITEM_FROM = Prisma.raw(`
 // Source documents that link to a GL receipt (header tables with their own ReceiptNo/ReceiptType).
 // Line-level referrers (FI_ReceiptItem, FI_ChequeReceiptItem, FI_EximImportWarehouseItem) have no
 // document number of their own and are not shown as a Resource.
-const RESOURCE_TABLES: Array<[table: string, label: string, typeLabels: boolean]> = [
-  ['IM_Invoice', 'Invoice', true],
-  ['IM_Receipt', 'Inventory Receipt', true],
-  ['IM_OrderReceipt', 'Purchase Order', false],
-  ['IM_DemandReceipt', 'Demand Receipt', false],
-  ['IM_QuotationReceipt', 'Quotation', false],
-  ['FI_Receipt', 'Financial Receipt', false],
-  ['FI_BankReceipt', 'Bank Receipt', false],
-  ['FI_ChequeReceipt', 'Cheque Receipt', false],
-  ['FI_BankCredit', 'Bank Credit', false],
-  ['SM_Contract', 'Contract', false],
+// `kind` is the stable key the GL Receipt screen uses to open the source document's own screen.
+const RESOURCE_TABLES: Array<[table: string, label: string, typeLabels: boolean, kind: string]> = [
+  ['IM_Invoice', 'Invoice', true, 'invoice'],
+  ['IM_Receipt', 'Inventory Receipt', true, 'inventory-receipt'],
+  ['IM_OrderReceipt', 'Purchase Order', false, 'purchase-order'],
+  ['IM_DemandReceipt', 'Demand Receipt', false, 'demand-receipt'],
+  ['IM_QuotationReceipt', 'Quotation', false, 'quotation'],
+  ['FI_Receipt', 'Financial Receipt', false, 'financial-receipt'],
+  ['FI_BankReceipt', 'Bank Receipt', false, 'bank-receipt'],
+  ['FI_ChequeReceipt', 'Cheque Receipt', false, 'cheque-receipt'],
+  ['FI_BankCredit', 'Bank Credit', false, 'bank-credit'],
+  ['SM_Contract', 'Contract', false, 'contract'],
 ];
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -297,17 +298,21 @@ export class GlReceiptService {
   /** The source document that points at this GL receipt (its own GLReceiptId), if any. */
   private async resolveResource(id: number) {
     const parts = RESOURCE_TABLES.map(([table], i) => Prisma.sql`
-      SELECT ${i}::int as k, "ReceiptNo"::text as no, "ReceiptType"::int as t FROM ${Prisma.raw(`"${table}"`)}
+      SELECT ${i}::int as k, "RecId"::int as rid, "ReceiptNo"::text as no, "ReceiptType"::int as t FROM ${Prisma.raw(`"${table}"`)}
       WHERE "GLReceiptId" = ${id} AND COALESCE("IsDeleted", 0) = 0`);
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT * FROM (${Prisma.join(parts, ' UNION ALL ')}) x ORDER BY k LIMIT 1`);
     if (!rows.length) return null;
-    const [, label, typeLabels] = RESOURCE_TABLES[rows[0].k];
+    const [, label, typeLabels, kind] = RESOURCE_TABLES[rows[0].k];
     const t = rows[0].t;
     const typeLabel = typeLabels && t != null ? getReceiptTypeConfig(Number(t))?.label : undefined;
     return {
       resource: label,
       resourceType: t == null ? null : typeLabel ? `${t}-${typeLabel}` : String(t),
       resourceNo: rows[0].no ?? null,
+      // What the screen needs to open the source document itself (its record id + type).
+      resourceKind: kind,
+      resourceId: rows[0].rid ?? null,
+      resourceReceiptType: t == null ? null : Number(t),
     };
   }
 

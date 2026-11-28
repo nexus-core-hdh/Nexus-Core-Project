@@ -81,6 +81,14 @@ export class PurchaseOrderController {
     return this.svc.approve(id, userId, dto?.remarks, undefined, companyId);
   }
 
+  // Approved -> Draft (reopens editing; the next Save resubmits) — same approval:approve permission
+  // as Approve, like inventory-receipt.controller.ts's own Unapprove.
+  @Permissions({ module: 'approval', action: 'approve' })
+  @Post(':id/unapprove')
+  unapprove(@Param('id', ParseIntPipe) id: number, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
+    return this.svc.unapprove(id, userId, undefined, companyId);
+  }
+
   @Permissions({ module: 'approval', action: 'reject' })
   @Post(':id/reject')
   reject(@Param('id', ParseIntPipe) id: number, @Body() dto: { remarks: string }, @CurrentUser('id') userId: string, @CurrentUser('companyId') companyId: string) {
@@ -176,11 +184,13 @@ export class PurchaseOrderController {
     return this.attachments.list(id, kind);
   }
 
-  @Post(':id/attachments') uploadAttachment(
+  // Attachments change the document too: refused while it is pending approval or approved.
+  @Post(':id/attachments') async uploadAttachment(
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: { kind: 'document' | 'picture'; fileName: string; dataUrl: string },
     @CurrentUser('id') userId: string,
   ) {
+    await this.svc.assertEditable(id);
     return this.attachments.upload(id, dto, Number(userId) || 1);
   }
 
@@ -193,11 +203,12 @@ export class PurchaseOrderController {
     sendStoredFile(res, { fileName, buffer });
   }
 
-  @Delete(':id/attachments/:attId') removeAttachment(
+  @Delete(':id/attachments/:attId') async removeAttachment(
     @Param('id', ParseIntPipe) id: number,
     @Param('attId', ParseIntPipe) attId: number,
     @CurrentUser('id') userId: string,
   ) {
+    await this.svc.assertEditable(id);
     return this.attachments.remove(id, attId, Number(userId) || 1);
   }
 }
