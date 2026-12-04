@@ -86,6 +86,19 @@ describe('PLM Template line Process (test database, migration applied)', () => {
     assert.deepEqual(copy.lines.map((l: any) => [l.explanation, l.processId]), [['a', cutting.id], ['b', null]]);
   });
 
+  test('Duplicate keeps every line\'s Previous Order No (the dependency chain), and saving the copy\'s lines again keeps it too', async () => {
+    const t = await template();
+    // 1 ← 2 ← 3 ← 5 ← 6; 4 and 7 independent (the SFTEST reference template's pattern).
+    const prev = [null, '1', '2', null, '3', '5', null];
+    await svc.upsertTemplateLines(t.id, prev.map((p, i) => line({ sequence: i, explanation: `step ${i + 1}`, previousOrderNo: p, duration: i + 1 })));
+    const copy: any = await svc.duplicateTemplate(t.id, 'plm-test');
+    assert.deepEqual(copy.lines.map((l: any) => l.previousOrderNo), prev);
+    // The template form re-saves the copy's lines exactly as it loaded them.
+    await svc.upsertTemplateLines(copy.id, copy.lines.map((l: any, i: number) => line({ sequence: i, explanation: l.explanation, previousOrderNo: l.previousOrderNo || null, duration: l.duration })));
+    assert.deepEqual((await svc.getTemplate(copy.id) as any).lines.map((l: any) => l.previousOrderNo), prev);
+    assert.deepEqual((await svc.getTemplate(t.id) as any).lines.map((l: any) => l.previousOrderNo), prev, 'the original is untouched');
+  });
+
   test('an unknown process is refused before anything is written', async () => {
     const p = await processCard('PACKING');
     const t = await template();

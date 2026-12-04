@@ -35,12 +35,12 @@ export class PlmOperationsController {
   @Patch('tasks/:id/status') updateTaskStatus(@Param('id') id: string, @Body() body: any, @CurrentUser() u: any) { return this.svc.updateTaskStatus(id, body.status, body.actualHrs, body.notes, u.id); }
 
   // Critical Path
-  @Get('critical-path') listCriticalPaths(@CurrentUser() u: any, @Query() q: any) { return this.svc.listCriticalPaths(u.branchId, q); }
-  @Post('critical-path') createCriticalPathFromBody(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createCriticalPath(dto.styleCardId, { ...dto, createdBy: u.id }); }
-  @Get('critical-path/:id/gantt') getGantt(@Param('id') id: string) { return this.svc.getGanttData(id); }
+  @Get('critical-path') listCriticalPaths(@CurrentUser() u: any, @Query() q: any) { return this.svc.listCriticalPaths(u.branchId, q, u.companyId); }
+  @Post('critical-path') createCriticalPathFromBody(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createCriticalPathForCompany(dto?.styleCardId, dto, u.companyId); }
+  @Get('critical-path/:id/gantt') getGantt(@Param('id') id: string, @CurrentUser() u: any) { return this.svc.getGanttData(id, u.companyId); }
   @Get('critical-path/:styleCardId') getCriticalPath(@Param('styleCardId') id: string) { return this.svc.getCriticalPath(id); }
   @Post('critical-path/:styleCardId') createCriticalPath(@Param('styleCardId') id: string, @Body() dto: any) { return this.svc.createCriticalPath(id, dto); }
-  @Post('critical-path/:id/tasks') addCPTask(@Param('id') cpId: string, @Body() dto: any) { return this.svc.addCriticalPathTask(cpId, dto); }
+  @Post('critical-path/:id/tasks') addCPTask(@Param('id') cpId: string, @Body() dto: any, @CurrentUser() u: any) { return this.svc.addCriticalPathTask(cpId, dto, u.companyId); }
   @Put('critical-path/:id/tasks/:taskId') updateCPTask(@Param('id') cpId: string, @Param('taskId') tId: string, @Body() dto: any) { return this.svc.updateCriticalPathTask(cpId, tId, dto); }
   @Patch('critical-path/:id/tasks/:taskId/status') updateCPTaskStatus(@Param('id') cpId: string, @Param('taskId') tId: string, @Body('status') status: string) { return this.svc.updateCriticalPathTaskStatus(cpId, tId, status); }
   @Delete('critical-path/:id/tasks/:taskId') deleteCPTask(@Param('id') cpId: string, @Param('taskId') tId: string) { return this.svc.deleteCriticalPathTask(cpId, tId); }

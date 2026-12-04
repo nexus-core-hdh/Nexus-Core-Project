@@ -13,6 +13,7 @@ import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { AuditService } from '../../src/modules/audit/audit.service';
 import { CompanyProvisioningService, PROVISIONING_PERMISSIONS } from '../../src/modules/company/company-provisioning.service';
+import { CompanyCalendarService } from '../../src/modules/company/company-calendar.service';
 import { CompanyFirstAdminService, inviteTtlMs } from '../../src/modules/company/company-first-admin.service';
 import { CompaniesController } from '../../src/modules/company/companies.controller';
 import { CompanyService } from '../../src/modules/company/company.service';
@@ -63,7 +64,7 @@ before(async () => {
   assert.notEqual(db, DEV_DATABASE_NAME);
   const audit = new AuditService(prisma);
   mail = new FakeMail();
-  provisioning = new CompanyProvisioningService(prisma, audit);
+  provisioning = new CompanyProvisioningService(prisma, audit, new CompanyCalendarService(prisma));
   resets = new PasswordResetService(prisma, mail as any);
   firstAdmin = new CompanyFirstAdminService(prisma, audit, mail as any, resets);
   auth = new AuthService(prisma, new JwtService({}), config);
@@ -242,7 +243,7 @@ describe('Create First Admin (the Users screen\'s creation, aimed at a new compa
 
     // Company isolation for the new admin
     const me: any = await strategy.validate({ sub: user.id, email: user.email, companyId: company.id } as any);
-    assert.equal((await new CompanyService(prisma).getCompany(me.companyId)).data.id, company.id);
+    assert.equal((await new CompanyService(prisma, new CompanyCalendarService(prisma)).getCompany(me.companyId)).data.id, company.id);
     await rejects(provisioning.list({ id: me.id, companyId: me.companyId }), 403, /platform owner/);
     await rejects(firstAdmin.create({ id: me.id, companyId: me.companyId }, company.id, adminDto()), 403, /platform owner/);
   });
@@ -365,7 +366,7 @@ describe('No password leaves the server', () => {
       await firstAdmin.status(pa, company.id),
       await provisioning.get(pa, company.id),
       await provisioning.list(pa),
-      await new CompanyService(prisma).getCompany(company.id),
+      await new CompanyService(prisma, new CompanyCalendarService(prisma)).getCompany(company.id),
       await users.findAll(company.id),
     ];
     for (const r of reads) {

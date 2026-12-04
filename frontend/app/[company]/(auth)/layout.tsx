@@ -7,6 +7,7 @@ import { AppSidebar } from "@/components/layout/sidebar/app-sidebar";
 import { SiteHeader } from "@/components/layout/header";
 import { WorkspaceTabBar } from "@/components/layout/workspace/workspace-tab-bar";
 import { CompanyCheck } from "./components/company-check";
+import { SessionExpiredDialog } from "@/components/layout/session-expired-dialog";
 import { ExceptionLogger } from "./components/exception-logger";
 import { ContentContainer } from "./components/contentContainer";
 
@@ -46,6 +47,7 @@ export default async function AuthLayout({
         } as React.CSSProperties
       }>
       <CompanyCheck />
+      <SessionExpiredDialog />
       <AppSidebar variant="inset" />
       <SidebarInset>
         <SiteHeader />

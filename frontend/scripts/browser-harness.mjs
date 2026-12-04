@@ -165,5 +165,6 @@ export async function openPage(html, { width = 1200, height = 900 } = {}) {
     for (let i = 1; i <= 5; i++) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x + (dx * i) / 5, y: rect.y + (dy * i) / 5, button: "left", buttons: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x + dx, y: rect.y + dy, button: "left", clickCount: 1 });
   };
-  return { evaluate, waitFor, click, dblclick, press, type, drag, sleep, screenshot, close, consoleErrors, browser: exe };
+  // `send`: a raw DevTools Protocol call (e.g. Emulation.setTimezoneOverride).
+  return { evaluate, waitFor, click, dblclick, press, type, drag, sleep, screenshot, close, consoleErrors, browser: exe, send };
 }

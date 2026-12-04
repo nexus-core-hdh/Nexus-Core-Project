@@ -1,3 +1,5 @@
+import { asSessionExpiredError, isSessionEndedResponse } from './session-expiry';
+
 const BASE = process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1';
 
 async function request<T = any>(path: string, init?: RequestInit): Promise<T> {
@@ -22,6 +24,8 @@ async function request<T = any>(path: string, init?: RequestInit): Promise<T> {
     const err = await res.json().catch(() => ({ message: 'Request failed' }));
     const error = new Error(err.message || 'Request failed');
     (error as any).status = res.status;
+    // The sign-in token was rejected (expired / invalid / missing): say so, and let the app offer sign-in.
+    if (isSessionEndedResponse(res.status, err.message)) throw asSessionExpiredError(error);
     // API not reachable through the proxy (e.g. 503 BACKEND_UNAVAILABLE while it restarts) — same
     // flag lib/api.ts sets, so callers can tell "try again" apart from a real API error.
     if ([502, 503, 504].includes(res.status)) (error as any).isNetworkError = true;
@@ -190,6 +194,8 @@ export const plmApi = {
     upsertLines: (id: string, lines: any[]) => api.put(plm(`/templates/${id}/lines`), lines), deleteLine: (id: string, lineId: string) => api.delete(plm(`/templates/${id}/lines/${lineId}`)),
     // Whether this database can keep a Process on a detail line (staged migration on the backend).
     lineProcessStatus: (): Promise<{ available: boolean }> => api.get(plm(`/templates/line-process-status`)),
+    /** Whether template lines / flow tasks can keep a Resource Card (staged migration 20261202000000_plm_resource_card_link). */
+    resourceLinkStatus: (): Promise<{ available: boolean }> => api.get(plm(`/templates/resource-link-status`)),
   },
   costingSheets: {
     list: (q?: any) => api.get(plm('/costing-sheets', q)),
@@ -278,6 +284,18 @@ export const plmApi = {
     getCostingSheets: (id: string) => api.get(plm(`/sample-cards/${id}/costing-sheets`)),
     issueCostingSheet: (id: string, d?: any) => api.post(plm(`/sample-cards/${id}/issue-costing-sheet`), d || {}),
   },
+  // Sample Card → Start Sampling Flow (nexuscore-backend sample-flow.controller.ts). Picker + template reads
+  // write nothing; `create` (Confirm / Revise) is idempotent by requestKey.
+  sampleFlows: {
+    forCard: (cardId: string) => api.get(plm(`/sample-cards/${cardId}/flow`)),
+    templates: (cardId: string, search?: string) => api.get(plm(`/sample-cards/${cardId}/flow-templates`, search ? { search } : undefined)),
+    template: (cardId: string, templateId: string) => api.get(plm(`/sample-cards/${cardId}/flow-templates/${templateId}`)),
+    create: (cardId: string, d: any) => api.post(plm(`/sample-cards/${cardId}/flow`), d),
+    nextStep: (flowId: string, today?: string) => api.post(plm(`/sample-flows/${flowId}/next-step`), { today }),
+    previousStep: (flowId: string) => api.post(plm(`/sample-flows/${flowId}/previous-step`), {}),
+    cancel: (flowId: string) => api.post(plm(`/sample-flows/${flowId}/cancel`), {}),
+    requestTask: (flowId: string, taskId: string) => api.post(plm(`/sample-flows/${flowId}/tasks/${taskId}/request`), {}),
+  },
   swatchCards: {
     list: (q?: any) => api.get(plm('/swatch-cards', q)),
     create: (d: any) => api.post(plm('/swatch-cards'), d),
@@ -328,6 +346,8 @@ export const plmApi = {
   },
   criticalPath: {
     list: (q?: any) => api.get(plm('/critical-path', q)),
+    /** Style Card Chart: the company's active Sampling Flows, Style Cards × processes (read-only). */
+    chart: () => api.get(plm('/critical-path-chart')),
     create: (d: any) => api.post(plm('/critical-path'), d),
     get: (id: string) => api.get(plm(`/critical-path/${id}`)),
     gantt: (cpId: string) => api.get(plm(`/critical-path/${cpId}/gantt`)),
@@ -1331,6 +1351,22 @@ export const legacyErpApi = {
     /** Shared reference pickers: main-bank / district / town / street (parentId = city / district / town). */
     refs: (kind: "main-bank" | "district" | "town" | "street", search?: string, parentId?: number | null) =>
       api.get(`/legacy-erp/bank-cards/refs/${kind}?${new URLSearchParams({ ...(search ? { search } : {}), ...(parentId ? { parentId: String(parentId) } : {}) })}`),
+  },
+  // Resource Cards — the legacy resource master (MA_Resource): list, card, Work Days, Attributes, pickers.
+  resourceCards: {
+    list: (search?: string, paging?: PageRequest, filters: { type?: number | string; inUse?: boolean } = {}) =>
+      api.get(withPaging(`/legacy-erp/resource-cards?${new URLSearchParams({ ...(search ? { search } : {}), ...(filters.type ? { type: String(filters.type) } : {}), ...(filters.inUse ? { inUse: "1" } : {}) })}`, paging)),
+    get: (id: number) => api.get(`/legacy-erp/resource-cards/${id}`),
+    getByCode: (code: string) => api.get(`/legacy-erp/resource-cards/by-code/${encodeURIComponent(code)}`),
+    create: (d: Record<string, any>) => api.post("/legacy-erp/resource-cards", d),
+    update: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/resource-cards/${id}`, d),
+    updateWorkDays: (id: number, d: Record<string, any>) => api.put(`/legacy-erp/resource-cards/${id}/work-days`, d),
+    attributes: (id: number) => api.get(`/legacy-erp/resource-cards/${id}/attributes`),
+    updateAttributes: (id: number, list: Array<{ attributeSetId: number; attributeSetItemId: number | null }>) => api.put(`/legacy-erp/resource-cards/${id}/attributes`, list),
+    delete: (id: number) => api.delete(`/legacy-erp/resource-cards/${id}`),
+    /** Pickers: the caller's company's live records. */
+    refs: (kind: "employee-card" | "department-card" | "employee" | "department" | "workplace" | "address" | "vehicle" | "resource", search?: string) =>
+      api.get(`/legacy-erp/resource-cards/refs/${kind}${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   },
   bankAccountCards: {
     list: (search?: string, bankId?: number | null, paging?: PageRequest) => {

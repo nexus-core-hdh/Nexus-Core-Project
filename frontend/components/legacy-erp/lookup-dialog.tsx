@@ -21,9 +21,11 @@ export interface LookupDialogProps<T> {
   getLabel: (item: T) => string;
   getValue: (item: T) => string | number;
   onSelect: (item: T) => void;
+  /** What an empty result says (default "No results found.") — e.g. why nothing is eligible. Gets the search text. */
+  emptyMessage?: (search: string) => React.ReactNode;
 }
 
-export function LookupDialog<T>({ open, onOpenChange, title, fetchOptions, getLabel, getValue, onSelect }: LookupDialogProps<T>) {
+export function LookupDialog<T>({ open, onOpenChange, title, fetchOptions, getLabel, getValue, onSelect, emptyMessage }: LookupDialogProps<T>) {
   const [search, setSearch] = useState("");
   const [options, setOptions] = useState<T[]>([]);
   const [loading, setLoading] = useState(false);
@@ -52,7 +54,7 @@ export function LookupDialog<T>({ open, onOpenChange, title, fetchOptions, getLa
     <CommandDialog open={open} onOpenChange={onOpenChange} title={title} description={`Search ${title}`}>
       <CommandInput placeholder={`Search ${title}...`} value={search} onValueChange={setSearch} />
       <CommandList>
-        <CommandEmpty>{loading ? "Searching..." : error ? <span role="alert" className="text-destructive">Couldn&apos;t load {title}: {error}</span> : "No results found."}</CommandEmpty>
+        <CommandEmpty>{loading ? "Searching..." : error ? <span role="alert" className="text-destructive">Couldn&apos;t load {title}: {error}</span> : emptyMessage ? <span data-lookup-empty>{emptyMessage(search)}</span> : "No results found."}</CommandEmpty>
         <CommandGroup heading={title}>
           {options.map((item) => (
             // value drives cmdk's own client-side fuzzy match on top of our server-side

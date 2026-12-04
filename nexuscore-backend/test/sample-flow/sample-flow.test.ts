@@ -1,0 +1,311 @@
+// Sample Card → Start Sampling Flow, through the REAL SampleFlowController + SampleFlowService on the throwaway
+// test database (the staged migration 20261201000000_sample_flow is applied there by prepare-test-db).
+// Covers: Department + company filtering of the template picker, Sample Types, task generation from the saved
+// template, scheduling on save, idempotent Confirm, one active flow per card, mandatory / predecessor removal,
+// failures that write nothing, Next / Previous Step, Revise (history kept), Request Task (once), Cancel, and
+// that the template and the Sample Card themselves are never changed.
+// Run: npm run test:sample-flow
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+useTestDatabase();
+
+import 'reflect-metadata';
+import { after, before, describe, test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { PrismaService } from '../../src/prisma/prisma.service';
+import { PlmDefinitionsService } from '../../src/modules/plm/plm-definitions.service';
+import { PlmOperationsService } from '../../src/modules/plm/plm-operations.service';
+import { SampleFlowService } from '../../src/modules/plm/sample-flow.service';
+import { CompanyCalendarService } from '../../src/modules/company/company-calendar.service';
+import { ALL_DAYS } from '../../src/modules/plm/working-days';
+import { SampleFlowController } from '../../src/modules/plm/sample-flow.controller';
+
+let prisma: PrismaService;
+let ctrl: SampleFlowController;
+const RUN = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
+let seq = 0;
+const uniq = (p: string) => `${p}${RUN}${++seq}`.slice(0, 40);
+type U = { id: string; companyId: string; branchId: string };
+let A: U; let B: U;
+let deptA: string; let deptOther: string; let deptB: string;
+let ST: { proto: string; fit: string; sms: string };
+let emp: { a1: string; a2: string; b1: string };
+let tpl: { main: string; other: string; noDept: string; inactive: string; theirs: string; cycle: string };
+let mainLines: Record<string, string>;
+
+const card = async (u: U, departmentId: string | null) =>
+  (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: ST.proto, title: 'Card', departmentId, branchId: u.branchId, createdBy: u.id } })).id;
+
+before(async () => {
+  prisma = new PrismaService();
+  const [{ db }] = await prisma.$queryRaw<{ db: string }[]>`SELECT current_database() AS db`;
+  assertSafeTestDatabase(db);
+  assert.notEqual(db, DEV_DATABASE_NAME);
+  const defs = new PlmDefinitionsService(prisma);
+  const ops = new PlmOperationsService(prisma, { publish: async () => {} } as any, { log: async () => {} } as any);
+  ctrl = new SampleFlowController(new SampleFlowService(prisma, defs, ops, new CompanyCalendarService(prisma)));
+
+  const company = async () => (await prisma.company.create({ data: { name: uniq('Co') } })).id;
+  const [ca, cb] = [await company(), await company()];
+  // The calendar-day baseline: these companies work every day, so the dates are the pre-calendar rule's exactly
+  // (Working Days behaviour is tested in generated-templates.test.ts).
+  for (const c of [ca, cb]) await new CompanyCalendarService(prisma).setWorkingDays(c, [...ALL_DAYS]);
+  const [ba, bb] = [(await prisma.branch.create({ data: { companyId: ca, name: uniq('HQ') } })).id, (await prisma.branch.create({ data: { companyId: cb, name: uniq('HQ') } })).id];
+  const user = async (companyId: string, branchId: string): Promise<U> => ({ id: (await prisma.user.create({ data: { companyId, branchId, name: uniq('u'), email: `${uniq('u')}@test.invalid`.toLowerCase(), password: 'x' } })).id, companyId, branchId });
+  A = await user(ca, ba); B = await user(cb, bb);
+  const dept = async (branchId: string) => (await prisma.departmentCard.create({ data: { code: uniq('D'), name: 'Development', branchId } })).id;
+  deptA = await dept(ba); deptOther = await dept(ba); deptB = await dept(bb);
+  const st = async (name: string, sequence: number) => (await prisma.styleSampleType.create({ data: { code: uniq('ST'), name, sequence } })).id;
+  ST = { proto: await st('Initial Sample', 1), fit: await st('Lab Dips', 2), sms: await st('Strike-Off', 3) };
+  const proc = async (name: string) => (await prisma.processCard.create({ data: { code: uniq('P'), name } })).id;
+  const P = { yarn: await proc('YARN (IN HOUSE)'), dye: await proc('Yarn Dyeing'), knit: await proc('Knitting'), wash: await proc('Washing'), lab: await proc('Lab Dip'), pack: await proc('Packing') };
+  const employee = async (departmentId: string, branchId: string) => (await prisma.employeeCard.create({ data: { employeeNumber: uniq('E'), name: 'Worker', departmentId, branchId } })).id;
+  emp = { a1: await employee(deptA, ba), a2: await employee(deptA, ba), b1: await employee(deptB, bb) };
+
+  const template = async (u: U, departmentId: string | null, lines: any[], isActive = true) => {
+    const t = await prisma.plmTemplate.create({ data: { code: uniq('T'), name: 'Initial Sample', type: 'style-card', structure: {}, departmentId, isActive, branchId: u.branchId, createdBy: u.id } });
+    for (const [i, l] of lines.entries()) await prisma.plmTemplateLine.create({ data: { templateId: t.id, sequence: i, ...l } });
+    return t.id;
+  };
+  // Item:      1 yarn(proto, mand)  2 dye(after 1, proto)  3 knit(after 2, proto)  4 lab(fit)  5 pack(no type, after 3)  6 wash(sms)  7 wash(proto, not in use)
+  tpl = {
+    main: await template(A, deptA, [
+      { sampleTypeId: ST.proto, processId: P.yarn, duration: 5, mandatory: true, resourceEmployeeId: emp.a1, explanation: 'Yarn in house' },
+      { sampleTypeId: ST.proto, processId: P.dye, duration: 5, previousOrderNo: '1' },
+      { sampleTypeId: ST.proto, processId: P.knit, duration: 3, previousOrderNo: '2', resourceEmployeeId: emp.a2 },
+      { sampleTypeId: ST.fit, processId: P.lab, duration: 2 },
+      { sampleTypeId: null, processId: P.pack, duration: 1, previousOrderNo: '3' },
+      { sampleTypeId: ST.sms, processId: P.wash, duration: 4 },
+      { sampleTypeId: ST.proto, processId: P.wash, duration: 9, inUse: false },
+    ]),
+    other: await template(A, deptOther, [{ sampleTypeId: ST.proto, processId: P.yarn, duration: 1 }]),
+    noDept: await template(A, null, [{ sampleTypeId: ST.proto, processId: P.yarn, duration: 1 }]),
+    inactive: await template(A, deptA, [{ sampleTypeId: ST.proto, processId: P.yarn, duration: 1 }], false),
+    theirs: await template(B, deptA, [{ sampleTypeId: ST.proto, processId: P.yarn, duration: 1 }]),
+    cycle: await template(A, deptA, [{ sampleTypeId: ST.proto, processId: P.yarn, duration: 1, previousOrderNo: '2' }, { sampleTypeId: ST.proto, processId: P.dye, duration: 1, previousOrderNo: '1' }]),
+  };
+  const lines = await prisma.plmTemplateLine.findMany({ where: { templateId: tpl.main }, orderBy: { sequence: 'asc' } });
+  mainLines = Object.fromEntries(lines.map((l, i) => [String(i + 1), l.id]));
+});
+after(async () => { await prisma.$disconnect(); });
+
+let keyN = 0;
+const key = () => `rk-${RUN}-${++keyN}`;
+const confirm = (cardId: string, extra: any = {}, u: U = A) => ctrl.createFlow(cardId, { requestKey: key(), templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1, ...extra }, u) as Promise<any>;
+const flowRows = async (cardId: string) => prisma.sampleFlow.findMany({ where: { sampleCardId: cardId }, include: { tasks: true } });
+
+describe('Sampling Flow — template picker (Department + company)', () => {
+  test('offers only in-use templates of the card\'s Department and company; not another Department\'s, Department-less, inactive or another company\'s', async () => {
+    const c = await card(A, deptA);
+    const r: any = await ctrl.eligibleTemplates(c, undefined as any, A);
+    const ids = r.templates.map((t: any) => t.id);
+    assert.ok(ids.includes(tpl.main) && ids.includes(tpl.cycle));
+    for (const id of [tpl.other, tpl.noDept, tpl.inactive, tpl.theirs]) assert.ok(!ids.includes(id));
+    assert.equal(r.department.id, deptA);
+    assert.ok(r.templates.every((t: any) => t.department.id === deptA));
+  });
+
+  test('search by Flow Code or Explanation; a card without a Department gets a clear message and no templates', async () => {
+    const c = await card(A, deptA);
+    const code = (await prisma.plmTemplate.findUnique({ where: { id: tpl.main } }))!.code!;
+    assert.deepEqual((await ctrl.eligibleTemplates(c, code, A) as any).templates.map((t: any) => t.id), [tpl.main]);
+    assert.equal((await ctrl.eligibleTemplates(c, 'initial sample', A) as any).templates.length, 2);
+    assert.equal((await ctrl.eligibleTemplates(c, 'zzz-nothing', A) as any).templates.length, 0);
+    const none: any = await ctrl.eligibleTemplates(await card(A, null), undefined as any, A);
+    assert.deepEqual(none.templates, []);
+    assert.match(none.message, /no Department/);
+  });
+
+  test('another company can\'t see the card, and a template of another Department / company can\'t be opened for it', async () => {
+    const c = await card(A, deptA);
+    await assert.rejects(ctrl.eligibleTemplates(c, undefined as any, B), /Sample card not found/);
+    await assert.rejects(ctrl.templateForFlow(c, tpl.theirs, A), /not available for this Sample Card's Department/);
+    await assert.rejects(ctrl.templateForFlow(c, tpl.other, A), /not available/);
+  });
+});
+
+describe('Sampling Flow — Sample Types and Request Tasks from the saved template', () => {
+  test('the template\'s Sample Types (in-use lines only) and its lines with Item No, Previous Order No, Process, Mandatory, Duration, Resource', async () => {
+    const r: any = await ctrl.templateForFlow(await card(A, deptA), tpl.main, A);
+    assert.deepEqual(r.sampleTypes.map((t: any) => [t.name, t.tasks]), [['Initial Sample', 3], ['Lab Dips', 1], ['Strike-Off', 1]]);
+    const l = Object.fromEntries(r.lines.map((x: any) => [x.itemNo, x]));
+    assert.deepEqual(Object.keys(l).map(Number), [1, 2, 3, 4, 5, 6], 'item 7 is not in use');
+    assert.deepEqual([l[1].process.name, l[1].mandatory, l[1].duration, l[1].resource.id, l[1].explanation], ['YARN (IN HOUSE)', true, 5, emp.a1, 'Yarn in house']);
+    assert.deepEqual([l[3].previousOrderNo, l[3].resource.id, l[5].sampleTypeId], ['2', emp.a2, null]);
+  });
+
+  test('Confirm saves ONE flow with only the selected types\' tasks (+ lines with no type), scheduled and linked to their template lines', async () => {
+    const c = await card(A, deptA);
+    const f = await confirm(c, { sampleQuantity: 3 });
+    assert.deepEqual(f.tasks.map((t: any) => [t.itemNo, t.process.name, t.plannedStart, t.plannedEnd]), [
+      [1, 'YARN (IN HOUSE)', '2026-12-01', '2026-12-06'],
+      [2, 'Yarn Dyeing', '2026-12-07', '2026-12-12'],
+      [3, 'Knitting', '2026-12-13', '2026-12-16'],
+      [5, 'Packing', '2026-12-17', '2026-12-18'],
+    ]);
+    assert.equal(f.deliveryDate, '2026-12-19');
+    assert.deepEqual([f.version, f.status, f.sampleQuantity, f.sampleTypes.map((t: any) => t.id)], [1, 'active', 3, [ST.proto]]);
+    const rows = await flowRows(c);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].tasks.map((t) => t.templateLineId).sort(), [mainLines['1'], mainLines['2'], mainLines['3'], mainLines['5']].sort());
+    assert.equal(rows[0].tasks.find((t) => t.itemNo === 1)!.resourceEmployeeId, emp.a1);
+  });
+
+  test('several Sample Types: their tasks together (two independent roots start on the Start Date); unselected types\' tasks stay out', async () => {
+    const both = await confirm(await card(A, deptA), { sampleTypeIds: [ST.proto, ST.fit] });
+    assert.deepEqual(both.tasks.map((t: any) => t.itemNo), [1, 4, 2, 3, 5], 'dependency order: the roots (1, 4) first');
+    assert.equal(both.tasks.find((t: any) => t.itemNo === 4).plannedStart, '2026-12-01');
+    assert.ok(!both.tasks.some((t: any) => t.itemNo === 6), 'Strike-Off was not selected');
+    // A selection without Initial Sample is refused (see "validation"): item 5 (no type) follows item 3.
+  });
+
+  test('user choices are applied: root start, durations, assigned / cleared resources; the server recomputes the dates', async () => {
+    const f = await confirm(await card(A, deptA), { tasks: [
+      { key: mainLines['1'], start: '2026-12-05', resourceEmployeeId: null },
+      { key: mainLines['2'], duration: 1, resourceEmployeeId: emp.a2 },
+    ] });
+    const by = Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, t]));
+    assert.deepEqual([by[1].plannedStart, by[1].resource, by[2].plannedStart, by[2].duration, by[2].resource.id, by[3].plannedStart, by[3].resource.id],
+      ['2026-12-05', null, '2026-12-11', 1, emp.a2, '2026-12-13', emp.a2]);
+  });
+
+  test('Previous Order No changed in Request Tasks: the server schedules with it, saves it on the flow, and leaves the template alone', async () => {
+    const tplBefore = JSON.stringify(await prisma.plmTemplateLine.findMany({ where: { templateId: tpl.main }, orderBy: { sequence: 'asc' } }));
+    // Template: 1 (5 d) → 2 (5 d) → 3 (3 d) → 5 (1 d). Item 2 cleared (a root), Item 3 now follows Item 1.
+    const f = await confirm(await card(A, deptA), { tasks: [
+      { key: mainLines['2'], previousOrderNo: null },
+      { key: mainLines['3'], previousOrderNo: '1' },
+    ] });
+    const by = Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, t]));
+    assert.deepEqual([by[2].previousOrderNo, by[2].previousItemNo, by[3].previousOrderNo, by[3].previousItemNo], [null, null, '1', 1]);
+    assert.deepEqual([by[1].plannedStart, by[2].plannedStart, by[3].plannedStart, by[5].plannedStart], ['2026-12-01', '2026-12-01', '2026-12-07', '2026-12-11']);
+    assert.equal(f.deliveryDate, '2026-12-13');
+    assert.equal(by[1].resource.id, emp.a1, 'resources, durations and mandatory flags are untouched');
+    assert.equal(by[3].resource.id, emp.a2);
+    assert.equal(by[1].mandatory, true);
+    // Item 2 is no longer followed, so it can now be removed.
+    const g = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['3'], previousOrderNo: '1' }, { key: mainLines['2'], deleted: true }] });
+    assert.deepEqual(g.tasks.map((t: any) => t.itemNo).sort(), [1, 3, 5]);
+    assert.equal(JSON.stringify(await prisma.plmTemplateLine.findMany({ where: { templateId: tpl.main }, orderBy: { sequence: 'asc' } })), tplBefore, 'template unchanged');
+  });
+});
+
+describe('Sampling Flow — validation and failures write nothing', () => {
+  const refused = async (cardId: string, extra: any, re: RegExp, u: U = A) => {
+    await assert.rejects(confirm(cardId, extra, u), re);
+    assert.equal((await flowRows(cardId)).length, 0, 'nothing saved');
+  };
+  test('no / duplicate / foreign Sample Types, removing a mandatory task or a predecessor, a bad quantity, start or resource', async () => {
+    const c = await card(A, deptA);
+    await refused(c, { sampleTypeIds: [] }, /Select at least one Sample Type/);
+    await refused(c, { sampleTypeIds: [ST.proto, ST.proto] }, /selected twice/);
+    await refused(c, { sampleTypeIds: [ST.fit, 'nope'] }, /not on this template/);
+    await refused(c, { tasks: [{ key: mainLines['1'], deleted: true }] }, /Item 1 is mandatory/);
+    await refused(c, { tasks: [{ key: mainLines['2'], deleted: true }] }, /Item 2 can't be removed: Item 3 follows it/);
+    await refused(c, { sampleQuantity: 0 }, /Sample Quantity/);
+    await refused(c, { startDate: '2026-13-01' }, /valid Start Date/);
+    await refused(c, { tasks: [{ key: mainLines['2'], resourceEmployeeId: emp.b1 }] }, /not one of this company's employees/);
+    await refused(c, { tasks: [{ key: mainLines['4'] }] }, /does not belong/);
+    await refused(c, { tasks: [{ key: mainLines['2'], duration: -1 }] }, /Duration/);
+    await refused(c, { sampleTypeIds: [ST.fit] }, /Item 5: Follows Item 3, which is not part of this flow/);
+    await refused(c, { tasks: [{ key: mainLines['1'], previousOrderNo: '3' }] }, /Circular Previous Order No between Items 1, 2, 3/);
+    await refused(c, { tasks: [{ key: mainLines['2'], previousOrderNo: '99' }] }, /Follows Item 99, which is not part of this flow/);
+    await refused(c, { tasks: [{ key: mainLines['2'], previousOrderNo: 'x' }] }, /is not an Item No/);
+    await refused(c, { tasks: [{ key: mainLines['3'], previousOrderNo: '1' }, { key: mainLines['1'], deleted: true }] }, /Item 1 is mandatory/);
+  });
+
+  test('a circular template is refused with a clear message; another company can\'t confirm on the card', async () => {
+    const c = await card(A, deptA);
+    await refused(c, { templateId: tpl.cycle }, /Circular Previous Order No between Items 1, 2/);
+    await refused(c, {}, /Sample card not found/, B);
+  });
+
+  test('repeated / retried Confirm with the same request key returns the same flow; a second flow is refused while one is active', async () => {
+    const c = await card(A, deptA);
+    const requestKey = key();
+    const body = { requestKey, templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1 };
+    const [x, y, z] = await Promise.all([ctrl.createFlow(c, body, A), ctrl.createFlow(c, body, A), ctrl.createFlow(c, body, A)]) as any[];
+    assert.equal(new Set([x.id, y.id, z.id]).size, 1);
+    const rows = await flowRows(c);
+    assert.deepEqual([rows.length, rows[0].tasks.length], [1, 4], 'one flow, no duplicate tasks');
+    await assert.rejects(confirm(c), /already has an active sampling flow/);
+    assert.equal((await flowRows(c)).length, 1);
+  });
+});
+
+describe('Sampling Flow — reopening and the sidebar actions', () => {
+  test('reopening the card returns the saved flow; a card without one returns none; another company sees nothing', async () => {
+    const c = await card(A, deptA);
+    assert.deepEqual(await ctrl.getCardFlow(c, A), { available: true, message: null, flow: null, versions: 0 });
+    const f = await confirm(c);
+    const again: any = await ctrl.getCardFlow(c, A);
+    assert.deepEqual([again.flow.id, again.flow.tasks.map((t: any) => t.itemNo), again.flow.stage], [f.id, [1, 2, 3, 5], 'planned']);
+    await assert.rejects(ctrl.getCardFlow(c, B), /Sample card not found/);
+  });
+
+  test('Next Step starts, then completes and starts the next task in schedule order; Previous Step undoes it', async () => {
+    const f = await confirm(await card(A, deptA));
+    const status = (x: any) => x.tasks.map((t: any) => `${t.itemNo}:${t.status}`).join(' ');
+    let s: any = await ctrl.nextStep(f.id, { today: '2026-12-01' }, A);
+    assert.equal(status(s), '1:started 2:planned 3:planned 5:planned');
+    assert.equal(s.tasks[0].actualStart, '2026-12-01');
+    s = await ctrl.nextStep(f.id, { today: '2026-12-06' }, A);
+    assert.equal(status(s), '1:completed 2:started 3:planned 5:planned');
+    assert.deepEqual([s.tasks[0].actualEnd, s.currentTaskId], ['2026-12-06', s.tasks[1].id]);
+    s = await ctrl.previousStep(f.id, A);
+    assert.equal(status(s), '1:started 2:planned 3:planned 5:planned');
+    s = await ctrl.previousStep(f.id, A);
+    assert.equal(status(s), '1:planned 2:planned 3:planned 5:planned');
+    await assert.rejects(ctrl.previousStep(f.id, A), /no earlier step/);
+    for (let i = 0; i < 5; i++) s = await ctrl.nextStep(f.id, {}, A);
+    assert.equal(s.stage, 'completed');
+    await assert.rejects(ctrl.nextStep(f.id, {}, A), /already completed/);
+  });
+
+  test('Revise saves version 2 (the old version kept as "revised"), carrying each task\'s progress', async () => {
+    const c = await card(A, deptA);
+    const v1 = await confirm(c);
+    await ctrl.nextStep(v1.id, { today: '2026-12-01' }, A);
+    const v2 = await confirm(c, { previousFlowId: v1.id, startDate: '2026-12-10', tasks: [{ key: mainLines['3'], duration: 10 }] });
+    assert.deepEqual([v2.version, v2.status, v2.tasks[0].status, v2.tasks[0].plannedStart, v2.tasks[2].duration], [2, 'active', 'started', '2026-12-10', 10]);
+    const rows = await flowRows(c);
+    assert.deepEqual(rows.map((r) => [r.version, r.status]).sort(), [[1, 'revised'], [2, 'active']]);
+    assert.equal((await ctrl.getCardFlow(c, A) as any).flow.id, v2.id);
+    await assert.rejects(confirm(c, { previousFlowId: v1.id }), /no longer the active flow/);
+  });
+
+  test('Request Task raises one PLM Task for the task (repeat clicks reuse it)', async () => {
+    const f = await confirm(await card(A, deptA));
+    const t1 = f.tasks[0];
+    const [a, b] = await Promise.all([ctrl.requestTask(f.id, t1.id, A), ctrl.requestTask(f.id, t1.id, A)]) as any[];
+    assert.equal(a.plmTask.id, b.plmTask.id);
+    const tasks = await prisma.plmTask.findMany({ where: { id: a.plmTask.id } });
+    assert.equal(tasks.length, 1);
+    assert.match(tasks[0].title, /^YARN \(IN HOUSE\) — /);
+    assert.equal(tasks[0].taskType, 'sample-flow');
+    assert.equal((await prisma.sampleFlowTask.findUnique({ where: { id: t1.id } }))!.plmTaskId, a.plmTask.id);
+    await assert.rejects(ctrl.requestTask(f.id, t1.id, B), /not found/);
+  });
+
+  test('Cancel Sampling Flow cancels it (kept as history); a new flow can then be started; actions on the cancelled flow are refused', async () => {
+    const c = await card(A, deptA);
+    const f = await confirm(c);
+    await assert.rejects(ctrl.cancel(f.id, B), /not found/);
+    assert.deepEqual(await ctrl.cancel(f.id, A), { id: f.id, status: 'cancelled' });
+    assert.equal((await ctrl.getCardFlow(c, A) as any).flow, null);
+    await assert.rejects(ctrl.nextStep(f.id, {}, A), /cancelled/);
+    const again = await confirm(c);
+    assert.deepEqual([again.status, again.version], ['active', 2], 'the version count continues after a cancelled flow');
+    assert.deepEqual((await flowRows(c)).map((r) => r.status).sort(), ['active', 'cancelled']);
+  });
+
+  test('the PLM Template and the Sample Card are never changed by any of this', async () => {
+    const c = await card(A, deptA);
+    const tBefore = await prisma.plmTemplate.findUnique({ where: { id: tpl.main }, include: { lines: { orderBy: { sequence: 'asc' } } } });
+    const cBefore = await prisma.sampleCard.findUnique({ where: { id: c } });
+    const f = await confirm(c);
+    await ctrl.nextStep(f.id, {}, A);
+    await ctrl.cancel(f.id, A);
+    assert.deepEqual(await prisma.plmTemplate.findUnique({ where: { id: tpl.main }, include: { lines: { orderBy: { sequence: 'asc' } } } }), tBefore);
+    assert.deepEqual(await prisma.sampleCard.findUnique({ where: { id: c } }), cBefore);
+  });
+});

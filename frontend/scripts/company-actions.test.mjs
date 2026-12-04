@@ -80,7 +80,15 @@ describe("Create Company form", () => {
 
   it("sends trimmed values and leaves blanks out", () => {
     assert.deepEqual(toCreateCompanyPayload(form({ name: " Acme ", slug: " ACME ", email: " a@b.co ", phone: "  ", industry: "Apparel" })),
-      { name: "Acme", slug: "acme", email: "a@b.co", industry: "Apparel" });
+      { name: "Acme", slug: "acme", workingDays: [1, 2, 3, 4, 5, 6], email: "a@b.co", industry: "Apparel" });
+  });
+
+  it("Working Days: a new company starts with Sunday off and Monday–Saturday working; at least one day is required; the chosen days are sent (sorted)", () => {
+    assert.deepEqual(EMPTY_COMPANY_FORM.workingDays, [1, 2, 3, 4, 5, 6]);
+    assert.match(validateCompanyForm(form({ name: "Acme", slug: "acme", workingDays: [] })).workingDays, /at least one working day/);
+    assert.deepEqual(validateCompanyForm(form({ name: "Acme", slug: "acme", workingDays: [0] })), {});
+    assert.deepEqual(toCreateCompanyPayload(form({ name: "Acme", slug: "acme", workingDays: [5, 1, 3] })).workingDays, [1, 3, 5]);
+    assert.equal(fieldForServerError("Working Days: choose at least one day (Sunday … Saturday)."), "workingDays");
   });
 
   it("puts a duplicate or reserved Company URL and a duplicate email on their fields", () => {
@@ -136,8 +144,8 @@ describe("Demo company on a Trial", () => {
   });
 
   it("sends accountType and trialEndDate only for a Demo company — never a subscription or plan", () => {
-    assert.deepEqual(toCreateCompanyPayload(form({ accountType: "Demo", trialEndDate: "2026-11-19" })), { name: "Acme", slug: "acme", accountType: "Demo", trialEndDate: "2026-11-19" });
-    assert.deepEqual(toCreateCompanyPayload(form({ accountType: "Standard", trialEndDate: "2026-11-19" })), { name: "Acme", slug: "acme" });
+    assert.deepEqual(toCreateCompanyPayload(form({ accountType: "Demo", trialEndDate: "2026-11-19" })), { name: "Acme", slug: "acme", workingDays: [1, 2, 3, 4, 5, 6], accountType: "Demo", trialEndDate: "2026-11-19" });
+    assert.deepEqual(toCreateCompanyPayload(form({ accountType: "Standard", trialEndDate: "2026-11-19" })), { name: "Acme", slug: "acme", workingDays: [1, 2, 3, 4, 5, 6] });
     assert.equal(fieldForServerError("The trial end date must be after today."), "trialEndDate");
   });
 

@@ -29,7 +29,9 @@ const fail = (m) => new Promise((_r, rej) => setTimeout(() => rej(new Error(m)),
 const write = (w) => { (window.__writes = window.__writes || []).push(JSON.parse(JSON.stringify(w))); };
 const withProcess = (t) => ({ ...t, lines: (t.lines || []).map((l) => { const p = db().processCards.find((x) => x.id === l.processId); return { ...l, process: p ? { id: p.id, code: p.code, name: p.name } : null }; }) });
 const known = {
-  "plmApi.departments.list": () => out([]), "plmApi.sampleTypes.list": () => out([]), "plmApi.employees.list": () => out([]),
+  "plmApi.departments.list": () => out([]), "plmApi.sampleTypes.list": () => out(db().sampleTypes || []), "plmApi.employees.list": () => out(db().employees || []),
+  "plmApi.templates.resourceLinkStatus": () => out({ available: !!db().resourceLink }),
+  "legacyErpApi.resourceCards.list": (search, _p, f) => { const q = (search || "").toLowerCase(); return out({ rows: (db().resourceCards || []).filter((r) => (!f || !f.inUse || r.inUse) && (!q || (r.code + " " + r.explanation).toLowerCase().includes(q))) }); },
   "plmApi.activityTypes.list": () => out(db().activityTypes || []),
   "plmApi.processCards.list": () => (db().processError ? fail("Server error loading processes") : out(db().processCards)),
   "plmApi.templates.lineProcessStatus": () => (db().statusError ? fail("status check failed")
@@ -40,7 +42,7 @@ const known = {
   "plmApi.templates.get": (id) => out(withProcess(db().templates[id])),
   "plmApi.templates.create": (d) => { write(["create", d]); const id = "tpl-" + (Object.keys(db().templates).length + 1); db().templates[id] = { ...d, id, lines: [] }; return out(db().templates[id]); },
   "plmApi.templates.update": (id, d) => { write(["update", id, d]); Object.assign(db().templates[id], d); return out(db().templates[id]); },
-  "plmApi.templates.upsertLines": (id, lines) => { write(["lines", id, lines]); db().templates[id].lines = lines.map((l, i) => ({ ...l, id: id + "-l" + i })); return out(withProcess(db().templates[id])); },
+  "plmApi.templates.upsertLines": (id, lines) => { write(["lines", id, lines]); db().templates[id].lines = lines.map((l, i) => { const rc = (db().resourceCards || []).find((r) => r.id === l.resourceId); return { ...l, id: id + "-l" + i, resourceCard: rc ? { id: rc.id, code: rc.code, name: rc.explanation } : null }; }); return out(withProcess(db().templates[id])); },
 };
 const deep = (p) => new Proxy(function () {}, {
   get: (_t, k) => (k === "then" ? undefined : deep(p + "." + String(k))),
@@ -266,5 +268,197 @@ describe("PLM Template form — No lookup and List button (real page, StrictMode
     await page.click(`document.querySelector('[data-testid=list-button]')`);
     await page.waitFor(`(window.__nav || []).length === 1`, { label: "navigated" });
     assert.deepEqual(await page.evaluate(`window.__nav`), [["list", "/plm/templates"]]);
+  });
+});
+
+// RESOURCE — a Resource Card (the legacy resource master) once the link migration is applied; before that, the
+// earlier Employee dropdown. A line saved with an Employee keeps it until a Resource Card replaces it or it is cleared.
+describe("PLM Template form — Resource column (real page, StrictMode)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  const cards = [
+    { id: 501, code: "13035", explanation: "Asim Ali", resourceType: 1, resourceTypeName: "Employee", inUse: true },
+    { id: 502, code: "M-07", explanation: "Knitting machine 7", resourceType: 3, resourceTypeName: "Machine", inUse: true },
+    { id: 503, code: "OLD-1", explanation: "Retired", resourceType: 3, resourceTypeName: "Machine", inUse: false },
+  ];
+  const tpl = (extra = {}) => freshDb({
+    resourceCards: cards, employees: [{ id: "e1", employeeNumber: "E-1", name: "Emp One" }, { id: "e2", employeeNumber: "E-2", name: "Emp Two" }],
+    templates: { "tpl-1": { id: "tpl-1", code: "R1", name: "Resources", isActive: true, lines: [
+      { id: "l0", sequence: 0, explanation: "knit", mandatory: false, selectSampleType: false, inUse: true, resourceId: 501, resourceCard: { id: 501, code: "13035", name: "Asim Ali" } },
+      { id: "l1", sequence: 1, explanation: "dye", mandatory: false, selectSampleType: false, inUse: true, resourceEmployeeId: "e1", resourceId: null, resourceCard: null },
+    ] } },
+    ...extra,
+  });
+  const cell = (n) => `document.querySelectorAll('[data-testid=resource-cell]')[${n - 1}]`;
+  const expl = (n) => `document.querySelectorAll('[data-testid=resource-explanation]')[${n - 1}].textContent.trim()`;
+
+  it("shows each line's saved Resource Card (code + explanation) and an older Employee as '(employee)'; picking / clearing change only their line; Save sends the Resource Card id", async () => {
+    const page = await open(tpl({ resourceLink: true }), { search: "id=tpl-1&mode=edit" });
+    await page.waitFor(`${cell(1)}?.textContent.includes("13035 - Asim Ali")`, { timeout: 10000, label: "resource shown as code - name" });
+    assert.equal(await page.evaluate(expl(1)), "Asim Ali");
+    await page.waitFor(`${cell(2)}.textContent.includes("E-1 - Emp One (employee)")`, { label: "employee shown" });
+    assert.equal(await page.evaluate(expl(2)), "Emp One");
+    await page.click(`document.querySelector('[aria-label="Resource for line 2"]')`);
+    await page.waitFor(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /M-07/.test(i.textContent))`, { timeout: 10000, label: "resource cards" });
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /OLD-1/.test(i.textContent))`), false, "not-in-use resources are not offered");
+    await page.click(`[...document.querySelectorAll('[cmdk-item]')].find((i) => /M-07/.test(i.textContent))`);
+    await page.waitFor(`${cell(2)}.textContent.includes("M-07 - Knitting machine 7")`, { label: "assigned, shown as code - name" });
+    assert.equal(await page.evaluate(expl(2)), "Knitting machine 7");
+    await page.click(`document.querySelector('[aria-label="Clear resource of line 1"]')`);
+    await page.waitFor(`${cell(1)}.textContent.trim() === "—"`, { label: "cleared" });
+    assert.ok((await page.evaluate(`${cell(2)}.textContent`)).includes("M-07"), "line 2 untouched by clearing line 1");
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && m === "Saved")`, { timeout: 10000, label: "saved" });
+    const lw = (await writes(page)).find((w) => w[0] === "lines")[2];
+    assert.deepEqual(lw.map((l) => [l.resourceId, l.resourceEmployeeId]), [[null, null], [502, null]]);
+    await page.waitFor(`${cell(2)}.textContent.includes("M-07")`, { label: "restored after the save's reload" });
+  });
+
+  it("before the link migration the Employee dropdown is kept, and the line's Employee is sent unchanged", async () => {
+    const page = await open(tpl({ resourceLink: false }), { search: "id=tpl-1&mode=edit" });
+    // The selected value reads "code - name" (the screenshot's case: 14366 - Abubakar Amin).
+    await page.waitFor(`${cell(2)}?.querySelector('button[role=combobox]')?.textContent.trim() === "E-1 - Emp One"`, { timeout: 10000, label: "selected employee shown as code - name" });
+    assert.equal(await page.evaluate(`!!document.querySelector('[aria-label="Resource for line 1"]')`), false);
+    // Every option reads "code - name"; picking one stores the employee's id (unchanged value).
+    await page.click(`${cell(1)}.querySelector('button[role=combobox]')`);
+    await page.waitFor(`document.querySelectorAll('[role=option]').length >= 3`, { label: "options" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role=option]')].map((o) => o.textContent.trim())`), ["—", "E-1 - Emp One", "E-2 - Emp Two"]);
+    await choose(page, "E-2 - Emp Two");
+    await page.waitFor(`${cell(1)}.querySelector('button[role=combobox]').textContent.trim() === "E-2 - Emp Two"`, { label: "picked, shown as code - name" });
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && m === "Saved")`, { timeout: 10000, label: "saved" });
+    const lw = (await writes(page)).find((w) => w[0] === "lines")[2];
+    assert.deepEqual([lw[0].resourceEmployeeId, lw[1].resourceEmployeeId], ["e2", "e1"], "the ids are saved, not the labels");
+  });
+});
+
+describe("PLM Template form — Item No = row position, so Prev Order No follows its row when rows shift", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  // Item 1 ← 2 ← 3 ← 5; Item 4 independent (generated, not SFTEST).
+  const chain = () => freshDb({ templates: { "tpl-c": { id: "tpl-c", code: "C1", name: "Chain", isActive: true, lines: [
+    { id: "c0", sequence: 0, explanation: "one", previousOrderNo: null, mandatory: false, selectSampleType: false, inUse: true, duration: 1 },
+    { id: "c1", sequence: 1, explanation: "two", previousOrderNo: "1", mandatory: false, selectSampleType: false, inUse: true, duration: 2 },
+    { id: "c2", sequence: 2, explanation: "three", previousOrderNo: "2", mandatory: false, selectSampleType: false, inUse: true, duration: 3 },
+    { id: "c3", sequence: 3, explanation: "four", previousOrderNo: null, mandatory: false, selectSampleType: false, inUse: true, duration: 4 },
+    { id: "c4", sequence: 4, explanation: "five", previousOrderNo: "3", mandatory: false, selectSampleType: false, inUse: true, duration: 5 },
+  ] } } });
+  const prevs = (page) => page.evaluate(`[...document.querySelectorAll('input[aria-label^="Prev Order No of line"]')].map((i) => i.value)`);
+  const rowOf = (n) => `document.querySelector('input[aria-label="Prev Order No of line ${n}"]').closest('tr')`;
+  const saveAndLines = async (page) => {
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && m === "Saved")`, { timeout: 10000, label: "saved" });
+    return (await writes(page)).filter((w) => w[0] === "lines").pop()[2];
+  };
+
+  it("Copy Line in the middle: the copy is the next Item, later Items move down and every Prev Order No naming them moves too; Save sends the shifted chain", async () => {
+    const page = await open(chain(), { search: "id=tpl-c&mode=edit" });
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 5`, { timeout: 10000, label: "lines" });
+    assert.deepEqual(await prevs(page), ["", "1", "2", "", "3"]);
+    await page.click(`${rowOf(2)}.querySelector('[data-row-action="copy-line"]')`);
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 6`, { label: "copied" });
+    // Rows: one, two, two(copy), three, four, five → "three" still follows "two" (2), "five" follows "three" (now 4).
+    assert.deepEqual(await prevs(page), ["", "1", "1", "2", "", "4"]);
+    const sent = await saveAndLines(page);
+    assert.deepEqual(sent.map((l) => [l.sequence, l.explanation, l.previousOrderNo]),
+      [[0, "one", null], [1, "two", "1"], [2, "two", "1"], [3, "three", "2"], [4, "four", null], [5, "five", "4"]]);
+  });
+
+  it("Delete: a row other rows follow is refused with the reason; an unreferenced row is removed and the later references move up", async () => {
+    const page = await open(chain(), { search: "id=tpl-c&mode=edit" });
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 5`, { timeout: 10000, label: "lines" });
+    await page.click(`${rowOf(2)}.querySelector('[aria-label="Delete line"]')`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "error" && /Item 2 can't be deleted: Item 3 follows it/.test(m))`, { label: "refused" });
+    assert.equal(await page.evaluate(`!!document.querySelector('[role=alertdialog]')`), false, "no confirmation offered");
+    await page.click(`${rowOf(4)}.querySelector('[aria-label="Delete line"]')`);
+    await page.waitFor(`!!document.querySelector('[role=alertdialog]')`, { label: "confirm" });
+    await page.click(`[...document.querySelectorAll('[role=alertdialog] button')].find((b) => b.textContent.trim() === "Yes")`);
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 4`, { label: "removed" });
+    assert.deepEqual(await prevs(page), ["", "1", "2", "3"], "'five' still follows 'three'");
+  });
+
+  it("Save drops an empty row in the middle and renumbers the rows after it; a row that follows an empty row is refused, nothing written", async () => {
+    const page = await open(chain(), { search: "id=tpl-c&mode=edit" });
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 5`, { timeout: 10000, label: "lines" });
+    // Make row 4 ("four") empty: no explanation, no P → dropped on save; "five" (follows 3) is unaffected but becomes Item 4.
+    await typeInto(page, `[...${rowOf(4)}.querySelectorAll('input')].find((i) => i.value === "four")`, "");
+    await typeInto(page, `document.querySelector('input[aria-label="Prev Order No of line 5"]')`, "4");
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "error" && /Item 5 follows Item 4, which is an empty row/.test(m))`, { label: "refused" });
+    assert.equal((await writes(page)).filter((w) => w[0] === "lines").length, 0, "nothing written");
+    await typeInto(page, `document.querySelector('input[aria-label="Prev Order No of line 5"]')`, "3");
+    const sent = await saveAndLines(page);
+    assert.deepEqual(sent.map((l) => [l.sequence, l.explanation, l.previousOrderNo]), [[0, "one", null], [1, "two", "1"], [2, "three", "2"], [3, "five", "3"]]);
+  });
+});
+
+describe("PLM Template form — automatic Prev Order No for new rows", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  const TYPES = [{ id: "st-p", code: "PROTO", name: "Proto" }, { id: "st-f", code: "FIT", name: "Fit" }];
+  const P = (page) => page.evaluate(`[...document.querySelectorAll('input[aria-label^="Prev Order No of line"]')].map((i) => [i.value, i.dataset.auto])`);
+  const row = (n) => `document.querySelector('input[aria-label="Prev Order No of line ${n}"]').closest('tr')`;
+  const explanation = (n) => `${row(n)}.children[12].querySelector('input')`;
+  const addRows = async (page, count) => {
+    const before = await page.evaluate(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length`);
+    for (let k = 0; k < count; k++) await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Add Row")`);
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === ${before + count}`, { label: "rows added" });
+  };
+  const describeRows = async (page, n) => { for (let i = 1; i <= n; i++) await typeInto(page, explanation(i), `step ${i}`); };
+  const pickType = async (page, n, code) => {
+    await page.click(`${row(n)}.children[2].querySelector('button[role=combobox]')`);
+    await page.waitFor(`[...document.querySelectorAll('[role=option]')].some((o) => o.textContent.trim() === ${JSON.stringify(code)})`, { label: "types" });
+    await choose(page, code);
+  };
+  const saveLines = async (page) => {
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`);
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && m === "Saved")`, { timeout: 10000, label: "saved" });
+    return (await writes(page)).filter((w) => w[0] === "lines").pop()[2];
+  };
+
+  it("a new template: eight rows default to a sequential chain (shown, marked automatic, editable); a typed P wins; a cleared P stays an independent start; Save sends exactly what is shown", async () => {
+    const page = await open(freshDb({ sampleTypes: TYPES }));
+    await typeInto(page, `document.querySelector('input[placeholder="e.g. TAO NEW Merchandising"]')`, "AUTO-8");
+    await typeInto(page, `document.querySelector('input[placeholder="Template name"]')`, "Eight steps");
+    await addRows(page, 7);
+    await describeRows(page, 8);
+    await page.waitFor(`document.querySelector('input[aria-label="Prev Order No of line 8"]').value === "7"`, { label: "defaults" });
+    assert.deepEqual(await P(page), [["", "1"], ["1", "1"], ["2", "1"], ["3", "1"], ["4", "1"], ["5", "1"], ["6", "1"], ["7", "1"]]);
+    // Item 5 explicitly follows Item 2; Item 7 is cleared → starts independently. Item 8 stays automatic (follows 7).
+    await typeInto(page, `document.querySelector('input[aria-label="Prev Order No of line 5"]')`, "2");
+    await typeInto(page, `document.querySelector('input[aria-label="Prev Order No of line 7"]')`, "");
+    await addRows(page, 1);
+    await typeInto(page, explanation(9), "step 9");
+    await page.waitFor(`document.querySelector('input[aria-label="Prev Order No of line 9"]').value === "8"`, { label: "new row default" });
+    assert.deepEqual((await P(page)).map((x) => x[0]), ["", "1", "2", "3", "2", "5", "", "7", "8"], "explicit 2 kept, cleared 7 still blank");
+    const sent = await saveLines(page);
+    assert.deepEqual(sent.map((l) => l.previousOrderNo), [null, "1", "2", "3", "2", "5", null, "7", "8"]);
+    // After Save the template reloads: every value is now a saved (explicit) one.
+    await page.waitFor(`[...document.querySelectorAll('input[aria-label^="Prev Order No of line"]')].every((i) => i.dataset.auto === "0")`, { label: "explicit after save" });
+  });
+
+  it("several Sample Types: each branch starts independently and chains within itself; an 'All' row after both branches gets no guess (hint); changing a type re-points only automatic rows", async () => {
+    const page = await open(freshDb({ sampleTypes: TYPES }));
+    await addRows(page, 4);
+    await describeRows(page, 5);
+    await pickType(page, 1, "PROTO"); await pickType(page, 2, "FIT"); await pickType(page, 3, "PROTO"); await pickType(page, 4, "FIT");
+    await page.waitFor(`document.querySelector('input[aria-label="Prev Order No of line 4"]').value === "2"`, { label: "branches" });
+    assert.deepEqual((await P(page)).map((x) => x[0]), ["", "", "1", "2", ""]);
+    assert.match(await page.evaluate(`document.querySelector('[data-dep-hint="5"]').getAttribute('aria-label')`), /rows of several Sample Types come before it/);
+    // Item 3 becomes Fit: it now follows Item 2 (the previous Fit row); Item 4 (automatic) follows Item 3.
+    await pickType(page, 3, "FIT");
+    await page.waitFor(`document.querySelector('input[aria-label="Prev Order No of line 3"]').value === "2"`, { label: "re-pointed" });
+    assert.deepEqual((await P(page)).map((x) => x[0]), ["", "", "2", "3", ""]);
+  });
+
+  it("an existing template opens unchanged (no automatic values, not dirty); 'Fill Prev Order No' fills only its blank rows, on request", async () => {
+    const page = await open(freshDb({ sampleTypes: TYPES, templates: { "tpl-x": { id: "tpl-x", code: "X1", name: "Existing", isActive: true, lines: [
+      { id: "x0", sequence: 0, explanation: "a", previousOrderNo: null, sampleTypeId: null, mandatory: false, selectSampleType: false, inUse: true },
+      { id: "x1", sequence: 1, explanation: "b", previousOrderNo: null, sampleTypeId: null, mandatory: false, selectSampleType: false, inUse: true },
+      { id: "x2", sequence: 2, explanation: "c", previousOrderNo: "1", sampleTypeId: null, mandatory: false, selectSampleType: false, inUse: true },
+      { id: "x3", sequence: 3, explanation: "d", previousOrderNo: null, sampleTypeId: null, mandatory: false, selectSampleType: false, inUse: true },
+    ] } } }), { search: "id=tpl-x&mode=edit" });
+    await page.waitFor(`document.querySelectorAll('input[aria-label^="Prev Order No of line"]').length === 4 && document.querySelector('input[aria-label="Prev Order No of line 3"]').value === "1"`, { timeout: 10000, label: "loaded" });
+    assert.deepEqual(await P(page), [["", "0"], ["", "0"], ["1", "0"], ["", "0"]], "saved values, none automatic");
+    assert.equal(await page.evaluate(`!![...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save")`), true);
+    await page.click(`[...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Fill Prev Order No")`);
+    await page.waitFor(`document.querySelector('input[aria-label="Prev Order No of line 4"]').value === "3"`, { label: "filled" });
+    assert.deepEqual((await P(page)).map((x) => x[0]), ["", "1", "1", "3"], "blank rows filled; Item 3's own value kept");
+    assert.ok((await toasts(page)).some(([k, m]) => k === "success" && /Items 2, 4/.test(m)));
+    assert.deepEqual((await writes(page)).filter((w) => w[0] === "lines"), [], "nothing saved until Save");
   });
 });

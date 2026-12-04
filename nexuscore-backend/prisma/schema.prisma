@@ -3336,6 +3336,7 @@ model StyleSampleType {
   plmOrders     PlmOrder[]
   activityTypes ActivityTypeCard[]
   templateLines PlmTemplateLine[]
+  sampleFlowTasks SampleFlowTask[]
 }
 
 model DesignDetailType {
@@ -3430,6 +3431,7 @@ model ProcessCard {
   activityTypes ActivityTypeCard[]
   routeLines    RouteCardLine[]
   templateLines PlmTemplateLine[]
+  sampleFlowTasks SampleFlowTask[]
 }
 
 model EmployeeCard {
@@ -3456,6 +3458,7 @@ model EmployeeCard {
   sampleCardsAsDesigner              SampleCard[]      @relation("SampleDesigner")
   sampleCardsAsRepresentative        SampleCard[]      @relation("SampleRepresentative")
   plmTemplateLinesAsResource         PlmTemplateLine[]
+  sampleFlowTasksAsResource          SampleFlowTask[]  @relation("SampleFlowTaskResource")
 }
 
 model ResourceCard {
@@ -3512,6 +3515,7 @@ model ActivityTypeCard {
   process               ProcessCard?       @relation(fields: [processId], references: [id])
   sampleType            StyleSampleType?   @relation(fields: [sampleTypeId], references: [id])
   templateLines         PlmTemplateLine[]
+  sampleFlowTasks       SampleFlowTask[]
 }
 
 model ColorCard {
@@ -4586,6 +4590,7 @@ model SampleCard {
   costingSheets    CostingSheet[]
   orders           PlmOrder[]
   history          SampleCardHistory[]
+  sampleFlows      SampleFlow[]
 }
 
 model SampleCardHistory {
@@ -4638,6 +4643,7 @@ model PlmTemplate {
   customer        Customer?         @relation(fields: [customerId], references: [id])
   styleCard       StyleCard?        @relation(fields: [styleCardId], references: [id])
   lines           PlmTemplateLine[]
+  sampleFlows     SampleFlow[]
 }
 
 // Detail grid rows for the PLM Template screen — grouped visually by Sample Type on the
@@ -4672,6 +4678,7 @@ model PlmTemplateLine {
   process          ProcessCard?      @relation(fields: [processId], references: [id], onDelete: SetNull)
   activityType     ActivityTypeCard? @relation(fields: [activityTypeId], references: [id])
   resourceEmployee EmployeeCard?     @relation(fields: [resourceEmployeeId], references: [id])
+  sampleFlowTasks  SampleFlowTask[]
 
   @@index([processId])
 }
@@ -4741,6 +4748,78 @@ model PlmTask {
 
   plmOrder  PlmOrder?  @relation(fields: [plmOrderId], references: [id])
   styleCard StyleCard? @relation(fields: [styleCardId], references: [id])
+  sampleFlowTasks SampleFlowTask[]
+}
+
+// ── PLM — Sampling Flow (Sample Card → Start Sampling Flow) ───────────────────
+// Migration prisma/migrations/20261201000000_sample_flow (approved 2026-12-01 as new tables; applied to the
+// development database 2026-12-01). One flow per Sample Card generated from a saved PLM Template: the selected Sample
+// Types' template detail lines become Request Tasks, scheduled from Previous Order No + Duration
+// (sample-flow-schedule.ts). At most one ACTIVE flow per card (partial unique index in the migration);
+// cancelled / revised flows stay as history. Dates are calendar days (DATE), never shifted by time zone.
+
+model SampleFlow {
+  id             String    @id @default(uuid())
+  sampleCardId   String
+  templateId     String?
+  templateCode   String?
+  templateName   String?
+  sampleTypeIds  Json      @default("[]")
+  version        Int       @default(1)
+  status         String    @default("active")
+  startDate      DateTime  @db.Date
+  deliveryDate   DateTime? @db.Date
+  sampleQuantity Int       @default(1)
+  requestKey     String?   @unique
+  previousFlowId String?
+  branchId       String
+  createdBy      String
+  cancelledBy    String?
+  cancelledAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now()) @updatedAt
+
+  sampleCard SampleCard       @relation(fields: [sampleCardId], references: [id], onDelete: Cascade)
+  template   PlmTemplate?     @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  tasks      SampleFlowTask[]
+
+  @@index([sampleCardId])
+}
+
+model SampleFlowTask {
+  id                 String    @id @default(uuid())
+  flowId             String
+  templateLineId     String?
+  itemNo             Int
+  previousOrderNo    String?
+  previousItemNo     Int?
+  sequence           Int       @default(0)
+  sampleTypeId       String?
+  processId          String?
+  activityTypeId     String?
+  explanation        String?
+  resourceEmployeeId String?
+  mandatory          Boolean   @default(false)
+  duration           Int
+  plannedStart       DateTime  @db.Date
+  plannedEnd         DateTime  @db.Date
+  status             String    @default("planned")
+  actualStart        DateTime? @db.Date
+  actualEnd          DateTime? @db.Date
+  plmTaskId          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now()) @updatedAt
+
+  flow             SampleFlow        @relation(fields: [flowId], references: [id], onDelete: Cascade)
+  templateLine     PlmTemplateLine?  @relation(fields: [templateLineId], references: [id], onDelete: SetNull)
+  sampleType       StyleSampleType?  @relation(fields: [sampleTypeId], references: [id], onDelete: SetNull)
+  process          ProcessCard?      @relation(fields: [processId], references: [id], onDelete: SetNull)
+  activityType     ActivityTypeCard? @relation(fields: [activityTypeId], references: [id], onDelete: SetNull)
+  resourceEmployee EmployeeCard?     @relation("SampleFlowTaskResource", fields: [resourceEmployeeId], references: [id], onDelete: SetNull)
+  plmTask          PlmTask?          @relation(fields: [plmTaskId], references: [id], onDelete: SetNull)
+
+  @@unique([flowId, itemNo])
+  @@index([flowId])
 }
 
 // ── PLM — Critical Path ───────────────────────────────────────────────────────

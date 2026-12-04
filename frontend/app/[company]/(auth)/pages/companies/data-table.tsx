@@ -13,6 +13,7 @@ import {
   type CompanyDetailsSource
 } from "@/lib/companies/company-details";
 import { FirstAdminPanel } from "./first-admin-panel";
+import { WorkingDaysPanel } from "./working-days-panel";
 
 import {
   DropdownMenu,
@@ -408,7 +409,7 @@ export const CompanyLoaderContext = React.createContext<(id: string) => Promise<
 
 // Whether the signed-in user may run Set Up First Admin (companies:invite-admin on the platform-owner
 // company — GET /companies/access; the backend checks again), and their own company (never a target).
-export const CompaniesAccessContext = React.createContext<{ canInviteAdmin: boolean; ownCompanyId: string }>({ canInviteAdmin: false, ownCompanyId: "" });
+export const CompaniesAccessContext = React.createContext<{ canInviteAdmin: boolean; ownCompanyId: string; canManageOthers?: boolean }>({ canInviteAdmin: false, ownCompanyId: "" });
 
 // Row actions. View company loads the row's company and shows it only if what came back IS that
 // company. Delete is not offered: there is no deletion policy or API, and a company owns all of
@@ -419,7 +420,7 @@ function CompanyActions({ company }: { company: Company }) {
   const [details, setDetails] = React.useState<CompanyDetailsSource | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const loadCompany = React.useContext(CompanyLoaderContext);
-  const { canInviteAdmin, ownCompanyId } = React.useContext(CompaniesAccessContext);
+  const { canInviteAdmin, ownCompanyId, canManageOthers } = React.useContext(CompaniesAccessContext);
 
   const view = async () => {
     setOpen(true);
@@ -485,6 +486,10 @@ function CompanyActions({ company }: { company: Company }) {
                   </React.Fragment>
                 ))}
               </dl>
+              {(details.id === ownCompanyId || canManageOthers) && (
+                <WorkingDaysPanel companyId={details.id} own={details.id === ownCompanyId} saved={details.workingDays}
+                  onSaved={(workingDays) => setDetails((d) => (d ? { ...d, workingDays } : d))} />
+              )}
               {canInviteAdmin && details.id !== ownCompanyId && <FirstAdminPanel companyId={details.id} companyName={details.name} canInvite onChanged={refresh} />}
             </>
           ) : null}

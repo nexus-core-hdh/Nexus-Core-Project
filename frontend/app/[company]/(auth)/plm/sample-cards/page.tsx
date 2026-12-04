@@ -52,6 +52,8 @@ import { CustomizedFieldsTab } from "../style-cards/[id]/_components/customized-
 import { CARD_TAB_ICONS } from "../style-cards/[id]/_components/tab-icons";
 
 import { OptionSelect } from "@/components/ui/option-select";
+import { SamplingFlowWizard } from "./_components/sampling-flow-wizard";
+import { SamplingScheduleSidebar } from "./_components/sampling-schedule-sidebar";
 // Sample Card detail — the REAL SampleCard model (plmApi.sampleCards), a genuinely separate,
 // independent record type from StyleCard. Previously this screen silently edited a StyleCard
 // instead (plmApi.styleCards.*) with borrowed BOM/Measurement/Wash&Care tabs that don't exist on
@@ -156,6 +158,9 @@ export default function SampleCardDetailPage() {
   const [createStyleConfirmOpen, setCreateStyleConfirmOpen] = useState(false);
   const [creatingStyle, setCreatingStyle] = useState(false);
   const [createdStyleDialog, setCreatedStyleDialog] = useState<{ id: string; styleNumber: string } | null>(null);
+  // Start Sampling Flow / Revise (the wizard) and the schedule panel beside the General tab.
+  const [flowWizard, setFlowWizard] = useState<{ open: boolean; revise: any | null }>({ open: false, revise: null });
+  const [flowRefresh, setFlowRefresh] = useState(0);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
   const lastSavedRef = useRef<Record<string, any>>(emptyHeader);
@@ -391,6 +396,14 @@ export default function SampleCardDetailPage() {
 
   const isDirty = !readOnly && JSON.stringify(header) !== JSON.stringify(lastSavedRef.current);
   useWorkspaceDirty(isDirty, async () => { await save(); });
+
+  // The template picker uses the Department SAVED on the card (the server reads it) — so unsaved edits must be
+  // saved first, never silently ignored.
+  const startSamplingFlow = () => {
+    if (!recordId) return toast.error("Save the Sample Card first.");
+    if (isDirty) return toast.error("Save the Sample Card first: it has unsaved changes (the sampling flow uses its saved Department).");
+    setFlowWizard({ open: true, revise: null });
+  };
 
   const titleText = recordId ? (header.title || "Sample Card") : "New Sample Card";
   useWorkspaceRecordLabel(recordId ? (header.title || card?.sampleNumber || undefined) : undefined);
@@ -769,7 +782,21 @@ export default function SampleCardDetailPage() {
           })}
         </TabsList>
 
-        <TabsContent value="General" className="pt-4">{generalTab}</TabsContent>
+        <TabsContent value="General" className="pt-4">
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+            <div className="min-w-0 flex-1">{generalTab}</div>
+            {recordId && (
+              <SamplingScheduleSidebar
+                sampleCardId={recordId}
+                refreshKey={flowRefresh}
+                readOnly={readOnly}
+                onStart={startSamplingFlow}
+                onRevise={(flow) => setFlowWizard({ open: true, revise: flow })}
+                onCreateStyleCard={() => setCreateStyleConfirmOpen(true)}
+              />
+            )}
+          </div>
+        </TabsContent>
         {TABS.filter((t) => t !== "General").map((t) => (
           <TabsContent key={t} value={t} className="pt-4">
             {recordId ? otherTabs[t] : saveRequired(t)}
@@ -855,6 +882,20 @@ export default function SampleCardDetailPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {recordId && (
+        <SamplingFlowWizard
+          open={flowWizard.open}
+          sampleCardId={recordId}
+          revise={flowWizard.revise}
+          onClose={() => setFlowWizard({ open: false, revise: null })}
+          onSaved={(flow) => {
+            setFlowWizard({ open: false, revise: null });
+            setFlowRefresh((n) => n + 1);
+            toast.success(`Sampling flow saved (version ${flow?.version ?? 1})`);
+          }}
+        />
+      )}
 
       <SelectSizesDialog
         open={sizesDialogOpen}

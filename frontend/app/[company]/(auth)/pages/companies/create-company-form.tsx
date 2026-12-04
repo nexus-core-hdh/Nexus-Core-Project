@@ -18,6 +18,7 @@ import { companiesApi } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { FirstAdminPanel } from "./first-admin-panel";
+import { WorkingDaysField } from "@/components/companies/working-days-field";
 import {
   EMPTY_COMPANY_FORM,
   companyDetailRows,
@@ -33,7 +34,7 @@ import {
   type CompanyForm
 } from "@/lib/companies/company-details";
 
-type TextField = Exclude<keyof CompanyForm, "accountType" | "trialEndDate">;
+type TextField = Exclude<keyof CompanyForm, "accountType" | "trialEndDate" | "workingDays">;
 
 const FIELDS: { key: TextField; label: string; required?: boolean; type?: string; placeholder?: string }[] = [
   { key: "name", label: "Company Name", required: true, placeholder: "Acme Apparel" },
@@ -189,6 +190,8 @@ export function CreateCompanyButton({ onCreated, trialDefaultDays, canInviteAdmi
                     {errors.trialEndDate && <p className="text-xs text-destructive">{errors.trialEndDate}</p>}
                   </div>
                 )}
+                <WorkingDaysField value={form.workingDays} disabled={saving} error={errors.workingDays}
+                  onChange={(workingDays) => { setForm((f) => ({ ...f, workingDays })); setErrors((x) => ({ ...x, workingDays: undefined })); setFormError(null); }} />
               </div>
               {formError && <p className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">{formError}</p>}
               <DialogFooter>

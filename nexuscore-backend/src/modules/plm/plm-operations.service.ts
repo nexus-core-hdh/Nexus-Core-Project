@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MessagingService } from '../../messaging/messaging.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
@@ -236,16 +236,24 @@ export class PlmOperationsService {
   }
 
   // ── Critical Path ─────────────────────────────────────────────────────────────
-  async listCriticalPaths(branchId: string, q: any = {}) {
+  /** Critical paths belong to a Style Card; a company sees those whose Style Card is on one of its branches. */
+  private async criticalPathScope(companyId?: string) {
+    if (!companyId) return {};
+    const branches = (await this.prisma.branch.findMany({ where: { companyId }, select: { id: true } })).map((b) => b.id);
+    return { styleCard: { branchId: { in: branches } } };
+  }
+
+  async listCriticalPaths(branchId: string, q: any = {}, companyId?: string) {
     const { page = 1, limit = 50 } = q;
     const skip = (Number(page) - 1) * Number(limit);
+    const where = await this.criticalPathScope(companyId);
     const [data, total] = await this.prisma.$transaction([
       this.prisma.criticalPath.findMany({
-        skip, take: Number(limit),
+        where, skip, take: Number(limit),
         include: { styleCard: { select: { id: true, title: true, styleNumber: true } }, tasks: { select: { id: true } } },
         orderBy: { createdAt: 'desc' },
       }),
-      this.prisma.criticalPath.count(),
+      this.prisma.criticalPath.count({ where }),
     ]);
     return { data, meta: { total, page: Number(page), pages: Math.ceil(total / Number(limit)) } };
   }
@@ -275,7 +283,52 @@ export class PlmOperationsService {
     });
   }
 
-  async addCriticalPathTask(cpId: string, dto: any) {
+  /** POST plm/critical-path (the Critical Path Chart's "New Path"): only the CriticalPath columns are written,
+   *  and the Style Card must be the signed-in company's. */
+  async createCriticalPathForCompany(styleCardId: unknown, dto: any, companyId: string) {
+    if (typeof styleCardId !== 'string' || !styleCardId) throw new BadRequestException('Select a Style Card.');
+    const scope = (await this.criticalPathScope(companyId)) as any;
+    const card = await this.prisma.styleCard.findFirst({ where: { id: styleCardId, ...scope.styleCard }, select: { id: true } });
+    if (!card) throw new NotFoundException('Style card not found');
+    const name = String(dto?.name ?? dto?.title ?? '').trim();
+    if (!name) throw new BadRequestException('Enter a title.');
+    const startDate = this.cpDate(dto?.startDate, 'Start Date');
+    const endDate = this.cpDate(dto?.endDate, 'End Date');
+    if (endDate < startDate) throw new BadRequestException('End Date is before Start Date.');
+    try {
+      return await this.prisma.criticalPath.create({ data: { styleCardId, name, startDate, endDate } });
+    } catch (e: any) {
+      if (e?.code === 'P2002') throw new ConflictException('This Style Card already has a critical path.');
+      throw e;
+    }
+  }
+
+  private cpDate(value: unknown, label: string) {
+    const s = typeof value === 'string' ? value.trim() : '';
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+    const d = m ? new Date(`${m[1]}-${m[2]}-${m[3]}T00:00:00.000Z`) : null;
+    if (!d || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== `${m![1]}-${m![2]}-${m![3]}`) throw new BadRequestException(`Enter a valid ${label}.`);
+    return d;
+  }
+
+  async addCriticalPathTask(cpId: string, dto: any, companyId?: string) {
+    if (companyId !== undefined) {
+      if (!(await this.prisma.criticalPath.findFirst({ where: { id: cpId, ...(await this.criticalPathScope(companyId)) }, select: { id: true } }))) {
+        throw new NotFoundException('Critical path not found');
+      }
+      // Only the CriticalPathTask columns (the screen used to send fields the table doesn't have).
+      const title = String(dto?.title ?? dto?.name ?? '').trim();
+      if (!title) throw new BadRequestException('Enter a task name.');
+      const plannedStart = this.cpDate(dto?.plannedStart, 'Planned Start');
+      const plannedEnd = this.cpDate(dto?.plannedEnd, 'Planned End');
+      if (plannedEnd < plannedStart) throw new BadRequestException('Planned End is before Planned Start.');
+      const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+      dto = {
+        title, plannedStart: plannedStart.toISOString(), plannedEnd: plannedEnd.toISOString(),
+        durationDays: Math.round((plannedEnd.getTime() - plannedStart.getTime()) / 86400000),
+        assignedTo: text(dto?.assignedTo), departmentId: text(dto?.departmentId), notes: text(dto?.notes),
+      };
+    }
     const lastTask = await this.prisma.criticalPathTask.findFirst({ where: { criticalPathId: cpId }, orderBy: { sequence: 'desc' } });
     const sequence = (lastTask?.sequence ?? 0) + 1;
     return this.prisma.criticalPathTask.create({
@@ -304,9 +357,9 @@ export class PlmOperationsService {
     return { message: 'Task deleted' };
   }
 
-  async getGanttData(cpId: string) {
-    const cp = await this.prisma.criticalPath.findUnique({
-      where: { id: cpId },
+  async getGanttData(cpId: string, companyId?: string) {
+    const cp = await this.prisma.criticalPath.findFirst({
+      where: { id: cpId, ...(await this.criticalPathScope(companyId)) },
       include: { tasks: { orderBy: { sequence: 'asc' } } },
     });
     if (!cp) throw new NotFoundException('Critical path not found');

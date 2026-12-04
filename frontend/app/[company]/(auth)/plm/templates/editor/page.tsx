@@ -31,15 +31,17 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { plmApi } from "@/lib/nexuscore-api";
+import { plmApi, legacyErpApi } from "@/lib/nexuscore-api";
 import { customerApi } from "@/lib/api";
 import { toast } from "sonner";
 import { LookupField } from "@/components/legacy-erp/lookup-field";
 import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
-import { Plus, Trash2, Save, FilePlus2, Copy, Search } from "lucide-react";
+import { Plus, Trash2, Save, FilePlus2, Copy, Search, AlertTriangle, ListOrdered } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
+import { afterInsert, afterRemove, compactPreviousOrderNos, followersOf, remapPreviousOrderNos } from "@/lib/plm/template-item-numbers";
+import { applyAutoDependencies, defaultNote, dependencyWarnings, fillBlankDependencies, type DepRow } from "@/lib/plm/template-default-dependencies";
 import { processLabel, processOptions, type ProcessCardOption } from "../_lib/process-options";
 import { PLM_TEMPLATES_LIST_PATH, notifyTemplatesChanged, templateEditorHref } from "../_lib/template-events";
 
@@ -58,18 +60,35 @@ interface LineRow {
   selectSampleType: boolean;
   duration: string;
   resourceEmployeeId: string;
+  /** The line's Resource Card (MA_Resource RecId) — once the link migration is applied; display code / name. */
+  resourceId: number | null;
+  resourceCard: { code: string; name: string } | null;
   quantity: string;
   explanation: string;
   specialCode: string;
   inUse: boolean;
+  /** Prev Order No still automatic (lib/plm/template-default-dependencies.ts): rows added in this editing session,
+   *  until the user types in Prev Order No (clearing it = an intended independent start). Editor-only, not saved;
+   *  saved rows load as explicit, so opening a template never rewrites its dependencies. */
+  autoPrev?: boolean;
 }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const emptyLine = (): LineRow => ({
   clientId: uid(), __rowId: null, previousOrderNo: "", sampleTypeId: "", processId: "", activityTypeId: "",
-  mandatory: false, selectSampleType: false, duration: "", resourceEmployeeId: "",
-  quantity: "", explanation: "", specialCode: "", inUse: true,
+  mandatory: false, selectSampleType: false, duration: "", resourceEmployeeId: "", resourceId: null, resourceCard: null,
+  quantity: "", explanation: "", specialCode: "", inUse: true, autoPrev: true,
 });
+
+/** Nothing worth saving (an automatic Prev Order No alone doesn't count) — dropped on Save. */
+const isBlankLine = (r: LineRow) => !r.sampleTypeId && !r.processId && !r.activityTypeId && (!!r.autoPrev || !r.previousOrderNo) && !r.explanation;
+const depRows = (rows: LineRow[]): DepRow[] => rows.map((r) => ({ sampleTypeId: r.sampleTypeId, previousOrderNo: r.previousOrderNo, auto: !!r.autoPrev, usable: r.inUse && !isBlankLine(r) }));
+/** Recomputes the automatic rows' Prev Order No after any change of the rows (same array when unchanged). */
+const withAutoDeps = (rows: LineRow[]): LineRow[] => {
+  const deps = depRows(rows);
+  const next = applyAutoDependencies(deps);
+  return next === deps ? rows : rows.map((r, i) => (next[i].previousOrderNo === r.previousOrderNo ? r : { ...r, previousOrderNo: next[i].previousOrderNo }));
+};
 
 const emptyHeader = {
   id: "", code: "", name: "", description: "", isActive: true,
@@ -91,7 +110,7 @@ const HEAD = "sticky top-0 z-10 border-r border-b border-border px-1.5 py-1 text
 
 /** What makes the form "changed": header values + line values (not the per-render clientIds). */
 const snapshotOf = (header: any, lines: LineRow[]) =>
-  JSON.stringify([header, lines.map(({ clientId: _c, ...rest }) => rest)]);
+  JSON.stringify([header, lines.map(({ clientId: _c, autoPrev: _a, ...rest }) => rest)]);
 const EMPTY_SNAPSHOT = snapshotOf(emptyHeader, [emptyLine()]);
 
 export default function PlmTemplateScreen() {
@@ -174,7 +193,15 @@ export default function PlmTemplateScreen() {
     plmApi.templates.lineProcessStatus()
       .then((s) => setLineProcessStatus(s?.available === true ? "available" : "unavailable"))
       .catch(() => setLineProcessStatus("unknown"));
+    plmApi.templates.resourceLinkStatus()
+      .then((s) => setResourceLinkAvailable(s?.available === true))
+      .catch(() => setResourceLinkAvailable(false));
   }, []);
+  // RESOURCE — a Resource Card (the legacy resource master) once this database can keep one on a line (staged
+  // migration 20261202000000_plm_resource_card_link); until then the earlier Employee dropdown, unchanged. A line
+  // saved with an Employee keeps it (shown "(employee)") until a Resource Card replaces it or it is cleared.
+  const [resourceLinkAvailable, setResourceLinkAvailable] = useState<boolean | null>(null);
+  const [resourcePickerRow, setResourcePickerRow] = useState<string | null>(null);
   const processOpts = useMemo(() => processOptions(processCards, lines.map((l) => l.processId)), [processCards, lines]);
   const processById = useMemo(() => new Map(processCards.map((p) => [p.id, p])), [processCards]);
 
@@ -197,6 +224,7 @@ export default function PlmTemplateScreen() {
       previousOrderNo: l.previousOrderNo || "", sampleTypeId: l.sampleTypeId || "", processId: l.processId || "", activityTypeId: l.activityTypeId || "",
       mandatory: !!l.mandatory, selectSampleType: !!l.selectSampleType,
       duration: l.duration != null ? String(l.duration) : "", resourceEmployeeId: l.resourceEmployeeId || "",
+      resourceId: l.resourceId ?? null, resourceCard: l.resourceCard ? { code: l.resourceCard.code || "", name: l.resourceCard.name || "" } : null,
       quantity: l.quantity != null ? String(l.quantity) : "", explanation: l.explanation || "", specialCode: l.specialCode || "", inUse: l.inUse ?? true,
     })) : [emptyLine()];
     setLines(nextLines);
@@ -234,20 +262,62 @@ export default function PlmTemplateScreen() {
 
   const set = (patch: any) => setHeader((h: any) => ({ ...h, ...patch }));
 
-  const addRow = () => setLines((prev) => [...prev, emptyLine()]);
-  const removeRow = (clientId: string) => setLines((prev) => prev.filter((r) => r.clientId !== clientId));
-  // Copy Line: the line's values as a new line (fresh clientId, no saved row id); save() rewrites the list.
-  const copyRow = (clientId: string) => setLines((prev) => { const i = prev.findIndex((r) => r.clientId === clientId); return i < 0 ? prev : insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null }); });
+  const addRow = () => setLines((prev) => withAutoDeps([...prev, emptyLine()]));
+  // Item No = row position, so inserting / removing a row in the middle shifts the Item Nos after it; every
+  // Prev Order No naming a shifted row moves with it (lib/plm/template-item-numbers.ts), so each dependency
+  // keeps pointing at the same row.
+  const withPrevs = (rows: LineRow[], prevs: string[]) => rows.map((r, i) => (r.previousOrderNo === prevs[i] ? r : { ...r, previousOrderNo: prevs[i] }));
+  const removeRow = (clientId: string) => setLines((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    if (i < 0) return prev;
+    const rest = prev.filter((_, j) => j !== i);
+    return withAutoDeps(withPrevs(rest, remapPreviousOrderNos(rest.map((r) => r.previousOrderNo), afterRemove(i + 1))));
+  });
+  /** A row other rows follow can't be deleted (their Prev Order No would point at a different row). */
+  const askDeleteRow = (clientId: string) => {
+    const i = lines.findIndex((r) => r.clientId === clientId);
+    const followers = i < 0 ? [] : followersOf(lines.map((r) => r.previousOrderNo), i + 1);
+    if (followers.length) {
+      toast.error(`Item ${i + 1} can't be deleted: Item${followers.length > 1 ? "s" : ""} ${followers.join(", ")} follow${followers.length > 1 ? "" : "s"} it. Change ${followers.length > 1 ? "their" : "its"} Prev Order No first.`);
+      return;
+    }
+    setConfirmDeleteRow(clientId);
+  };
+  // Copy Line: the line's values as a new line right after it (fresh clientId, no saved row id); save() rewrites the list.
+  const copyRow = (clientId: string) => setLines((prev) => {
+    const i = prev.findIndex((r) => r.clientId === clientId);
+    if (i < 0) return prev;
+    const next = insertCopyAfter(prev, i, { ...prev[i], clientId: uid(), __rowId: null });
+    return withAutoDeps(withPrevs(next, remapPreviousOrderNos(next.map((r) => r.previousOrderNo), afterInsert(i + 2))));
+  });
+  // Typing in Prev Order No makes it explicit (never recomputed again, even when cleared).
   const updateRow = (clientId: string, patch: Partial<LineRow>) =>
-    setLines((prev) => prev.map((r) => (r.clientId === clientId ? { ...r, ...patch } : r)));
+    setLines((prev) => withAutoDeps(prev.map((r) => (r.clientId === clientId ? { ...r, ...patch, ...("previousOrderNo" in patch ? { autoPrev: false } : {}) } : r))));
+  /** Fill Prev Order No: an explicit action for rows whose value is blank (e.g. a template saved without them). */
+  const fillDependencies = () => {
+    const { rows, filled } = fillBlankDependencies(depRows(lines));
+    if (!filled.length) { toast.info("Nothing to fill: every row either has a Prev Order No or is the first of its Sample Type branch."); return; }
+    setLines((prev) => prev.map((r, i) => (filled.includes(i + 1) ? { ...r, previousOrderNo: rows[i].previousOrderNo, autoPrev: false } : r)));
+    toast.success(`Prev Order No filled for Item${filled.length > 1 ? "s" : ""} ${filled.join(", ")}. Check them, then Save.`);
+  };
+  const typeLabel = (id: string) => sampleTypeById.get(id)?.code || "another Sample Type";
+  const depHints = useMemo(() => {
+    const deps = depRows(lines);
+    const warn = dependencyWarnings(deps, typeLabel);
+    return deps.map((_, i) => warn.get(i) ?? defaultNote(deps, i));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lines, sampleTypeById]);
 
-  const isBlank = (r: LineRow) => !r.sampleTypeId && !r.processId && !r.activityTypeId && !r.previousOrderNo && !r.explanation;
+  const isBlank = isBlankLine;
 
   /** true once the template (header + Detail lines) is saved. A new template is created once: if the header
    *  was created but the lines failed, the form keeps the new id, so retrying updates it instead of creating another. */
   const save = async (): Promise<boolean> => {
     if (savingRef.current) return false;
     if (!header.code.trim()) { toast.error("No (Template Code) is required"); return false; }
+    // Empty rows aren't saved, so the rows after them get lower Item Nos — their followers' Prev Order No moves too.
+    const compacted = compactPreviousOrderNos(lines.map((r) => r.previousOrderNo), lines.map((r) => !isBlank(r)));
+    if (!compacted.ok) { toast.error(`Item ${compacted.item} follows Item ${compacted.follows}, which is an empty row. Fill that row or change the Prev Order No.`); return false; }
     if (!header.name.trim()) { toast.error("Name required"); return false; }
     savingRef.current = true;
     setSaving(true);
@@ -282,7 +352,7 @@ export default function PlmTemplateScreen() {
       const realLines = lines.filter((r) => !isBlank(r));
       const linesPayload = realLines.map((r, i) => ({
         sequence: i,
-        previousOrderNo: r.previousOrderNo || null,
+        previousOrderNo: compacted.values[i] || null,
         sampleTypeId: r.sampleTypeId || null,
         processId: r.processId || null,
         activityTypeId: r.activityTypeId || null,
@@ -290,6 +360,7 @@ export default function PlmTemplateScreen() {
         selectSampleType: r.selectSampleType,
         duration: r.duration === "" ? null : Number(r.duration),
         resourceEmployeeId: r.resourceEmployeeId || null,
+        resourceId: r.resourceId ?? null,
         quantity: r.quantity === "" ? null : Number(r.quantity),
         explanation: r.explanation || null,
         specialCode: r.specialCode || null,
@@ -460,7 +531,10 @@ export default function PlmTemplateScreen() {
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5">
           <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Detail</span>
-          <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={addRow}><Plus className="h-3 w-3 mr-1" />Add Row</Button>
+          <div className="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={fillDependencies} title="Fill every blank Prev Order No with the previous row of its Sample Type branch (rows that already have one are not changed)"><ListOrdered className="h-3 w-3 mr-1" />Fill Prev Order No</Button>
+            <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={addRow}><Plus className="h-3 w-3 mr-1" />Add Row</Button>
+          </div>
         </div>
         {(lineProcessStatus === "unavailable" || lineProcessStatus === "unknown") && (
           <p role="note" data-testid="process-unavailable-note" className="border-b border-amber-300/60 bg-amber-50 px-3 py-1 text-[11px] text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/40 dark:text-amber-200">
@@ -480,7 +554,7 @@ export default function PlmTemplateScreen() {
                 <th className={cn(HEAD, "w-16 text-center")}>Mandatory</th>
                 <th className={cn(HEAD, "w-16 text-center")}>Select Sample Type</th>
                 <th className={cn(HEAD, "w-16 text-right")}>Duration</th>
-                <th className={cn(HEAD, "w-20")}>Resource</th>
+                <th className={cn(HEAD, "w-48")}>Resource</th>
                 <th className={cn(HEAD, "w-44")}>Resource Explanation</th>
                 <th className={cn(HEAD, "w-20 text-right")}>Quantity</th>
                 <th className={cn(HEAD, "w-32")}>Explanation</th>
@@ -499,7 +573,12 @@ export default function PlmTemplateScreen() {
                   <tr key={r.clientId} className={cn("group hover:bg-primary/5", showGroup && "bg-muted/20")}>
                     <td className={cn(CELL, "text-right tabular-nums text-muted-foreground")}>{idx + 1}</td>
                     <td className={CELL}>
-                      <Input className={cn(inCls, "border-0 shadow-none px-1")} value={r.previousOrderNo} onChange={(e) => updateRow(r.clientId, { previousOrderNo: e.target.value })} />
+                      <div className="flex items-center">
+                        <Input aria-label={`Prev Order No of line ${idx + 1}`} data-auto={r.autoPrev ? "1" : "0"}
+                          title={r.autoPrev ? "Automatic: the previous row of this Sample Type branch. Type to change it; clear it to start this process independently." : undefined}
+                          className={cn(inCls, "border-0 shadow-none px-1", r.autoPrev && "italic text-muted-foreground")} value={r.previousOrderNo} onChange={(e) => updateRow(r.clientId, { previousOrderNo: e.target.value })} />
+                        {depHints[idx] && <span role="img" data-dep-hint={idx + 1} aria-label={depHints[idx]!} title={depHints[idx]!} className="shrink-0"><AlertTriangle className="h-3.5 w-3.5 text-amber-600" /></span>}
+                      </div>
                     </td>
                     <td className={CELL}>
                       <Select value={r.sampleTypeId || "none"} onValueChange={(v) => updateRow(r.clientId, { sampleTypeId: v === "none" ? "" : v })}>
@@ -575,13 +654,28 @@ export default function PlmTemplateScreen() {
                     <td className={CELL}>
                       <Input type="number" className={cn(inCls, "border-0 shadow-none px-1 text-right tabular-nums")} value={r.duration} onChange={(e) => updateRow(r.clientId, { duration: e.target.value })} />
                     </td>
-                    <td className={CELL}>
+                    <td className={CELL} data-testid="resource-cell">
+                      {resourceLinkAvailable ? (
+                        <div className="flex items-center">
+                          <button type="button" aria-label={`Resource for line ${idx + 1}`} onClick={() => setResourcePickerRow(r.clientId)}
+                            className={cn(inCls, "flex min-w-0 flex-1 items-center truncate px-1 text-left hover:underline", !r.resourceCard && !resourceEmp && "text-muted-foreground")}>
+                            {r.resourceCard ? `${r.resourceCard.code} - ${r.resourceCard.name}` : resourceEmp ? `${resourceEmp.employeeNumber} - ${resourceEmp.name} (employee)` : "—"}
+                          </button>
+                          {(r.resourceCard || r.resourceEmployeeId) && (
+                            <button type="button" aria-label={`Clear resource of line ${idx + 1}`} className="px-0.5 text-muted-foreground hover:text-foreground"
+                              onClick={() => updateRow(r.clientId, { resourceId: null, resourceCard: null, resourceEmployeeId: "" })}>×</button>
+                          )}
+                        </div>
+                      ) : (
                       <Select value={r.resourceEmployeeId || "none"} onValueChange={(v) => updateRow(r.clientId, { resourceEmployeeId: v === "none" ? "" : v })}>
-                        <SelectTrigger className={cn(inCls, "border-0 shadow-none px-1")}><SelectValue placeholder="—" /></SelectTrigger>
-                        <SelectContent><SelectItem value="none">—</SelectItem>{employees.map((e) => <SelectItem key={e.id} value={e.id}>{e.employeeNumber}</SelectItem>)}</SelectContent>
+                        <SelectTrigger title={resourceEmp ? `${resourceEmp.employeeNumber} - ${resourceEmp.name}` : undefined}
+                          className={cn(inCls, "border-0 shadow-none px-1 [&_[data-slot=select-value]]:truncate")}><SelectValue placeholder="—" /></SelectTrigger>
+                        {/* "code - name" in the list and in the field; the value stays the employee's id. */}
+                        <SelectContent><SelectItem value="none">—</SelectItem>{employees.map((e) => <SelectItem key={e.id} value={e.id}>{`${e.employeeNumber} - ${e.name}`}</SelectItem>)}</SelectContent>
                       </Select>
+                      )}
                     </td>
-                    <td className={cn(CELL, "truncate text-muted-foreground")}>{resourceEmp?.name || ""}</td>
+                    <td className={cn(CELL, "truncate text-muted-foreground")} data-testid="resource-explanation">{r.resourceCard?.name || resourceEmp?.name || ""}</td>
                     <td className={CELL}>
                       <Input type="number" className={cn(inCls, "border-0 shadow-none px-1 text-right tabular-nums")} value={r.quantity} onChange={(e) => updateRow(r.clientId, { quantity: e.target.value })} />
                     </td>
@@ -597,7 +691,7 @@ export default function PlmTemplateScreen() {
                     <td className={cn(CELL, "px-0.5")}>
                       <div className="flex items-center">
                         <CopyLineButton className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" iconClassName="h-3 w-3" onCopy={() => copyRow(r.clientId)} />
-                        <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Delete" aria-label="Delete line" onClick={() => setConfirmDeleteRow(r.clientId)}>
+                        <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100" title="Delete" aria-label="Delete line" onClick={() => askDeleteRow(r.clientId)}>
                           <Trash2 className="h-3 w-3 text-destructive" />
                         </Button>
                       </div>
@@ -609,6 +703,17 @@ export default function PlmTemplateScreen() {
           </table>
         </div>
       </div>
+
+      {/* Resource Card picker for a Detail line — in-use resources of the company (the server checks again). */}
+      <LookupDialog
+        open={!!resourcePickerRow}
+        onOpenChange={(o) => !o && setResourcePickerRow(null)}
+        title="Resource Card"
+        fetchOptions={(t) => legacyErpApi.resourceCards.list(t || undefined, undefined, { inUse: true }).then((r: any) => (Array.isArray(r) ? r : r?.rows || []))}
+        getLabel={(o: any) => `${o.code} - ${o.explanation ?? ""}${o.resourceTypeName ? ` (${o.resourceTypeName})` : ""}`}
+        getValue={(o: any) => o.id}
+        onSelect={(o: any) => { if (resourcePickerRow) updateRow(resourcePickerRow, { resourceId: o.id, resourceCard: { code: o.code, name: o.explanation ?? "" }, resourceEmployeeId: "" }); setResourcePickerRow(null); }}
+      />
 
       <AlertDialog open={!!confirmDeleteRow} onOpenChange={(o) => !o && setConfirmDeleteRow(null)}>
         <AlertDialogContent>

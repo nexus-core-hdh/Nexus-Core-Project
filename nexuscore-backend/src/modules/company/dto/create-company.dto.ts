@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsIn, IsNotEmpty, IsOptional, IsString, IsUrl, Matches, MaxLength } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsEmail, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, IsUrl, Matches, Max, MaxLength, Min } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 // A blank optional field is "not given", never an invalid empty value.
@@ -80,4 +80,16 @@ export class CreateCompanyDto {
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Trial end date must be a date (YYYY-MM-DD)' })
   trialEndDate?: string;
+
+  // Working Days: the company's working weekdays, 0 = Sunday … 6 = Saturday (at least one). Omitted = unchanged
+  // (update) / the default Sunday off, Monday–Saturday working (create). See CompanyCalendarService.
+  @ApiPropertyOptional({ type: [Number], example: [1, 2, 3, 4, 5, 6] })
+  @IsOptional()
+  @IsArray({ message: 'Working Days must be a list of weekdays' })
+  @ArrayMinSize(1, { message: 'Working Days: choose at least one day' })
+  @ArrayMaxSize(7)
+  @IsInt({ each: true, message: 'Working Days must be weekdays 0 (Sunday) … 6 (Saturday)' })
+  @Min(0, { each: true, message: 'Working Days must be weekdays 0 (Sunday) … 6 (Saturday)' })
+  @Max(6, { each: true, message: 'Working Days must be weekdays 0 (Sunday) … 6 (Saturday)' })
+  workingDays?: number[];
 }

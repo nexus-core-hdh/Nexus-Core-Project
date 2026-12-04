@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
 import { randomUUID } from 'crypto';
 import { assertPlmLineProcess, plmLineProcessReady } from './plm-template-line-process';
+import { assertAssignableResources, assertPlmResourceLink, plmResourceLinkReady, readResourceLinks, writeResourceLinks } from './plm-resource-link';
 
 // Translates a Prisma unique-constraint violation (P2002) into a clean, user-facing message
 // instead of letting the raw Prisma error object (full stack trace, internal file paths) reach
@@ -623,7 +624,8 @@ export class PlmDefinitionsService {
   // A template is the company's when its branch is one of the company's branches, or (saved by a user
   // without a branch) when it has no branch and its creator is one of the company's users. Another
   // company's templates are never listed, opened, changed or deleted.
-  private async templateCompanyScope(companyId: string): Promise<Prisma.PlmTemplateWhereInput> {
+  // Also used by the Sampling Flow template picker (sample-flow.service.ts) — the same company rule.
+  async templateCompanyScope(companyId: string): Promise<Prisma.PlmTemplateWhereInput> {
     const [branches, users] = await Promise.all([
       this.prisma.branch.findMany({ where: { companyId }, select: { id: true } }),
       this.prisma.user.findMany({ where: { companyId }, select: { id: true } }),
@@ -670,13 +672,24 @@ export class PlmDefinitionsService {
   async getTemplate(id: string) {
     const r = await this.prisma.plmTemplate.findUnique({ where: { id }, include: this.templateInclude });
     if (!r) throw new NotFoundException('PlmTemplate not found');
-    return this.withLineProcesses(r);
+    return this.withLineResources(await this.withLineProcesses(r));
+  }
+  /** Each line's Resource Card (resourceId → MA_Resource), once the link column exists (plm-resource-link.ts). */
+  private async withLineResources<T extends { lines?: any[] }>(t: T): Promise<T> {
+    const lines = (t.lines || []) as any[];
+    const links = await readResourceLinks(this.prisma, 'PlmTemplateLine', lines.map((l) => l.id));
+    for (const l of lines) { const r = links.get(l.id); l.resourceId = r?.id ?? null; l.resourceCard = r ?? null; }
+    return t;
   }
 
   // ── Detail line Process (PlmTemplateLine.processId → ProcessCard) ──
   // Read / written through raw SQL behind plmLineProcessReady — see plm-template-line-process.ts (a
   // database the migration has not reached yet degrades safely). Each line gains `processId` and `process` ({ id, code, name } of
   // its ProcessCard, or null); without the column every line reads as "no process of its own".
+  /** Whether template lines (and flow tasks) can keep a Resource Card — the staged link migration. */
+  async templateResourceLinkStatus() {
+    return { available: await plmResourceLinkReady(this.prisma) };
+  }
   async templateLineProcessStatus() {
     return { available: await plmLineProcessReady(this.prisma) };
   }
@@ -766,6 +779,9 @@ export class PlmDefinitionsService {
     for (const [i, l] of ((t as any).lines as any[]).entries()) {
       if (l.processId) await this.prisma.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "processId" = ${l.processId} WHERE "id" = ${newIds[i]}`);
     }
+    // …and its Resource Card.
+    const links = ((t as any).lines as any[]).map((l, i) => ({ id: newIds[i], resourceId: l.resourceId ?? null })).filter((x) => x.resourceId != null);
+    if (links.length) await writeResourceLinks(this.prisma, 'PlmTemplateLine', links);
     return this.getTemplate(copy.id);
   }
 
@@ -774,9 +790,17 @@ export class PlmDefinitionsService {
   // the submitted array in order. `sequence` is set from array index so Item No always matches
   // the grid's current row order, even if the caller omitted it.
   async upsertTemplateLines(templateId: string, lines: any[]) {
-    await this.getTemplate(templateId);
+    const before: any = await this.getTemplate(templateId);
     // Refuse a line process the database can't keep (or an unknown one) BEFORE touching the saved lines.
     await this.assertLineProcesses(lines);
+    // Resource Cards: only once the link column exists; each must be this company's and (when newly chosen) in use.
+    const resourceIds = lines.map((l) => (l?.resourceId == null || l.resourceId === '' ? null : Number(l.resourceId)));
+    const linkReady = await plmResourceLinkReady(this.prisma);
+    if (resourceIds.some((n) => n != null)) {
+      await assertPlmResourceLink(this.prisma);
+      const kept = new Set<number>((before.lines || []).map((l: any) => l.resourceId).filter((n: any) => n != null));
+      await assertAssignableResources(this.prisma, resourceIds.filter((n): n is number => n != null), kept);
+    }
     // Explicit ids, so each new line's process can be set right after createMany — one transaction:
     // the lines are never left replaced without their processes.
     const ids = lines.map(() => randomUUID());
@@ -804,6 +828,7 @@ export class PlmDefinitionsService {
       for (const [i, l] of lines.entries()) {
         if (l?.processId) await tx.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "processId" = ${String(l.processId)} WHERE "id" = ${ids[i]}`);
       }
+      if (linkReady) await writeResourceLinks(tx, 'PlmTemplateLine', ids.map((id, i) => ({ id, resourceId: resourceIds[i] })));
     });
     return this.getTemplate(templateId);
   }

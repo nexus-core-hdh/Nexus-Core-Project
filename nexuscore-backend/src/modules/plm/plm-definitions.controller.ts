@@ -150,6 +150,7 @@ export class PlmDefinitionsController {
   @Post('templates') createTemplate(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createTemplate(dto, u.id, u.branchId); }
   // Whether this database can keep a Process on a template line (staged migration — plm-template-line-process.ts).
   @Get('templates/line-process-status') templateLineProcessStatus() { return this.svc.templateLineProcessStatus(); }
+  @Get('templates/resource-link-status') templateResourceLinkStatus() { return this.svc.templateResourceLinkStatus(); }
   @Get('templates/:id') async getTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.getTemplate(id); }
   @Put('templates/:id') async updateTemplate(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.updateTemplate(id, dto); }
   @Delete('templates/:id') async deleteTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertTemplateInCompany(id, u); return this.svc.deleteTemplate(id); }

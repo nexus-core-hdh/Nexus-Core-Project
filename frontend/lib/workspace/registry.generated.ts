@@ -251,6 +251,7 @@ export const GENERATED_WORKSPACE_MODULES: WorkspaceModule[] = [
   { path: "/plm/general-definitions/measurement-definitions", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/measurement-definitions/page"), { ssr: false }) },
   { path: "/plm/general-definitions/process-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/process-cards/page"), { ssr: false }) },
   { path: "/plm/general-definitions/resource-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/resource-cards/page"), { ssr: false }) },
+  { path: "/plm/general-definitions/resource-cards/card", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/resource-cards/card/page"), { ssr: false }) },
   { path: "/plm/general-definitions/route-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/route-cards/page"), { ssr: false }) },
   { path: "/plm/general-definitions/sample-task-types", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/sample-task-types/page"), { ssr: false }) },
   { path: "/plm/general-definitions/season-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/general-definitions/season-cards/page"), { ssr: false }) },

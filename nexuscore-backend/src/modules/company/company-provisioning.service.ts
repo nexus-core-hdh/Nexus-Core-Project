@@ -4,6 +4,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { RESERVED_COMPANY_SLUGS } from '../../common/company-slug';
 import { CreateCompanyDto } from './dto/create-company.dto';
+import { CompanyCalendarService } from './company-calendar.service';
+import { DEFAULT_WORKING_DAYS } from '../plm/working-days';
 import { defaultTrialEnd, isTrialExpired, trialDefaultDays, trialEndOfDay } from '../../common/company-trial';
 
 // Company provisioning — the platform-level side of Companies: registering new companies and
@@ -45,6 +47,7 @@ export class CompanyProvisioningService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly calendar: CompanyCalendarService,
   ) {}
 
   private async hasPermission(userId: string, perm: { module: string; action: string }) {
@@ -91,7 +94,21 @@ export class CompanyProvisioningService {
     await this.assertPlatformOwner(actor);
     const company = await this.prisma.company.findUnique({ where: { id }, select: COMPANY_PUBLIC_SELECT });
     if (!company) throw new NotFoundException('Company not found');
-    return { data: withTrialState(company) };
+    return { data: { ...withTrialState(company), workingDays: await this.calendar.workingDays(id) } };
+  }
+
+  /** Working Days of another company (platform owner): validated, saved for that company only, audited. */
+  async setWorkingDays(actor: ProvisioningActor, id: string, value: unknown) {
+    await this.assertPlatformOwner(actor);
+    const days = CompanyCalendarService.validate(value);
+    if (!(await this.prisma.company.findUnique({ where: { id }, select: { id: true } }))) throw new NotFoundException('Company not found');
+    const before = await this.calendar.workingDays(id);
+    await this.prisma.$transaction(async (tx) => {
+      await this.calendar.setWorkingDays(id, days, tx);
+      await this.audit.record({ userId: actor.id, companyId: actor.companyId, screenKey: '/pages/companies', entityType: 'Company', entityId: id,
+        action: AUDIT_ACTIONS.UPDATE, before: { WorkingDays: before }, after: { WorkingDays: days } }, tx);
+    });
+    return { data: { id, workingDays: days }, message: 'Working Days saved' };
   }
 
   // The subscription a registration gets — decided here, never by the client. Standard: the schema
@@ -151,6 +168,8 @@ export class CompanyProvisioningService {
           },
         });
         const branch = await tx.branch.create({ data: { companyId: company.id, name: DEFAULT_BRANCH_NAME } });
+        // Working Days: the chosen ones, or the default (Sunday off, Monday–Saturday working).
+        await this.calendar.setWorkingDays(company.id, dto.workingDays ?? [...DEFAULT_WORKING_DAYS], tx);
         await this.audit.record({
           userId: actor.id, companyId: actor.companyId, screenKey: '/pages/companies',
           entityType: 'Company', entityId: company.id, action: AUDIT_ACTIONS.CREATE, documentNo: company.slug,
@@ -166,7 +185,7 @@ export class CompanyProvisioningService {
         return company.id;
       });
       const created = await this.prisma.company.findUniqueOrThrow({ where: { id }, select: COMPANY_PUBLIC_SELECT });
-      return { data: withTrialState(created), message: 'Company created' };
+      return { data: { ...withTrialState(created), workingDays: await this.calendar.workingDays(id) }, message: 'Company created' };
     } catch (e) {
       // Another registration took the slug/email between the checks above and the insert.
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {

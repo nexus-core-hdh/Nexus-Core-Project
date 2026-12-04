@@ -12,6 +12,7 @@ import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { CompanyService } from '../../src/modules/company/company.service';
+import { CompanyCalendarService } from '../../src/modules/company/company-calendar.service';
 import { CompanyController } from '../../src/modules/company/company.controller';
 import { resolveRequiredPermissions } from '../../src/common/decorators/permissions.decorator';
 
@@ -24,7 +25,7 @@ before(async () => {
   const [{ db }] = await prisma.$queryRaw<{ db: string }[]>`SELECT current_database() AS db`;
   assertSafeTestDatabase(db);
   assert.notEqual(db, DEV_DATABASE_NAME);
-  ctl = new CompanyController(new CompanyService(prisma));
+  ctl = new CompanyController(new CompanyService(prisma, new CompanyCalendarService(prisma)));
 });
 after(async () => { await prisma.$disconnect(); });
 

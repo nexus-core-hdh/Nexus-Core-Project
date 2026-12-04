@@ -66,7 +66,7 @@ export default function Page() {
         </div>
       ) : (
         <CompanyLoaderContext.Provider value={loadCompany}>
-          <CompaniesAccessContext.Provider value={{ canInviteAdmin: access.canInviteAdmin, ownCompanyId }}>
+          <CompaniesAccessContext.Provider value={{ canInviteAdmin: access.canInviteAdmin, ownCompanyId, canManageOthers: access.canCreate }}>
             <CompaniesDataTable data={companies} />
           </CompaniesAccessContext.Provider>
         </CompanyLoaderContext.Provider>

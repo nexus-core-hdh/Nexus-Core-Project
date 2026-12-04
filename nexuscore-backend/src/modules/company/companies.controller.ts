@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowAuthenticated, Permissions } from '../../common/decorators/permissions.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -46,6 +46,14 @@ export class CompaniesController {
   @ApiOperation({ summary: 'Register a new company (platform owner only)' })
   create(@CurrentUser() user: any, @Body() dto: CreateCompanyDto) {
     return this.provisioning.create({ id: user.id, companyId: user.companyId }, dto);
+  }
+
+  // Working Days of another company (platform owner, companies:create — the same right that registers companies).
+  @Put(':id/working-days')
+  @Permissions(PROVISIONING_PERMISSIONS.create)
+  @ApiOperation({ summary: "Set a company's Working Days (platform owner only)" })
+  setWorkingDays(@CurrentUser() user: any, @Param('id') id: string, @Body() body: { workingDays?: unknown }) {
+    return this.provisioning.setWorkingDays({ id: user.id, companyId: user.companyId }, id, body?.workingDays);
   }
 
   // Create First Admin — see CompanyFirstAdminService. The company id in the path names the

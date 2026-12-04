@@ -1,0 +1,662 @@
+// Sample Card → Start Sampling Flow and the schedule sidebar, in the REAL Sample Card page (headless Chrome/Edge,
+// React.StrictMode as `next dev` renders it) against a fake backend (window.__db) that keeps what is saved and
+// schedules with the REAL shared scheduler (lib/plm/sample-flow-schedule.ts). What the SERVER enforces (Department
+// + company filtering, recomputation, idempotency, transactions) is covered by the backend suite
+// (nexuscore-backend: npm run test:sample-flow); this suite covers the screen: the dialog sequence, live dates,
+// resources, delete rules, what is sent on OK, no writes before OK, retries, and the sidebar + its actions.
+// Run: node --test scripts/sample-card-flow.browser.test.mjs
+import assert from "node:assert/strict";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { bundle, findBrowser, openPage } from "./browser-harness.mjs";
+import { compileAppCss } from "./grid-scroll-probe.mjs";
+
+const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const browser = findBrowser();
+
+const API_STUB = String.raw`
+const db = () => window.__db;
+const clone = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v));
+const out = (v, ms = 5) => new Promise((r) => setTimeout(() => r(clone(v)), ms));
+const fail = (m, ms = 5) => new Promise((_r, rej) => setTimeout(() => rej(new Error(m)), ms));
+const log = (w) => { (window.__calls = window.__calls || []).push(clone(w)); };
+const today = () => "2026-12-01";
+// Builds the flow the server would save (same scheduler), in dependency order.
+function buildFlow(cardId, d, prev) {
+  const det = db().details[d.templateId];
+  const choice = new Map((d.tasks || []).map((t) => [t.key, t]));
+  const kept = det.lines.filter((l) => (l.sampleTypeId == null || d.sampleTypeIds.includes(l.sampleTypeId)) && !choice.get(l.key)?.deleted);
+  const dur = (l) => { const c = choice.get(l.key); return c && c.duration !== undefined ? c.duration : l.duration; };
+  // Previous Order No: the user's for this flow when sent (null / "" = none), else the template line's — as the server does.
+  const prevOf = (l) => { const c = choice.get(l.key); return c && c.previousOrderNo !== undefined ? (String(c.previousOrderNo ?? "").trim() || null) : l.previousOrderNo; };
+  const s = window.__computeSchedule(kept.map((l) => ({ key: l.key, itemNo: l.itemNo, previousOrderNo: prevOf(l), duration: dur(l), start: choice.get(l.key)?.start ?? null })), d.startDate, db().workingDays);
+  if (s.errors.length) throw new Error(s.errors.join(" "));
+  const byKey = new Map(kept.map((l) => [l.key, l]));
+  const prevTasks = new Map(((prev && prev.tasks) || []).map((t) => [t.templateLineId, t]));
+  return {
+    id: "flow-" + (db().flows.length + 1), sampleCardId: cardId, version: prev ? prev.version + 1 : 1, status: "active", stage: "planned",
+    template: { id: det.template.id, code: det.template.code, name: det.template.name },
+    sampleTypes: det.sampleTypes.filter((t) => d.sampleTypeIds.includes(t.id)),
+    startDate: d.startDate, deliveryDate: s.deliveryDate, sampleQuantity: d.sampleQuantity, currentTaskId: null,
+    tasks: s.tasks.map((x) => { const l = byKey.get(x.key); const c = choice.get(l.key); const p = prevTasks.get(l.key);
+      return { id: "t-" + l.key + "-" + (prev ? prev.version + 1 : 1), itemNo: l.itemNo, previousOrderNo: prevOf(l), templateLineId: l.key, sampleType: l.sampleType, process: l.process,
+        explanation: l.explanation, resource: resourceFor(l, c),
+        mandatory: l.mandatory, duration: dur(l), plannedStart: x.start, plannedEnd: x.end, status: p ? p.status : "planned", plmTask: null }; }),
+  };
+}
+// The server's rule (sample-flow.service.ts): a chosen Resource Card wins, then a chosen Employee, else the template's.
+function resourceFor(l, c) {
+  if (c && c.resourceId != null) { const r = db().resourceCards.find((x) => x.id === c.resourceId); return { kind: "resource", id: r.id, code: r.code, name: r.explanation, resourceType: r.resourceType, inUse: true }; }
+  if (c && c.resourceEmployeeId) { const e = db().employees.find((x) => x.id === c.resourceEmployeeId); return { kind: "employee", id: e.id, code: e.employeeNumber, name: e.name }; }
+  if (c && (c.resourceId === null || c.resourceEmployeeId === null)) return null;
+  return l.resource;
+}
+const refreshStage = (f) => { const cur = f.tasks.find((t) => t.status === "started"); f.currentTaskId = cur ? cur.id : null;
+  f.stage = f.tasks.every((t) => t.status === "completed") ? "completed" : f.tasks.some((t) => t.status !== "planned") ? "started" : "planned"; return f; };
+const active = () => db().flows.find((f) => f.status === "active") || null;
+const sampleFlows = {
+  forCard: (id) => { log(["forCard", id]); return db().forCardError ? fail(db().forCardError) : out({ available: db().available !== false, message: db().available === false ? "The sampling flow isn't available yet: migration 20261201000000_sample_flow is not applied." : null, flow: active(), versions: db().flows.length }); },
+  templates: (id, search) => { log(["templates", id, search || ""]); if (db().templatesError) return fail(db().templatesError);
+    if (db().templatesSessionExpired) return new Promise((_r, rej) => setTimeout(() => rej(Object.assign(new Error("Your session has expired. Sign in again to continue."), { status: 401, sessionExpired: true })), 5));
+    const dep = db().card.departmentId; if (!dep) return out({ department: null, templates: [], message: "This Sample Card has no Department. Choose its Department and save the card, then start the sampling flow." });
+    const q = (search || "").toLowerCase();
+    return out({ department: db().departments.find((x) => x.id === dep), message: null, templates: db().templates.filter((t) => t.departmentId === dep && (!q || (t.code + " " + t.name).toLowerCase().includes(q))) }); },
+  // Like the server: the template detail carries the company's Working Days, and Confirm schedules with them.
+  template: (id, tid) => { log(["template", id, tid]); return out({ ...db().details[tid], workingDays: db().workingDays }); },
+  create: (id, d) => { log(["create", id, d]); if (db().createError) return fail(db().createError, 50);
+    const seen = db().flows.find((f) => f.requestKey === d.requestKey); if (seen) return out(seen, 50);
+    let prev = null; if (d.previousFlowId) { prev = active(); prev.status = "revised"; } else if (active()) return fail("This Sample Card already has an active sampling flow.");
+    try { const f = buildFlow(id, d, prev); f.requestKey = d.requestKey; db().flows.push(f); return out(refreshStage(f), 50); } catch (e) { return fail(e.message); } },
+  nextStep: (fid, day) => { log(["nextStep", fid, day]); const f = active(); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "completed";
+    const n = f.tasks.find((t) => t.status === "planned"); if (n) n.status = "started"; return out(refreshStage(f)); },
+  previousStep: (fid) => { log(["previousStep", fid]); const f = active(); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "planned";
+    const c = f.tasks.filter((t) => t.status === "completed").pop(); if (c) c.status = "started"; return out(refreshStage(f)); },
+  cancel: (fid) => { log(["cancel", fid]); active().status = "cancelled"; return out({ id: fid, status: "cancelled" }); },
+  requestTask: (fid, tid) => { log(["requestTask", fid, tid]); const t = active().tasks.find((x) => x.id === tid); const was = !!t.plmTask; t.plmTask = t.plmTask || { id: "pt-" + tid, taskNumber: "TSK-2026-001", status: "pending" }; return out({ created: !was, plmTask: t.plmTask }); },
+};
+const known = {
+  "plmApi.sampleCards.get": () => out(db().card),
+  "plmApi.sampleCards.update": (id, d) => { log(["updateCard", id, d]); Object.assign(db().card, d); return out(db().card); },
+  "plmApi.sampleCards.createStyleCard": (id) => { log(["createStyleCard", id]); return out({ id: "style-1", styleNumber: "STY-1" }); },
+  "plmApi.sampleTypes.list": () => out([{ id: "sct-1", name: "Proto" }]),
+  "plmApi.departments.list": () => out(db().departments),
+  "plmApi.employees.list": () => out(db().employees),
+  "plmApi.templates.resourceLinkStatus": () => out({ available: !!db().resourceLink }),
+  "legacyErpApi.resourceCards.list": (search, _paging, f) => { log(["resourceCards", search || "", f || {}]); const q = (search || "").toLowerCase();
+    return out({ rows: db().resourceCards.filter((r) => (!f?.inUse || r.inUse) && (!q || (r.code + " " + r.explanation).toLowerCase().includes(q))), total: 0, pageCount: 1 }); },
+};
+const deep = (p) => new Proxy(function () {}, {
+  get: (_t, k) => {
+    if (k === "then") return undefined;
+    if (p === "plmApi" && k === "sampleFlows") return sampleFlows;
+    return deep(p + "." + String(k));
+  },
+  apply: (_t, _this, args) => (known[p] ? known[p](...args) : (/\.(create|update|upsert|delete|remove|save|duplicate)/i.test(p) && log(["unexpected", p]), out([]))),
+});
+module.exports = new Proxy({}, { get: (_t, k) => (k === "__esModule" ? true : k === "plmApi" ? deep("plmApi") : deep(String(k))) });
+`;
+const STUBS = {
+  "@/lib/nexuscore-api": API_STUB,
+  "@/lib/api": `const out = (v) => Promise.resolve(v); const deep = (p) => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : deep(p + "." + String(k))), apply: () => out([]) });
+    module.exports = new Proxy({}, { get: (_t, k) => (k === "__esModule" ? true : k === "API_BASE_URL" ? "/api/v1" : k === "settingsApi" ? { getCurrentSettings: async () => ({}), updateCurrentSettings: async () => ({}) } : deep(String(k))) });`,
+  "@/lib/auth": `exports.getCurrentUser = () => ({ id: "u1", branchId: "b1" }); exports.getAuthToken = () => "t";`,
+  "next/navigation": `exports.useSearchParams = () => new URLSearchParams(window.__search || ""); exports.usePathname = () => "/plm/sample-cards";
+    exports.useRouter = () => ({ push() {}, replace() {}, back() {}, prefetch() {} }); exports.useParams = () => ({}); exports.redirect = () => {}; exports.notFound = () => {};`,
+  "@/lib/workspace/navigate": `const nav = (k) => (_r, href) => (window.__nav = window.__nav || []).push([k, href]);
+    exports.navigateOrOpenTab = nav("open"); exports.openListTab = nav("list"); exports.replaceWorkspaceUrl = () => {};`,
+  "./registry.generated": `exports.GENERATED_WORKSPACE_MODULES = []; exports.GENERATED_RECORD_ROUTES = [];`,
+  "next/link": `const React = require("react"); module.exports = React.forwardRef(({ href, children, prefetch, ...p }, ref) => React.createElement("a", { ...p, ref, href: typeof href === "string" ? href : "#" }, children)); module.exports.default = module.exports;`,
+  "next/image": `const React = require("react"); module.exports = (p) => React.createElement("img", { src: p.src, alt: p.alt }); module.exports.default = module.exports;`,
+  sonner: `const t = (k) => (m) => (window.__toasts = window.__toasts || []).push([k, String(m)]); exports.toast = Object.assign(t("default"), { success: t("success"), error: t("error"), info: t("info"), warning: t("warning") }); exports.Toaster = () => null;`,
+};
+const { builtinModules } = await import("node:module");
+for (const m of builtinModules) if (!m.startsWith("_") && !(m in STUBS)) STUBS[m] = `module.exports = {};`;
+for (const m of ["bufferutil", "utf-8-validate", "ws", "canvas", "encoding"]) STUBS[m] = `module.exports = {};`;
+
+// ── data: a card of department 002, its templates; lines as the PLM Template keeps them ──
+const ST = { init: { id: "st-1", code: "0001", name: "Initial Sample" }, lab: { id: "st-2", code: "0002", name: "Lab Dips" }, sob: { id: "st-3", code: "0003B", name: "Strike-Off - Embroidery" } };
+const P = (id, code, name) => ({ id, code, name });
+const emp = [{ id: "e1", employeeNumber: "13035", name: "Asim Ali" }, { id: "e2", employeeNumber: "11827", name: "Ans Munir" }];
+const line = (itemNo, st, proc, duration, previousOrderNo = null, extra = {}) => ({ key: `L${itemNo}`, itemNo, previousOrderNo, sampleTypeId: st?.id ?? null, sampleType: st, process: proc, explanation: proc ? `${proc.name} work` : null, mandatory: false, duration, resource: null, ...extra });
+const MAIN = {
+  template: { id: "tpl-main", code: "40000001", name: "Initial Sample", department: { code: "002", name: "Development" } },
+  sampleTypes: [{ ...ST.init, tasks: 4 }, { ...ST.lab, tasks: 1 }, { ...ST.sob, tasks: 1 }],
+  lines: [
+    line(1, ST.init, P("p8", "008", "YARN (IN HOUSE)"), 5, null, { mandatory: true, resource: { kind: "employee", id: "e1", code: "13035", name: "Asim Ali" } }),
+    line(2, ST.init, P("p10", "010", "Yarn Dyeing"), 5, "1", { resource: { kind: "employee", id: "e2", code: "11827", name: "Ans Munir" } }),
+    line(3, ST.init, P("p11", "011", "Knitting"), 5, "2"),
+    line(4, ST.lab, P("p20", "020", "Lab Dip"), 3, null),
+    line(5, null, P("p15", "015", "Cutting"), 2, "3"),
+    line(6, ST.sob, P("p28", "028", "Embroidery"), 3, null),
+    line(7, ST.init, P("p12", "012", "Washing"), 3, "2"),
+  ],
+};
+const CYCLE = {
+  template: { id: "tpl-cycle", code: "40000011", name: "Broken", department: { code: "002", name: "Development" } },
+  sampleTypes: [{ ...ST.init, tasks: 2 }],
+  lines: [line(1, ST.init, P("p8", "008", "YARN"), 1, "2"), line(2, ST.init, P("p10", "010", "Dyeing"), 1, "1")],
+};
+const freshDb = (extra = {}) => ({
+  card: { id: "card-1", sampleNumber: "CA-00324", title: "NEW DEVELOPMENT PPC", sampleTypeId: "sct-1", status: "draft", departmentId: "d2", sizes: [], colorways: [], attachments: [], images: [] },
+  departments: [{ id: "d2", code: "002", name: "Development" }, { id: "d9", code: "009", name: "Sales" }],
+  employees: emp,
+  // Resource Cards (MA_Resource) — offered by Assign Resource only once the link migration is applied (resourceLink).
+  resourceLink: false,
+  resourceCards: [
+    { id: 501, code: "13035", explanation: "Asim Ali", resourceType: 1, resourceTypeName: "Employee", inUse: true },
+    { id: 502, code: "M-07", explanation: "Knitting machine 7", resourceType: 3, resourceTypeName: "Machine", inUse: true },
+    { id: 503, code: "OLD-1", explanation: "Retired machine", resourceType: 3, resourceTypeName: "Machine", inUse: false },
+  ],
+  templates: [
+    { id: "tpl-main", code: "40000001", name: "Initial Sample", departmentId: "d2", department: { code: "002" } },
+    { id: "tpl-cycle", code: "40000011", name: "Broken", departmentId: "d2", department: { code: "002" } },
+    { id: "tpl-sales", code: "50000001", name: "Initial Sample", departmentId: "d9", department: { code: "009" } },
+  ],
+  details: { "tpl-main": MAIN, "tpl-cycle": CYCLE },
+  flows: [],
+  // The company's Working Days. These scenarios use every day (the calendar-day baseline); the Working Days
+  // scenario sets Monday–Saturday.
+  workingDays: [0, 1, 2, 3, 4, 5, 6],
+  ...extra,
+});
+
+let js;
+const pages = [];
+after(async () => { for (const p of pages) await p.close().catch(() => {}); });
+async function open(db, { css = "" } = {}) {
+  js ??= bundle(path.join(FRONTEND, "scripts", "fixtures", "sample-card-flow.harness.tsx"), { stubs: STUBS });
+  const page = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(db)}; window.__search = "id=card-1&mode=edit";</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1600, height: 1000 });
+  pages.push(page);
+  await page.waitFor(`!!document.querySelector('[data-sampling-sidebar]') && document.querySelector('[data-sampling-sidebar]').dataset.sidebarState !== "loading"`, { timeout: 60000, label: "sample card + sidebar ready" });
+  return page;
+}
+const calls = (page, kind) => page.evaluate(`(window.__calls || []).filter((c) => !${JSON.stringify(kind || "")} || c[0] === ${JSON.stringify(kind || "")})`);
+const writes = async (page) => (await calls(page)).filter((c) => ["create", "nextStep", "previousStep", "cancel", "requestTask", "updateCard", "unexpected"].includes(c[0]));
+const btn = (label, root = "document") => `[...${root}.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
+const step = (name) => `document.querySelector('[data-flow-step="${name}"]')`;
+const setInput = (page, selector, value) => page.evaluate(`(() => { const el = ${selector}; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+const gridRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => ({ item: Number(tr.dataset.taskItem), process: tr.children[0].textContent.trim(), resCode: tr.children[1].textContent.trim(), resName: tr.children[2].textContent.trim(), start: tr.children[3].querySelector('input')?.value || tr.children[3].textContent.trim(), duration: tr.children[4].querySelector('input').value, deleted: tr.children[6].querySelector('button')?.getAttribute('aria-checked') === 'true', note: tr.children[11].textContent.trim() }))`);
+const delivery = (page) => page.evaluate(`document.querySelector('[data-delivery-date]').textContent.trim()`);
+
+/** Start Sampling Flow → Yes → pick template → tick types → OK: lands on the Request Tasks grid. */
+async function toTasks(page, { template = "tpl-main", types = ["st-1"] } = {}) {
+  await page.click(btn("Start Sampling Flow"));
+  await page.waitFor(`!!${step("confirm")}`, { label: "confirm dialog" });
+  await page.click(btn("Yes"));
+  await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="${template}"]')`, { timeout: 10000, label: "template picker" });
+  await page.click(`document.querySelector('[data-flow-step="template"] tr[data-template-id="${template}"]')`);
+  await page.waitFor(`!!${step("types")}`, { timeout: 10000, label: "sample types" });
+  for (const t of types) await page.click(`document.querySelector('[data-sample-type="${t}"] button[role=checkbox]')`);
+  await page.click(btn("OK", step("types")));
+  await page.waitFor(`!!document.querySelector('[data-request-tasks]')`, { timeout: 10000, label: "request tasks" });
+}
+
+describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  it("no flow yet: the sidebar shows an empty state with Start Sampling Flow; No on the confirmation closes it and writes nothing", async () => {
+    const page = await open(freshDb());
+    assert.equal(await page.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "empty");
+    await page.click(btn("Start Sampling Flow"));
+    await page.waitFor(`!!${step("confirm")}`, { label: "confirm" });
+    assert.match(await page.evaluate(`${step("confirm")}.textContent`), /Would you like to confirm transaction\?/);
+    await page.click(btn("No"));
+    await page.waitFor(`!${step("confirm")}`, { label: "closed" });
+    assert.deepEqual(await calls(page, "templates"), [], "the picker was never opened");
+    assert.deepEqual(await writes(page), []);
+  });
+
+  it("Yes opens the PLM Templates picker of the card's Department (Flow Code / Explanation / Department Code); search is sent; picking shows its Sample Types", async () => {
+    const page = await open(freshDb());
+    await page.click(btn("Start Sampling Flow"));
+    await page.click(btn("Yes"));
+    await page.waitFor(`document.querySelector('[data-picker-state]')?.dataset.pickerState === "ready" && !!document.querySelector('[data-flow-step="template"] tbody tr')`, { timeout: 10000, label: "picker" });
+    const rows = await page.evaluate(`[...document.querySelectorAll('[data-flow-step="template"] tbody tr')].map((tr) => [...tr.children].map((td) => td.textContent.trim()))`);
+    assert.deepEqual(rows, [["40000001", "Initial Sample", "002"], ["40000011", "Broken", "002"]], "only department 002's templates (not 009's)");
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-flow-step="template"] thead th')].map((t) => t.textContent.trim())`), ["Flow Code", "Explanation", "Department Code"]);
+    await setInput(page, `document.querySelector('[data-flow-step="template"] input[aria-label="Search templates"]')`, "broken");
+    await page.waitFor(`document.querySelectorAll('[data-flow-step="template"] tbody tr').length === 1`, { timeout: 5000, label: "searched" });
+    assert.ok((await calls(page, "templates")).some((c) => c[2] === "broken"));
+    await page.click(`document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-cycle"]')`);
+    await page.waitFor(`!!${step("types")}`, { label: "types" });
+    assert.deepEqual(await writes(page), []);
+  });
+
+  it("a card without a Department: the picker explains it (no templates); unsaved changes block starting", async () => {
+    const page = await open(freshDb({ card: { ...freshDb().card, departmentId: null } }));
+    await page.click(btn("Start Sampling Flow"));
+    await page.click(btn("Yes"));
+    await page.waitFor(`!!document.querySelector('[data-picker-empty]')`, { timeout: 10000, label: "message" });
+    assert.match(await page.evaluate(`document.querySelector('[data-picker-empty]').textContent`), /no Department/);
+
+    const dirty = await open(freshDb());
+    await setInput(dirty, `[...document.querySelectorAll('input')].find((i) => i.value === "NEW DEVELOPMENT PPC")`, "Changed name");
+    await dirty.click(btn("Start Sampling Flow"));
+    await dirty.waitFor(`(window.__toasts || []).some(([k, m]) => k === "error" && /unsaved changes/.test(m))`, { label: "blocked" });
+    assert.equal(await dirty.evaluate(`!!${step("confirm")}`), false);
+  });
+
+  it("Sample Types: the template's types are listed; none selected is refused; only the selected types' tasks (plus untyped ones) are generated", async () => {
+    const page = await open(freshDb());
+    await page.click(btn("Start Sampling Flow"));
+    await page.click(btn("Yes"));
+    await page.waitFor(`!!document.querySelector('tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "picker" });
+    await page.click(`document.querySelector('tr[data-template-id="tpl-main"]')`);
+    await page.waitFor(`!!${step("types")}`, { label: "types" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-sample-type]')].map((tr) => tr.children[0].textContent.trim())`), ["0001 - Initial Sample", "0002 - Lab Dips", "0003B - Strike-Off - Embroidery"]);
+    await page.click(btn("OK", step("types")));
+    await page.waitFor(`/Select at least one Sample Type/.test(${step("types")}.textContent)`, { label: "validation" });
+    await page.click(`document.querySelector('[data-sample-type="st-1"] button[role=checkbox]')`);
+    await page.click(`document.querySelector('[data-sample-type="st-2"] button[role=checkbox]')`);
+    await page.click(btn("OK", step("types")));
+    await page.waitFor(`!!document.querySelector('[data-request-tasks]')`, { label: "tasks" });
+    assert.deepEqual((await gridRows(page)).map((r) => r.item), [1, 2, 3, 4, 5, 7], "Initial Sample + Lab Dips + untyped item 5, in the template's own order; Strike-Off (6) left out");
+    assert.deepEqual(await writes(page), [], "nothing saved yet");
+  });
+
+  it("Request Tasks: template values, dependency dates (start + duration + 1, branches), live recalculation and Delivery Date", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    let rows = await gridRows(page);
+    const by = () => Object.fromEntries(rows.map((r) => [r.item, r]));
+    assert.deepEqual(rows.map((r) => [r.item, r.process, r.resCode, r.resName, r.duration]), [
+      [1, "008-YARN (IN HOUSE)", "13035", "Asim Ali", "5"], [2, "010-Yarn Dyeing", "11827", "Ans Munir", "5"],
+      [3, "011-Knitting", "", "", "5"], [5, "015-Cutting", "", "", "2"], [7, "012-Washing", "", "", "3"]], "the template's order (Item No), not the dependency order");
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
+    await page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === "22.12.2026"`, { label: "delivery" });
+    rows = await gridRows(page);
+    assert.deepEqual([by()[1].start, by()[2].start, by()[3].start, by()[7].start, by()[5].start], ["2026-12-01", "07.12.2026", "13.12.2026", "13.12.2026", "19.12.2026"], "items 3 and 7 both follow item 2");
+    // A Duration change moves everything after it.
+    await setInput(page, `document.querySelector('input[aria-label="Duration of item 2"]')`, "8");
+    await page.waitFor(`[...document.querySelectorAll('[data-task-item="3"] td')][3].textContent.trim() === "16.12.2026"`, { label: "duration recalculated" });
+    rows = await gridRows(page);
+    assert.deepEqual([by()[7].start, by()[5].start, await delivery(page)], ["16.12.2026", "22.12.2026", "25.12.2026"]);
+    // The Start Date moves the whole chain.
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2027-01-04");
+    await page.waitFor(`[...document.querySelectorAll('[data-task-item="2"] td')][3].textContent.trim() === "10.01.2027"`, { label: "start recalculated" });
+    assert.equal(await delivery(page), "28.01.2027");
+    assert.deepEqual(await writes(page), []);
+  });
+
+  it("Previous Order No: clearing or changing it re-dates that task and everything after it (live), keeps resources, blocks loops / missing items without losing edits, and is saved", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    const prevInput = (item) => `document.querySelector('input[aria-label="Previous Order No of item ${item}"]')`;
+    const starts = async () => Object.fromEntries((await gridRows(page)).map((r) => [r.item, r.start]));
+    const deliveryIs = (text, label) => page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === ${JSON.stringify(text)}`, { label });
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
+    await deliveryIs("22.12.2026", "baseline");
+    assert.deepEqual(await page.evaluate(`[1, 2, 3, 7, 5].map((i) => document.querySelector('input[aria-label="Previous Order No of item ' + i + '"]').value)`), ["", "1", "2", "2", "3"], "the template's Previous Order No, editable");
+
+    // 1) Clear Item 2's: it becomes a root on the Start Date; its followers 3, 7 and 5 move; Item 1 doesn't.
+    await setInput(page, prevInput(2), "");
+    await deliveryIs("16.12.2026", "recalculated after clearing");
+    assert.deepEqual(await starts(), { 1: "2026-12-01", 2: "2026-12-01", 3: "07.12.2026", 7: "07.12.2026", 5: "13.12.2026" });
+    assert.equal((await gridRows(page)).find((r) => r.item === 2).resName, "Ans Munir", "the resource is kept");
+    assert.equal(await page.evaluate(`document.querySelector('button[aria-label="Delete item 2"]').disabled`), true, "3 and 7 still follow it");
+
+    // 2) Item 3 now follows Item 7 instead: only that branch (3 → 5) moves.
+    await setInput(page, prevInput(3), "7");
+    await deliveryIs("20.12.2026", "recalculated after changing");
+    assert.deepEqual(await starts(), { 1: "2026-12-01", 2: "2026-12-01", 7: "07.12.2026", 3: "11.12.2026", 5: "17.12.2026" });
+
+    // 3) A loop (2 → 3 → 7 → 2) and a missing item: row errors, no Delivery Date, OK refused, edits kept.
+    await setInput(page, prevInput(2), "3");
+    await page.waitFor(`/Circular dependency/.test(document.querySelector('[data-task-item="2"] [data-row-error]').textContent)`, { label: "loop error" });
+    assert.equal(await delivery(page), "—");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`/Circular Previous Order No/.test(document.querySelector('[data-flow-step="tasks"] [data-flow-error]')?.textContent || "")`, { label: "OK refused" });
+    assert.deepEqual(await writes(page), []);
+    assert.deepEqual([await page.evaluate(`${prevInput(2)}.value`), await page.evaluate(`${prevInput(3)}.value`)], ["3", "7"], "the user's edits stay");
+    assert.equal((await gridRows(page)).find((r) => r.item === 2).resName, "Ans Munir");
+    await setInput(page, prevInput(2), "9");
+    await page.waitFor(`/Follows Item 9, which is not part of this flow/.test(document.querySelector('[data-task-item="2"] [data-row-error]').textContent)`, { label: "missing item" });
+    assert.equal(await delivery(page), "—");
+
+    // 4) Valid again → OK saves the flow with these Previous Order Nos and the dates shown (the server uses the same scheduler).
+    await setInput(page, prevInput(2), "");
+    await deliveryIs("20.12.2026", "valid again");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { label: "saved" });
+    const sent = (await calls(page, "create"))[0][2].tasks;
+    assert.deepEqual(Object.fromEntries(sent.map((t) => [t.key, t.previousOrderNo])), { L1: null, L2: null, L3: "7", L5: "3", L7: "2" });
+    const saved = await page.evaluate(`window.__db.flows[window.__db.flows.length - 1]`);
+    assert.equal(saved.deliveryDate, "2026-12-20");
+    assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, [t.previousOrderNo, t.plannedStart]])),
+      { 1: [null, "2026-12-01"], 2: [null, "2026-12-01"], 7: ["2", "2026-12-07"], 3: ["7", "2026-12-11"], 5: ["3", "2026-12-17"] });
+  });
+
+  it("a generated 22-row template with three Sample Types: the selected rows (+ untyped) once each, in the template's order, dated by the rule; editing P re-dates without moving rows; OK saves the same dates", async () => {
+    // Generated, not SFTEST: rows cycle untyped / Initial Sample / Lab Dips / Strike-Off; the Initial + Lab + untyped rows
+    // form 3 branches built in a shuffled order (many rows follow a LATER row); Strike-Off rows are independent roots.
+    const N = 22;
+    const typeOf = (i) => [null, ST.init, ST.lab, ST.sob][i % 4];
+    const included = Array.from({ length: N }, (_, k) => k + 1).filter((i) => typeOf(i) !== ST.sob);
+    const roots = included.filter((_, k) => k % 6 === 0).slice(0, 3);
+    const visit = included.filter((i) => !roots.includes(i)).sort((a, b) => ((a * 7) % N) - ((b * 7) % N) || a - b);
+    const prev = new Map(roots.map((r) => [r, null]));
+    const tail = [...roots];
+    visit.forEach((item, k) => { prev.set(item, tail[k % 3]); tail[k % 3] = item; });
+    const dur = (i) => (i * 5) % 6;
+    const GEN = {
+      template: { id: "tpl-gen", code: "GEN-22", name: "Generated", department: { code: "002", name: "Development" } },
+      sampleTypes: [ST.init, ST.lab, ST.sob].map((t) => ({ ...t, tasks: Array.from({ length: N }, (_, k) => k + 1).filter((i) => typeOf(i) === t).length })),
+      lines: Array.from({ length: N }, (_, k) => { const i = k + 1; return line(i, typeOf(i), P(`gp${i}`, `G${i}`, `Generated process ${i}`), dur(i), prev.get(i) == null ? null : String(prev.get(i))); }),
+    };
+    assert.ok(included.some((i) => prev.get(i) != null && prev.get(i) > i), "the fixture has rows that follow a later row");
+    // Independent oracle of the rule: dependent start = predecessor start + its duration + 1; Delivery = last end + 1.
+    const START = "2026-12-01";
+    const plus = (iso, n) => new Date(Date.parse(iso + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+    const oracle = (pv) => { const s = new Map(); const st = (i) => s.get(i) ?? (s.set(i, pv.get(i) == null ? START : plus(st(pv.get(i)), dur(pv.get(i)) + 1)), s.get(i));
+      const dates = Object.fromEntries(included.map((i) => [i, st(i)])); const last = included.map((i) => plus(st(i), dur(i))).sort().pop(); return { dates, delivery: plus(last, 1) }; };
+    const dmy = (iso) => iso.split("-").reverse().join(".");
+    const shown = (o, pv) => Object.fromEntries(included.map((i) => [i, pv.get(i) == null ? START : dmy(o.dates[i])]));
+
+    const page = await open(freshDb({ templates: [...freshDb().templates, { id: "tpl-gen", code: "GEN-22", name: "Generated", departmentId: "d2", department: { code: "002" } }], details: { "tpl-main": MAIN, "tpl-cycle": CYCLE, "tpl-gen": GEN } }));
+    await toTasks(page, { template: "tpl-gen", types: ["st-1", "st-2"] });
+    await setInput(page, `document.querySelector('input[aria-label="Start of item ${roots[0]}"]')`, START);
+    let o = oracle(prev);
+    await page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === ${JSON.stringify(dmy(o.delivery))}`, { label: "generated delivery" });
+    let rows = await gridRows(page);
+    assert.deepEqual(rows.map((r) => r.item), included, "each selected / untyped row once, in Item No order; Strike-Off rows left out");
+    assert.deepEqual(Object.fromEntries(rows.map((r) => [r.item, r.start])), shown(o, prev));
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => tr.querySelector('[data-prev] input').value)`), included.map((i) => (prev.get(i) == null ? "" : String(prev.get(i)))));
+
+    // Re-point the last-visited row to the first root: dates change, the rows don't move.
+    const moved = visit[visit.length - 1];
+    const edited = new Map(prev); edited.set(moved, roots[0]);
+    await setInput(page, `document.querySelector('input[aria-label="Previous Order No of item ${moved}"]')`, String(roots[0]));
+    o = oracle(edited);
+    await page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === ${JSON.stringify(dmy(o.delivery))}`, { label: "re-dated" });
+    rows = await gridRows(page);
+    assert.deepEqual(rows.map((r) => r.item), included, "rows stay in the template's order");
+    assert.deepEqual(Object.fromEntries(rows.map((r) => [r.item, r.start])), shown(o, edited));
+
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { label: "saved" });
+    const saved = await page.evaluate(`window.__db.flows[window.__db.flows.length - 1]`);
+    assert.equal(saved.tasks.length, included.length);
+    assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, t.plannedStart])), o.dates, "the saved schedule = the preview");
+    assert.equal(saved.deliveryDate, o.delivery);
+  });
+
+  it("the company's Working Days (Mon–Sat): a Sunday start moves to Monday (shown), every date skips Sundays, the label says which days; editing P re-dates on the calendar; OK saves the same dates", async () => {
+    // Independent oracle: walk real days (getUTCDay), Sunday off.
+    const DAYS = [1, 2, 3, 4, 5, 6];
+    const plus = (iso, n) => new Date(Date.parse(iso + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+    const works = (iso) => DAYS.includes(new Date(iso + "T00:00:00Z").getUTCDay());
+    const next = (iso) => { let d = iso; while (!works(d)) d = plus(d, 1); return d; };
+    const add = (iso, n) => { let d = iso; for (let i = 0; i < n; i++) d = next(plus(d, 1)); return d; };
+    const dmy = (iso) => iso.split("-").reverse().join(".");
+    // The Initial Sample rows of MAIN: 1 (5 d) → 2 (5 d) → 3 (5 d) → 5 (2 d); 7 (3 d) also follows 2.
+    const oracle = (prev, start) => { const dur = { 1: 5, 2: 5, 3: 5, 5: 2, 7: 3 }; const s = {}; const st = (i) => s[i] ?? (s[i] = prev[i] == null ? next(start) : add(add(st(prev[i]), dur[prev[i]]), 1));
+      const items = [1, 2, 3, 5, 7]; items.forEach(st); const last = items.map((i) => add(st(i), dur[i])).sort().pop(); return { s, delivery: add(last, 1) }; };
+
+    const page = await open(freshDb({ workingDays: DAYS }));
+    await toTasks(page);
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-06"); // a Sunday
+    let o = oracle({ 2: 1, 3: 2, 5: 3, 7: 2 }, "2026-12-06");
+    await page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === ${JSON.stringify(dmy(o.delivery))}`, { label: "Mon–Sat delivery" });
+    assert.equal(await page.evaluate(`document.querySelector('[data-working-days]').textContent.trim()`), "Working days: Mon–Sat");
+    assert.equal(await page.evaluate(`document.querySelector('[data-task-item="1"] [data-moved-start]').textContent.trim()`), "→ 07.12.2026", "the Sunday start is shown moved to Monday");
+    let rows = Object.fromEntries((await gridRows(page)).map((r) => [r.item, r.start]));
+    assert.deepEqual([rows[2], rows[3], rows[5], rows[7]], [dmy(o.s[2]), dmy(o.s[3]), dmy(o.s[5]), dmy(o.s[7])]);
+    assert.ok(Object.values(o.s).every(works) && works(o.delivery), "no Sunday anywhere");
+    assert.deepEqual((await gridRows(page)).map((r) => r.item), [1, 2, 3, 5, 7], "rows stay in Item No order");
+
+    // Item 7 now follows Item 3: only it moves, on the calendar.
+    await setInput(page, `document.querySelector('input[aria-label="Previous Order No of item 7"]')`, "3");
+    o = oracle({ 2: 1, 3: 2, 5: 3, 7: 3 }, "2026-12-06");
+    await page.waitFor(`[...document.querySelectorAll('[data-task-item="7"] td')][3].textContent.trim() === ${JSON.stringify(dmy(o.s[7]))}`, { label: "re-dated" });
+    assert.equal(await delivery(page), dmy(o.delivery));
+
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { label: "saved" });
+    const saved = await page.evaluate(`window.__db.flows[window.__db.flows.length - 1]`);
+    assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, t.plannedStart])), o.s, "the saved schedule = the preview");
+    assert.equal(saved.deliveryDate, o.delivery);
+  });
+
+  it("an expired sign-in while the PLM Templates picker loads: the picker says so (not a generic load failure), nothing is written, and Retry works once the session is back", async () => {
+    // What the real API client throws for a 401 from the sign-in guard (lib/session-expiry.ts — tested on the real
+    // client in session-expiry.browser.test.mjs).
+    const page = await open(freshDb({ templatesSessionExpired: true }));
+    await page.click(btn("Start Sampling Flow"));
+    await page.waitFor(`!!${step("confirm")}`, { label: "confirm dialog" });
+    await page.click(btn("Yes"));
+    await page.waitFor(`document.querySelector('[data-picker-state]')?.dataset.pickerState === "error"`, { timeout: 10000, label: "picker error" });
+    const text = await page.evaluate(`document.querySelector('[data-flow-step="template"] [data-flow-error]').textContent.trim()`);
+    assert.equal(text, "Your session has expired. Sign in again to continue.");
+    assert.deepEqual(await writes(page), []);
+    // Signed in again (the session is accepted): Retry loads the eligible templates.
+    await page.evaluate(`window.__db.templatesSessionExpired = false`);
+    await page.click(btn("Retry"));
+    await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "templates after retry" });
+  });
+
+  it("Assign / Clear Resource change only the selected task; Mandatory and predecessor rows can't be deleted; an emptied Duration blocks OK", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await page.click(`document.querySelector('[data-task-item="3"] td')`);
+    await page.click(btn("Assign Resource"));
+    await page.waitFor(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /Asim Ali/.test(i.textContent))`, { timeout: 10000, label: "resource lookup" });
+    await page.click(`[...document.querySelectorAll('[cmdk-item]')].find((i) => /Asim Ali/.test(i.textContent))`);
+    await page.waitFor(`document.querySelector('[data-task-item="3"] [data-resource-name]').textContent.trim() === "Asim Ali"`, { label: "assigned" });
+    await page.click(`document.querySelector('[data-task-item="2"] td')`);
+    await page.click(btn("Clear Resource"));
+    await page.waitFor(`document.querySelector('[data-task-item="2"] [data-resource-name]').textContent.trim() === ""`, { label: "cleared" });
+    const rows = Object.fromEntries((await gridRows(page)).map((r) => [r.item, r]));
+    assert.deepEqual([rows[1].resName, rows[2].resName, rows[3].resName], ["Asim Ali", "", "Asim Ali"], "item 1 untouched");
+    const disabled = (item) => page.evaluate(`document.querySelector('[data-task-item="${item}"] button[aria-label="Delete item ${item}"]').disabled`);
+    assert.equal(await disabled(1), true, "mandatory");
+    assert.equal(await disabled(2), true, "items 3 and 7 follow it");
+    assert.equal(await disabled(5), false);
+    await page.click(`document.querySelector('button[aria-label="Delete item 5"]')`);
+    assert.equal((await gridRows(page)).find((r) => r.item === 5).deleted, true);
+    assert.equal(await disabled(3), false, "nothing follows item 3 once item 5 is removed");
+    await setInput(page, `document.querySelector('input[aria-label="Duration of item 7"]')`, "");
+    await page.waitFor(`/Enter a Duration/.test(document.querySelector('[data-task-item="7"] [data-row-error]').textContent)`, { label: "row error" });
+    assert.equal(await delivery(page), "—");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`!!document.querySelector('[data-flow-step="tasks"] [data-flow-error]')`, { label: "refused" });
+    assert.deepEqual(await writes(page), []);
+  });
+
+  it("Resource Cards (link applied): the template's Resource Card comes through; Assign lists in-use Resource Cards; Clear touches one task; OK sends each kind's own id", async () => {
+    const withCard = { ...MAIN, lines: MAIN.lines.map((l) => (l.itemNo === 1 ? { ...l, resource: { kind: "resource", id: 501, code: "13035", name: "Asim Ali", resourceType: 1, inUse: true } } : l)) };
+    const page = await open(freshDb({ resourceLink: true, details: { "tpl-main": withCard, "tpl-cycle": CYCLE } }));
+    await toTasks(page);
+    let rows = Object.fromEntries((await gridRows(page)).map((r) => [r.item, r]));
+    assert.deepEqual([rows[1].resCode, rows[1].resName, rows[2].resCode, rows[2].resName], ["13035", "Asim Ali", "11827", "Ans Munir"], "a Resource Card (item 1) and an older Employee Card (item 2)");
+    await page.click(`document.querySelector('[data-task-item="3"] td')`);
+    await page.click(btn("Assign Resource"));
+    await page.waitFor(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /M-07/.test(i.textContent))`, { timeout: 10000, label: "resource cards listed" });
+    const offered = await page.evaluate(`[...document.querySelectorAll('[cmdk-item]')].map((i) => i.textContent.trim())`);
+    assert.ok(offered.some((t) => /M-07 — Knitting machine 7 \(Machine\)/.test(t)) && offered.some((t) => /13035 — Asim Ali \(Employee\)/.test(t)));
+    assert.ok(!offered.some((t) => /OLD-1/.test(t)), "a resource not in use is not offered");
+    assert.deepEqual((await calls(page, "resourceCards")).at(-1)[2], { inUse: true });
+    await page.click(`[...document.querySelectorAll('[cmdk-item]')].find((i) => /M-07/.test(i.textContent))`);
+    await page.waitFor(`document.querySelector('[data-task-item="3"] [data-resource-code]').textContent.trim() === "M-07"`, { label: "assigned" });
+    await page.click(`document.querySelector('[data-task-item="2"] td')`);
+    await page.click(btn("Clear Resource"));
+    await page.waitFor(`document.querySelector('[data-task-item="2"] [data-resource-code]').textContent.trim() === ""`, { label: "cleared" });
+    rows = Object.fromEntries((await gridRows(page)).map((r) => [r.item, r]));
+    assert.deepEqual([rows[1].resCode, rows[2].resCode, rows[3].resCode, rows[7].resCode], ["13035", "", "M-07", ""], "only items 2 and 3 changed");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "saved" });
+    const tasks = Object.fromEntries((await calls(page, "create"))[0][2].tasks.map((t) => [t.key, t]));
+    assert.deepEqual([tasks.L1.resourceId, tasks.L1.resourceEmployeeId, tasks.L2.resourceId, tasks.L2.resourceEmployeeId, tasks.L3.resourceId, tasks.L3.resourceEmployeeId],
+      [501, null, null, null, 502, null]);
+    const saved = (await page.evaluate(`window.__db.flows[0].tasks`)).find((t) => t.itemNo === 3);
+    assert.deepEqual([saved.resource.kind, saved.resource.code], ["resource", "M-07"], "kept as the Resource Card after saving");
+  });
+
+  it("before the link migration, Assign Resource still lists Employee Cards and sends an Employee id", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await page.click(`document.querySelector('[data-task-item="3"] td')`);
+    await page.click(btn("Assign Resource"));
+    await page.waitFor(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /Ans Munir/.test(i.textContent))`, { timeout: 10000, label: "employees listed" });
+    assert.equal((await calls(page, "resourceCards")).length, 0);
+    await page.click(`[...document.querySelectorAll('[cmdk-item]')].find((i) => /Ans Munir/.test(i.textContent))`);
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "saved" });
+    const t3 = (await calls(page, "create"))[0][2].tasks.find((t) => t.key === "L3");
+    assert.deepEqual([t3.resourceEmployeeId, t3.resourceId], ["e2", null]);
+  });
+
+  it("a circular template shows a controlled error and can't be saved", async () => {
+    const page = await open(freshDb());
+    await toTasks(page, { template: "tpl-cycle" });
+    assert.match(await page.evaluate(`${step("tasks")}.textContent`), /Circular Previous Order No between Items 1, 2/);
+    assert.deepEqual((await gridRows(page)).map((r) => r.note.length > 0), [true, true]);
+    await page.click(btn("OK", step("tasks")));
+    await page.sleep(200);
+    assert.deepEqual(await writes(page), []);
+  });
+
+  it("Cancel Sampling Flow (on the grid) discards everything — nothing written, sidebar still empty", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await page.click(btn("Cancel Sampling Flow", step("tasks")));
+    await page.waitFor(`!${step("tasks")}`, { label: "closed" });
+    assert.deepEqual(await writes(page), []);
+    assert.equal(await page.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "empty");
+  });
+
+  it("OK saves ONE flow with the user's choices (repeated clicks send one request); the sidebar then shows the saved schedule", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
+    await page.click(`document.querySelector('[data-task-item="3"] td')`);
+    await page.click(btn("Assign Resource"));
+    await page.waitFor(`[...document.querySelectorAll('[cmdk-item]')].some((i) => /Ans Munir/.test(i.textContent))`, { timeout: 10000, label: "lookup" });
+    await page.click(`[...document.querySelectorAll('[cmdk-item]')].find((i) => /Ans Munir/.test(i.textContent))`);
+    await setInput(page, `document.querySelector('input[aria-label="Sample Quantity"]')`, "2");
+    await page.evaluate(`(() => { const b = ${btn("OK", step("tasks"))}; b.click(); b.click(); b.click(); })()`);
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "sidebar shows the flow" });
+    const creates = await calls(page, "create");
+    assert.equal(creates.length, 1, "one request for three clicks");
+    const d = creates[0][2];
+    assert.deepEqual([d.templateId, d.sampleTypeIds, d.startDate, d.sampleQuantity], ["tpl-main", ["st-1"], "2026-12-01", 2]);
+    assert.equal(d.tasks.find((t) => t.key === "L3").resourceEmployeeId, "e2");
+    assert.equal(d.tasks.find((t) => t.key === "L1").resourceEmployeeId, "e1", "the template's resource is kept");
+    const side = await page.evaluate(`({ head: document.querySelector('[data-flow-header]').textContent, tasks: [...document.querySelectorAll('[data-flow-task]')].map((b) => [Number(b.dataset.flowTask), b.textContent.trim()]) })`);
+    assert.match(side.head, /Initial Sample01\.12\.2026 \(Planned\)/);
+    assert.match(side.head, /Version 1 · Delivery 22\.12\.2026 · Qty 2/);
+    assert.deepEqual(side.tasks, [[1, "YARN (IN HOUSE)01.12.2026 (Planned)"], [2, "Yarn Dyeing07.12.2026 (Planned)"], [3, "Knitting13.12.2026 (Planned)"], [7, "Washing13.12.2026 (Planned)"], [5, "Cutting19.12.2026 (Planned)"]]);
+  });
+
+  it("a failed save keeps every choice on screen; the retry reuses the same request key (no duplicate)", async () => {
+    const page = await open(freshDb({ createError: "Server error" }));
+    await toTasks(page);
+    await setInput(page, `document.querySelector('input[aria-label="Duration of item 3"]')`, "9");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`/Server error/.test(${step("tasks")}?.textContent || "")`, { timeout: 10000, label: "error shown" });
+    assert.equal((await gridRows(page)).find((r) => r.item === 3).duration, "9", "the edit is kept");
+    await page.evaluate(`window.__db.createError = null`);
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "saved on retry" });
+    const creates = await calls(page, "create");
+    assert.equal(creates.length, 2);
+    assert.equal(creates[0][2].requestKey, creates[1][2].requestKey);
+    assert.equal(await page.evaluate(`window.__db.flows.length`), 1);
+  });
+
+  it("reopening the card restores the saved schedule; a long schedule scrolls inside the sidebar", async () => {
+    const many = { ...MAIN, lines: Array.from({ length: 30 }, (_, i) => line(i + 1, ST.init, P(`p${i}`, String(i), `Process ${i + 1}`), 1, i ? String(i) : null)) };
+    const db = freshDb({ details: { "tpl-main": many } });
+    const first = await open(db);
+    await toTasks(first);
+    await first.click(btn("OK", step("tasks")));
+    await first.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "saved" });
+    const reopened = await open(await first.evaluate(`window.__db`), { css: await compileAppCss(FRONTEND) });
+    assert.equal(await reopened.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "flow");
+    assert.equal(await reopened.evaluate(`document.querySelectorAll('[data-flow-task]').length`), 30);
+    const sc = await reopened.evaluate(`(() => { const l = document.querySelector('[data-flow-tasks]'); return { scroll: l.scrollHeight > l.clientHeight, overflow: getComputedStyle(l).overflowY }; })()`);
+    assert.equal(sc.overflow, "auto");
+    assert.equal(sc.scroll, true, "more tasks than fit: the list scrolls");
+    assert.deepEqual((await calls(reopened)).filter((c) => c[0] !== "forCard"), [], "opening writes nothing");
+  });
+});
+
+describe("Sample Card — schedule sidebar actions (real page)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  const withFlow = async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "flow" });
+    return page;
+  };
+  const statuses = (page) => page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.dataset.flowTask + ":" + b.dataset.status).join(" ")`);
+
+  it("Next Step / Previous Step call the flow's step operations and the panel shows the saved statuses", async () => {
+    const page = await withFlow();
+    await page.click(btn("Next Step"));
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "started"`, { label: "started" });
+    assert.match(await page.evaluate(`document.querySelector('[data-flow-header]').textContent`), /\(Started\)/);
+    await page.click(btn("Next Step"));
+    await page.waitFor(`document.querySelector('[data-flow-task="2"]').dataset.status === "started"`, { label: "next" });
+    assert.equal(await statuses(page), "1:completed 2:started 3:planned 7:planned 5:planned");
+    await page.click(btn("Previous Step"));
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "started"`, { label: "back" });
+    const steps = (await calls(page)).filter((c) => /Step$/.test(c[0])).map((c) => [c[0], c[1]]);
+    assert.deepEqual(steps, [["nextStep", "flow-1"], ["nextStep", "flow-1"], ["previousStep", "flow-1"]]);
+    assert.match((await calls(page, "nextStep"))[0][2], /^\d{4}-\d{2}-\d{2}$/, "today's local date is sent");
+  });
+
+  it("Request Task raises it for the selected task; Create Style Card uses the existing confirm + create", async () => {
+    const page = await withFlow();
+    await page.click(`document.querySelector('[data-flow-task="3"]')`);
+    await page.click(btn("Request Task"));
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && /TSK-2026-001 requested/.test(m))`, { label: "requested" });
+    assert.deepEqual((await calls(page, "requestTask")).map((c) => c[2]), ["t-L3-1"]);
+    await page.click(btn("Create Style Card", `document.querySelector('[data-flow-actions]')`));
+    await page.waitFor(`!!document.querySelector('[role=alertdialog]') && /Create Style Card/.test(document.querySelector('[role=alertdialog]').textContent)`, { label: "existing confirm" });
+    await page.click(btn("Create", `document.querySelector('[role=alertdialog]')`));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "createStyleCard")`, { label: "existing create" });
+  });
+
+  it("Revise opens the active flow's tasks and saves version 2 (previousFlowId); Cancel Sampling Flow asks first, then the empty state returns", async () => {
+    const page = await withFlow();
+    await page.click(btn("Revise"));
+    await page.waitFor(`!!document.querySelector('[data-request-tasks]')`, { timeout: 10000, label: "revise grid" });
+    assert.match(await page.evaluate(`${step("tasks")}.textContent`), /Revise Sampling Flow \(version 2\)/);
+    assert.equal((await gridRows(page))[0].start, "2026-12-01", "the saved start is restored");
+    await setInput(page, `document.querySelector('input[aria-label="Duration of item 3"]')`, "7");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`/Version 2/.test(document.querySelector('[data-flow-header]')?.textContent || "")`, { timeout: 10000, label: "v2 shown" });
+    const rev = (await calls(page, "create"))[1][2];
+    assert.equal(rev.previousFlowId, "flow-1");
+    assert.notEqual(rev.requestKey, (await calls(page, "create"))[0][2].requestKey);
+
+    await page.click(btn("Cancel Sampling Flow", `document.querySelector('[data-flow-actions]')`));
+    await page.waitFor(`!!document.querySelector('[role=alertdialog]')`, { label: "confirm cancel" });
+    assert.equal((await calls(page, "cancel")).length, 0, "not before confirming");
+    await page.click(btn("Yes", `document.querySelector('[role=alertdialog]')`));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "empty"`, { label: "empty again" });
+    assert.equal((await calls(page, "cancel")).length, 1);
+  });
+
+  it("a failed schedule load shows an error with Retry (never an empty schedule); a database without the tables says so", async () => {
+    const page = await open(freshDb({ forCardError: "Gateway down" }));
+    assert.equal(await page.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "error");
+    assert.match(await page.evaluate(`document.querySelector('[data-sampling-sidebar] [role=alert]').textContent`), /Gateway down/);
+    await page.evaluate(`window.__db.forCardError = null`);
+    await page.click(btn("Retry"));
+    await page.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "empty"`, { label: "retried" });
+    const missing = await open(freshDb({ available: false }));
+    assert.equal(await missing.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "unavailable");
+    assert.match(await missing.evaluate(`document.querySelector('[data-sampling-sidebar]').textContent`), /20261201000000_sample_flow/);
+    assert.equal(await missing.evaluate(`!!${btn("Start Sampling Flow")}`), false);
+  });
+
+  it("the other Sample Card tabs still open", async () => {
+    const page = await open(freshDb());
+    for (const tab of ["BOM", "Wash & Care", "Order Info"]) {
+      await page.click(`[...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.trim() === ${JSON.stringify(tab)})`);
+      await page.waitFor(`[...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.trim() === ${JSON.stringify(tab)}).getAttribute('aria-selected') === 'true'`, { label: tab });
+    }
+    assert.deepEqual(page.consoleErrors.filter((e) => !/Warning|act\(/.test(e)), []);
+  });
+});

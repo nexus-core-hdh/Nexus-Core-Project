@@ -55,9 +55,10 @@ export function isAuthenticated(): boolean {
 }
 
 /**
- * Logout user - clears all auth data and redirects to login
+ * Logout user - clears all auth data and redirects to login. `next`: a same-origin path to return to after
+ * signing in again (an expired session — components/layout/session-expired-dialog.tsx).
  */
-export function logout(): void {
+export function logout(next?: string): void {
   if (typeof window === 'undefined') return;
 
   // Clear localStorage
@@ -86,7 +87,7 @@ export function logout(): void {
   setCompanySlugCookie(null);
   
   // Redirect to login page
-  window.location.href = '/login/v1';
+  window.location.href = next && next.startsWith('/') && !next.startsWith('//') ? `/login/v1?next=${encodeURIComponent(next)}` : '/login/v1';
 }
 
 /**

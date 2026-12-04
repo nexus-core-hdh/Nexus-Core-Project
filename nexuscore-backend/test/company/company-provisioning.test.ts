@@ -11,6 +11,7 @@ import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { AuditService } from '../../src/modules/audit/audit.service';
 import { CompanyProvisioningService, PROVISIONING_PERMISSIONS } from '../../src/modules/company/company-provisioning.service';
+import { CompanyCalendarService } from '../../src/modules/company/company-calendar.service';
 import { CompaniesController } from '../../src/modules/company/companies.controller';
 import { CreateCompanyDto } from '../../src/modules/company/dto/create-company.dto';
 import { nexuscoreValidationPipe } from '../../src/common/pipes/validation.pipe';
@@ -27,7 +28,7 @@ before(async () => {
   const [{ db }] = await prisma.$queryRaw<{ db: string }[]>`SELECT current_database() AS db`;
   assertSafeTestDatabase(db);
   assert.notEqual(db, DEV_DATABASE_NAME);
-  svc = new CompanyProvisioningService(prisma, new AuditService(prisma));
+  svc = new CompanyProvisioningService(prisma, new AuditService(prisma), new CompanyCalendarService(prisma));
   delete process.env.COMPANY_TRIAL_DAYS; // access() reports the trial default; these tests expect none
 });
 after(async () => { await prisma.$disconnect(); });

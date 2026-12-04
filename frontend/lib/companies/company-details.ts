@@ -1,5 +1,6 @@
 // Companies screen (app/[company]/(auth)/pages/companies) — company details, the Create Company
 // form's rules, and why Delete is not offered.
+import { DEFAULT_WORKING_DAYS } from "@/lib/plm/working-days";
 //
 // GET /company returns the signed-in user's OWN company. Registering companies and viewing other
 // companies (POST/GET /companies) is platform-level: the backend allows it only for users of the
@@ -34,6 +35,8 @@ export interface CompanyDetailsSource {
   updatedAt?: string | null;
   branches?: { id: string; name: string }[];
   _count?: { users?: number };
+  /** Working Days: weekdays 0 = Sunday … 6 = Saturday (the server's default when none is saved). */
+  workingDays?: number[];
 }
 
 /** The response of GET /company, which some callers receive still wrapped as { data }. */
@@ -95,8 +98,12 @@ export interface CompanyForm {
   accountType: "Standard" | "Demo";
   /** Demo only: last day of the trial, YYYY-MM-DD (ends 23:59:59.999 UTC that day). */
   trialEndDate: string;
+  /** Working Days, 0 = Sunday … 6 = Saturday; a new company starts with Sunday off, Monday–Saturday working. */
+  workingDays: number[];
 }
-export const EMPTY_COMPANY_FORM: CompanyForm = { name: "", slug: "", email: "", phone: "", address: "", industry: "", website: "", accountType: "Standard", trialEndDate: "" };
+export const EMPTY_COMPANY_FORM: CompanyForm = { name: "", slug: "", email: "", phone: "", address: "", industry: "", website: "", accountType: "Standard", trialEndDate: "", workingDays: [...DEFAULT_WORKING_DAYS] };
+
+export const WORKING_DAYS_REQUIRED = "Choose at least one working day.";
 
 /** Today in UTC as YYYY-MM-DD — the backend's date convention for trial days. */
 export function utcToday(now: Date = new Date()): string {
@@ -125,6 +132,7 @@ export function validateCompanyForm(f: CompanyForm, now: Date = new Date()): Par
   if (!slug) errors.slug = "Company URL is required.";
   else if (!SLUG_RE.test(slug) || slug.length > 60) errors.slug = "Use lowercase letters, numbers and single hyphens (e.g. acme-apparel).";
   if (f.email.trim() && !EMAIL_RE.test(f.email.trim())) errors.email = "Enter a valid email address.";
+  if (!f.workingDays.length) errors.workingDays = WORKING_DAYS_REQUIRED;
   if (f.accountType === "Demo") {
     if (!f.trialEndDate) errors.trialEndDate = "Choose the trial end date.";
     else if (f.trialEndDate <= utcToday(now)) errors.trialEndDate = "The trial end date must be after today.";
@@ -133,8 +141,8 @@ export function validateCompanyForm(f: CompanyForm, now: Date = new Date()): Par
 }
 
 /** The POST /companies body: trimmed, blanks left out; the trial end only for a Demo company. */
-export function toCreateCompanyPayload(f: CompanyForm): Record<string, string> {
-  const out: Record<string, string> = { name: f.name.trim(), slug: f.slug.trim().toLowerCase() };
+export function toCreateCompanyPayload(f: CompanyForm): Record<string, string | number[]> {
+  const out: Record<string, string | number[]> = { name: f.name.trim(), slug: f.slug.trim().toLowerCase(), workingDays: [...f.workingDays].sort((a, b) => a - b) };
   for (const k of ["email", "phone", "address", "industry", "website"] as const) if (f[k].trim()) out[k] = f[k].trim();
   if (f.accountType === "Demo") {
     out.accountType = "Demo";
@@ -150,6 +158,7 @@ export function fieldForServerError(message: string): keyof CompanyForm | null {
   if (/email/i.test(message)) return "email";
   if (/Company Name|\bname\b/i.test(message)) return "name";
   if (/website/i.test(message)) return "website";
+  if (/working days/i.test(message)) return "workingDays";
   return null;
 }
 

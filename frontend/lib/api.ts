@@ -1,5 +1,7 @@
 
 
+import { asSessionExpiredError, isSessionEndedResponse } from './session-expiry';
+
 export const API_BASE_URL = process.env.NEXT_PUBLIC_NEXUSCORE_API_URL || 'http://localhost:4000/api/v1';
 
 // Get auth headers
@@ -102,6 +104,8 @@ async function apiRequest(endpoint: string, options?: RequestInit) {
     if ([502, 503, 504].includes(response.status) || (response.status === 500 && !jsonBody)) {
       (error as any).isNetworkError = true;
     }
+    // The sign-in token was rejected (expired / invalid / missing): say so, and let the app offer sign-in.
+    if (isSessionEndedResponse(response.status, errorMessage)) throw asSessionExpiredError(error);
     throw error;
   }
 
@@ -198,7 +202,13 @@ export const companiesApi = {
     apiRequest(`/companies/${encodeURIComponent(id)}/first-admin`, { method: 'POST', body: JSON.stringify(body) }),
   sendFirstAdminSetupLink: (id: string) => apiRequest(`/companies/${encodeURIComponent(id)}/first-admin/setup-link`, { method: 'POST', body: '{}' }),
 
-  // Register a company: { name, slug, email?, phone?, address?, industry?, website? }.
+  // Your OWN company (PUT /company — needs company:update): e.g. { workingDays: [1,2,3,4,5,6] }.
+  updateOwnCompany: (body: Record<string, unknown>) => apiRequest('/company', { method: 'PUT', body: JSON.stringify(body) }),
+  // Another company's Working Days (platform owner + companies:create, enforced server-side).
+  setWorkingDays: (id: string, workingDays: number[]) =>
+    apiRequest(`/companies/${encodeURIComponent(id)}/working-days`, { method: 'PUT', body: JSON.stringify({ workingDays }) }),
+
+  // Register a company: { name, slug, email?, phone?, address?, industry?, website?, workingDays? }.
   createCompany: (company: any) => apiRequest('/companies', {
     method: 'POST',
     body: JSON.stringify(company),
