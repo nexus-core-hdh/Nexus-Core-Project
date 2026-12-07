@@ -67,7 +67,8 @@ const STUBS = {
     exports.GENERATED_RECORD_ROUTES = [];`,
   "@/lib/nexuscore-api": API_STUB,
   "@/lib/api": `exports.customerApi = { getCustomers: async () => [] };
-    exports.settingsApi = { getCurrentSettings: async () => ({ tablePreferences: {} }), updateCurrentSettings: async () => ({}) };
+    exports.settingsApi = { getCurrentSettings: async () => ({ tablePreferences: (window.__db && window.__db.tablePreferences) || {} }),
+      updateCurrentSettings: async (s) => { (window.__settingsWrites = window.__settingsWrites || []).push(JSON.parse(JSON.stringify(s))); return {}; } };
     exports.API_BASE_URL = "/api/v1";`,
   "@/lib/auth": `exports.getAuthToken = () => "test"; exports.getCurrentUser = () => ({ id: "u1", branchId: "b1" });`,
   sonner: `const t = (kind) => (m) => (window.__toasts = window.__toasts || []).push([kind, String(m)]);
@@ -366,5 +367,84 @@ describe("PLM → Critical Path Chart (Style Card Chart), real page in real work
     assert.match(g, /Knit/);
     assert.match(g, /02 Dec 2026[\s\S]*05 Dec 2026/);
     assert.match(g, /4123-002 — SWEAT ML ACLUB/);
+  });
+
+  it("13. Colorway flows: two Colorways of one Sample Card are two rows, each naming its Colorway (code column, tooltip, search); each row holds only its own flow's tasks", async () => {
+    const base = chartData();
+    const a = base.rows[0];
+    const red = { ...a, flowId: "flow-red", colorway: { id: "sw-red", name: "Red" } };
+    const navy = { ...a, flowId: "flow-navy", startDate: "2026-12-10", colorway: { id: "sw-navy", name: "Navy Blue" },
+      cells: { "p:yarn": [task("n1", 1, "planned", "2026-12-10", "2026-12-12")], "p:knit": [task("n2", 2, "planned", "2026-12-13", "2026-12-16", { previousItemNo: 1 })] } };
+    await boot({ chart: { ...base, rows: [red, navy, base.rows[1]] } });
+    const colorwayOf = (id) => page.evaluate(`${chartEl}.querySelector('tr[data-row="${id}"] [data-row-colorway]')?.textContent.trim() ?? null`);
+    assert.deepEqual([await colorwayOf("flow-red"), await colorwayOf("flow-navy"), await colorwayOf("flow-b")], ["Colorway: Red", "Colorway: Navy Blue", null], "a flow without a Colorway shows none");
+    const tasksOf = (id) => page.evaluate(`[...${chartEl}.querySelectorAll('tr[data-row="${id}"] [data-task]')].map((t) => t.dataset.task).sort()`);
+    assert.deepEqual(await tasksOf("flow-red"), ["a1", "a2", "a3"]);
+    assert.deepEqual(await tasksOf("flow-navy"), ["n1", "n2"], "Navy's tasks never appear in Red's row");
+    assert.match(await page.evaluate(`${chip("n1")}.getAttribute('title') || ${chip("n1")}.closest('[title]')?.getAttribute('title') || ''`), /Colorway Navy Blue/);
+    await typeInto(`${chartEl}.querySelector('[data-chart-search]')`, "navy");
+    await rowsAre(["flow-navy"], "search by Colorway");
+    assert.deepEqual(await writes(), []);
+  });
+
+  it("14. columns resize like Excel: drag a header's right edge (identification and process columns), the cells follow, double-click resets; widths are kept (session + user settings) and restored", async () => {
+    await boot();
+    // Drag the handle with real mouse events (mousedown on the handle, mousemove / mouseup on the window).
+    const drag = (handle, dx) => page.evaluate(`(() => { const h = ${chartEl}.querySelector('[data-resize="${handle}"]'); const r = h.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + 5;
+      h.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 }));
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x + ${dx} / 2, clientY: y }));
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x + ${dx}, clientY: y }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: x + ${dx}, clientY: y })); })()`);
+    const widths = () => page.evaluate(`(() => { const w = (el) => el ? Math.round(el.getBoundingClientRect().width) : null; const left = (el) => el ? Math.round(el.getBoundingClientRect().left) : null;
+      const q = (s) => ${chartEl}.querySelector(s);
+      return { nameTh: w(q('th[data-col="name"]')), nameTd: w(q('tr[data-row="flow-a"] td[data-col="name"]')), deptLeft: left(q('th[data-col="department"]')), deptTdLeft: left(q('tr[data-row="flow-a"] td[data-col="department"]')),
+        embTh: w(q('th[data-process="p:emb"]')), embTd: w(q('tr[data-row="flow-a"] td[data-cell="p:emb"]')), knitLeft: left(q('th[data-process="p:knit"]')), knitTdLeft: left(q('tr[data-row="flow-a"] td[data-cell="p:knit"]')) }; })()`);
+    const w0 = await widths();
+    assert.equal(w0.nameTh, 152); assert.equal(w0.embTh, 156);
+    assert.equal(await page.evaluate(`${chartEl}.querySelector('[data-resize="name"]').title`), "Drag to resize Style Name · double-click to reset width");
+
+    await drag("name", 80);
+    await page.waitFor(`Math.round(${chartEl}.querySelector('th[data-col="name"]').getBoundingClientRect().width) === 232`, { label: "Style Name wider" });
+    await drag("dyn:proc:p:emb", 64);
+    await page.waitFor(`Math.round(${chartEl}.querySelector('th[data-process="p:emb"]').getBoundingClientRect().width) === 220`, { label: "process wider" });
+    const w1 = await widths();
+    assert.equal(w1.nameTd, 232, "the body cells follow the header");
+    assert.equal(w1.embTd, 220);
+    assert.equal(w1.deptLeft - w0.deptLeft, 80, "the next frozen column moved over by exactly the drag");
+    assert.equal(w1.deptTdLeft, w1.deptLeft, "header and body stay aligned");
+    assert.equal(w1.knitLeft - w0.knitLeft, 80 + 64, "the process columns after it moved too");
+    assert.equal(w1.knitTdLeft, w1.knitLeft);
+
+    await drag("dyn:proc:p:knit", -500);
+    await page.waitFor(`Math.round(${chartEl}.querySelector('th[data-process="p:knit"]').getBoundingClientRect().width) === 80`, { label: "minimum width" });
+
+    // Kept: this session at once, the user's settings shortly after (one debounced write, not one per pixel).
+    const session = JSON.parse(await page.evaluate(`sessionStorage.getItem('plmCriticalPathChart-column-widths')`));
+    assert.equal(session.name, 232); assert.equal(session["dyn:proc:p:emb"], 220); assert.equal(session["dyn:proc:p:knit"], 80);
+    // (The workspace saves its own settings — open tabs, menu — through the same API; only this chart's count.)
+    const tableWrites = `(window.__settingsWrites || []).filter((s) => s.tablePreferences && "plmCriticalPathChartColumnWidths" in s.tablePreferences)`;
+    await page.waitFor(`${tableWrites}.length > 0`, { timeout: 5000, label: "saved to the user's settings" });
+    await page.sleep(1000);
+    const saved = await page.evaluate(tableWrites);
+    assert.ok(saved.length >= 1 && saved.length <= 3, `at most one debounced save per drag, never one per mouse move (${saved.length})`);
+    for (const s of saved) assert.deepEqual(Object.keys(s.tablePreferences), ["plmCriticalPathChartColumnWidths"], "only this chart's widths");
+    const last = saved[saved.length - 1].tablePreferences.plmCriticalPathChartColumnWidths;
+    assert.deepEqual([last.name, last["dyn:proc:p:emb"], last["dyn:proc:p:knit"]], [232, 220, 80], "the last save holds every width");
+
+    // Double-click resets that column only.
+    await page.evaluate(`${chartEl}.querySelector('[data-resize="name"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await page.waitFor(`Math.round(${chartEl}.querySelector('th[data-col="name"]').getBoundingClientRect().width) === 152`, { label: "reset" });
+    assert.equal((await widths()).embTh, 220, "the other resized column keeps its width");
+    assert.equal(await chartState(), "ready");
+    assert.deepEqual(await writes(), [], "resizing writes no business data");
+    await page.close(); page = null;
+
+    // Opened again: the saved widths come back (user settings) — process columns included, before and after the data loads.
+    await boot({ tablePreferences: { plmCriticalPathChartColumnWidths: { code: 200, "dyn:proc:p:yarn": 240 } } });
+    await page.waitFor(`Math.round(${chartEl}.querySelector('th[data-col="code"]').getBoundingClientRect().width) === 200`, { label: "restored id width" });
+    assert.equal(await page.evaluate(`Math.round(${chartEl}.querySelector('th[data-process="p:yarn"]').getBoundingClientRect().width)`), 240, "restored process width");
+    assert.equal(await page.evaluate(`Math.round(${chartEl}.querySelector('th[data-process="p:knit"]').getBoundingClientRect().width)`), 156, "an untouched process keeps its default");
+    await page.sleep(1000);
+    assert.deepEqual(await page.evaluate(`(window.__settingsWrites || []).filter((s) => s.tablePreferences && "plmCriticalPathChartColumnWidths" in s.tablePreferences)`), [], "restoring writes nothing back");
   });
 });

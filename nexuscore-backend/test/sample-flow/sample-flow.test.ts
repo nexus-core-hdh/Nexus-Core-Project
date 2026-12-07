@@ -33,7 +33,7 @@ let tpl: { main: string; other: string; noDept: string; inactive: string; theirs
 let mainLines: Record<string, string>;
 
 const card = async (u: U, departmentId: string | null) =>
-  (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: ST.proto, title: 'Card', departmentId, branchId: u.branchId, createdBy: u.id } })).id;
+  (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: ST.proto, title: 'Card', colorways: [{ swatchCardId: 'CW-1', colorName: 'Red' }], departmentId, branchId: u.branchId, createdBy: u.id } })).id;
 
 before(async () => {
   prisma = new PrismaService();
@@ -90,7 +90,7 @@ after(async () => { await prisma.$disconnect(); });
 
 let keyN = 0;
 const key = () => `rk-${RUN}-${++keyN}`;
-const confirm = (cardId: string, extra: any = {}, u: U = A) => ctrl.createFlow(cardId, { requestKey: key(), templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1, ...extra }, u) as Promise<any>;
+const confirm = (cardId: string, extra: any = {}, u: U = A) => ctrl.createFlow(cardId, { requestKey: key(), templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1', ...extra }, u) as Promise<any>;
 const flowRows = async (cardId: string) => prisma.sampleFlow.findMany({ where: { sampleCardId: cardId }, include: { tasks: true } });
 
 describe('Sampling Flow — template picker (Department + company)', () => {
@@ -222,7 +222,7 @@ describe('Sampling Flow — validation and failures write nothing', () => {
   test('repeated / retried Confirm with the same request key returns the same flow; a second flow is refused while one is active', async () => {
     const c = await card(A, deptA);
     const requestKey = key();
-    const body = { requestKey, templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1 };
+    const body = { requestKey, templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1' };
     const [x, y, z] = await Promise.all([ctrl.createFlow(c, body, A), ctrl.createFlow(c, body, A), ctrl.createFlow(c, body, A)]) as any[];
     assert.equal(new Set([x.id, y.id, z.id]).size, 1);
     const rows = await flowRows(c);
@@ -235,7 +235,10 @@ describe('Sampling Flow — validation and failures write nothing', () => {
 describe('Sampling Flow — reopening and the sidebar actions', () => {
   test('reopening the card returns the saved flow; a card without one returns none; another company sees nothing', async () => {
     const c = await card(A, deptA);
-    assert.deepEqual(await ctrl.getCardFlow(c, A), { available: true, message: null, flow: null, versions: 0 });
+    assert.deepEqual(await ctrl.getCardFlow(c, A), {
+      available: true, message: null, colorwayFlows: true, colorwayMessage: null,
+      colorways: [{ id: 'CW-1', name: 'Red', pantoneCode: null, flowId: null }], flows: [], flow: null, versions: 0,
+    });
     const f = await confirm(c);
     const again: any = await ctrl.getCardFlow(c, A);
     assert.deepEqual([again.flow.id, again.flow.tasks.map((t: any) => t.itemNo), again.flow.stage], [f.id, [1, 2, 3, 5], 'planned']);

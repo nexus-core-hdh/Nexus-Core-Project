@@ -169,10 +169,10 @@ describe('Working days — the Sampling Flow uses the company\'s saved calendar'
   });
   after(async () => { await prisma.$disconnect(); });
   const chain: L[] = [{ item: 1, prev: null, dur: 5 }, { item: 2, prev: 1, dur: 2 }, { item: 3, prev: 2, dur: 3 }, { item: 4, prev: null, dur: 4 }, { item: 5, prev: 3, dur: 1 }];
-  const card = async (u: U, dept: string) => (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: setup.st!, title: 'C', departmentId: dept, branchId: u.branchId, createdBy: u.id } })).id;
+  const card = async (u: U, dept: string) => (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: setup.st!, title: 'C', colorways: [{ swatchCardId: 'CW-1', colorName: 'Red' }], departmentId: dept, branchId: u.branchId, createdBy: u.id } })).id;
   let keyN = 0;
   const confirm = (u: U, cardId: string, tplId: string, extra: any = {}) =>
-    ctrl.createFlow(cardId, { requestKey: `wd-${RUN}-${++keyN}`, templateId: tplId, sampleTypeIds: [setup.st!], startDate: '2026-12-05', sampleQuantity: 1, ...extra }, u) as Promise<any>;
+    ctrl.createFlow(cardId, { requestKey: `wd-${RUN}-${++keyN}`, templateId: tplId, sampleTypeIds: [setup.st!], startDate: '2026-12-05', sampleQuantity: 1, colorwayId: 'CW-1', ...extra }, u) as Promise<any>;
   const byItem = (f: any) => Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, [t.plannedStart, t.plannedEnd]]));
 
   test('Start Sampling Flow gives the grid the company\'s calendar; Confirm schedules with it; each company its own', async () => {
@@ -206,7 +206,7 @@ describe('Working days — the Sampling Flow uses the company\'s saved calendar'
       assert.deepEqual(byItem(reopened.flow), byItem(f), 'shown as saved');
       assert.deepEqual(reopened.flow.tasks.map((t: any) => t.itemNo), f.tasks.map((t: any) => t.itemNo), 'same execution order');
       assert.equal(JSON.stringify(await prisma.sampleFlowTask.findMany({ where: { flowId: f.id }, orderBy: { itemNo: 'asc' } })), savedRows, 'nothing rewritten');
-      const v2: any = await ctrl.createFlow(c, { requestKey: `wd-${RUN}-rev`, templateId: setup.tplA!, sampleTypeIds: [setup.st!], startDate: '2026-12-05', sampleQuantity: 1, previousFlowId: f.id, tasks: [{ key: setup.lines![1], previousOrderNo: null }] }, A);
+      const v2: any = await ctrl.createFlow(c, { requestKey: `wd-${RUN}-rev`, templateId: setup.tplA!, sampleTypeIds: [setup.st!], startDate: '2026-12-05', sampleQuantity: 1, colorwayId: 'CW-1', previousFlowId: f.id, tasks: [{ key: setup.lines![1], previousOrderNo: null }] }, A);
       const edited = chain.map((l) => (l.item === 2 ? { ...l, prev: null } : l));
       assert.deepEqual(byItem(v2), oracle(edited, '2026-12-05', [1, 3, 5]).dates, 'the revision uses the current calendar');
       assert.equal(v2.version, 2);

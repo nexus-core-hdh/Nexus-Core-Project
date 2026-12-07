@@ -1,9 +1,12 @@
 "use client";
 
-// Sample Card → General → the saved sampling flow's schedule (right-hand panel): the selected Sample Type(s)
-// with the flow's start date and stage, then every Request Task in dependency order with its planned date and
-// status, and the flow actions underneath. Always the SAVED flow (GET plm/sample-cards/:id/flow) — reloaded
-// after every action; opening the card never writes anything.
+// Sample Card → General → the saved sampling flows' schedule (right-hand panel). With Colorway flows (each
+// Colorway of the card has its own independent flow): first the Colorway list — every saved Colorway with its
+// flow's stage, Start, Delivery and progress (or "Not started" and a Start button), plus an older flow without a
+// Colorway if the card has one. Choosing a row shows THAT flow: its Sample Type(s), start date and stage, every
+// Request Task in dependency order with its planned date and status, and the flow actions underneath (they act
+// on the chosen flow only). Always the SAVED flows (GET plm/sample-cards/:id/flow) — reloaded after every
+// action; opening the card never writes anything.
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,16 +25,27 @@ export interface SamplingScheduleSidebarProps {
   sampleCardId: string;
   /** Bumped by the page after a flow was saved (start / revise) to reload. */
   refreshKey: number;
-  onStart: () => void;
+  /** Start Sampling Flow — for a Colorway when started from its row (the wizard preselects it). */
+  onStart: (colorwayId?: string | null) => void;
   onRevise: (flow: any) => void;
   onCreateStyleCard: () => void;
   readOnly?: boolean;
   /** Told the panel's state after every load, so the page header can offer Start Sampling Flow under the same rule
-   *  as the panel's own button: shown only when the card has no active flow ("empty"). */
-  onStateChange?: (state: SamplingScheduleState) => void;
+   *  as the panel's own buttons (`info.canStart`), and the wizard gets the card's Colorways. */
+  onStateChange?: (state: SamplingScheduleState, info: SamplingScheduleInfo) => void;
 }
 
 export type SamplingScheduleState = "loading" | "error" | "unavailable" | "empty" | "flow";
+export interface ScheduleColorway { id: string; name: string; pantoneCode: string | null; flowId: string | null }
+export interface SamplingScheduleInfo {
+  /** A new flow can be started: a saved Colorway without an active flow, or (Colorway flows) no Colorway yet — the
+   *  wizard then explains that one must be added; without Colorway flows: the card has no active flow. */
+  canStart: boolean;
+  /** The database has Colorway flows (staged migration 20261207000000_sample_flow_colorway). */
+  colorwayFlows: boolean;
+  colorways: ScheduleColorway[];
+}
+const STAGE_LABEL: Record<string, string> = { planned: "Planned", started: "Started", completed: "Completed" };
 
 export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onRevise, onCreateStyleCard, readOnly, onStateChange }: SamplingScheduleSidebarProps) {
   const [state, setState] = useState<{ status: "loading" | "ready" | "error"; data: any; error?: string }>({ status: "loading", data: null });
@@ -39,6 +53,8 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  // The flow shown below the Colorway list (default: the first one).
+  const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null);
 
   const load = async () => {
     setState((s) => ({ ...s, status: "loading", error: undefined }));
@@ -51,7 +67,12 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   };
   useEffect(() => { void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [sampleCardId, refreshKey]);
 
-  const flow = state.data?.flow ?? null;
+  const flows: any[] = state.data?.flows ?? (state.data?.flow ? [state.data.flow] : []);
+  const colorwayFlows = state.data?.colorwayFlows === true;
+  const colorways: ScheduleColorway[] = colorwayFlows ? state.data?.colorways ?? [] : [];
+  const flow = flows.find((f) => f.id === selectedFlowId) ?? flows[0] ?? null;
+  const notStarted = colorways.filter((c) => !c.flowId);
+  const canStart = state.status === "ready" && state.data?.available !== false && (colorwayFlows ? !colorways.length || notStarted.length > 0 : !flows.length);
   const tasks: any[] = flow?.tasks ?? [];
   const current = tasks.find((t) => t.id === flow?.currentTaskId) ?? null;
   const target = tasks.find((t) => t.id === selectedTaskId) ?? current ?? tasks.find((t) => t.status === "planned") ?? null;
@@ -75,10 +96,51 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   };
 
   const panelState: SamplingScheduleState = state.status === "ready" ? (state.data?.available === false ? "unavailable" : flow ? "flow" : "empty") : state.status;
-  useEffect(() => { onStateChange?.(panelState); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [panelState]);
+  const infoKey = JSON.stringify([canStart, colorwayFlows, colorways]);
+  useEffect(() => { onStateChange?.(panelState, { canStart, colorwayFlows, colorways }); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [panelState, infoKey]);
 
   const types = (flow?.sampleTypes || []).map((t: any) => t.name).join(", ");
   const stageLabel = flow ? (flow.stage === "completed" ? "Completed" : flow.stage === "started" ? "Started" : "Planned") : "";
+  const colorwayLabel = (f: any) => f?.colorway?.name ?? "No Colorway";
+
+  // The Colorway list: one row per active flow (in the card's Colorway order, an older flow without a Colorway
+  // last) and one per saved Colorway that has none yet.
+  const colorwayList = colorwayFlows && (flows.length > 0 || colorways.length > 0) ? (
+    <div className="overflow-hidden rounded-lg border" data-colorway-flows>
+      <p className="border-b bg-muted px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Colorway flows</p>
+      <ul className="divide-y">
+        {flows.map((f) => {
+          const on = flow?.id === f.id;
+          const removed = f.colorway && !colorways.some((c) => c.id === f.colorway.id);
+          return (
+            <li key={f.id}>
+              <button type="button" onClick={() => { setSelectedFlowId(f.id); setSelectedTaskId(null); }} aria-pressed={on}
+                data-colorway-flow={f.colorway?.id ?? "none"} data-flow-id={f.id}
+                className={cn("w-full px-3 py-1.5 text-left transition-colors", on ? "bg-primary/10" : "hover:bg-accent/50")}>
+                <span className="flex items-center justify-between gap-2 text-[12px] font-medium leading-tight">
+                  <span className="truncate" data-colorway-name>{colorwayLabel(f)}{removed ? " (removed from card)" : ""}</span>
+                  <span className="shrink-0 text-[11px] font-normal text-muted-foreground" data-colorway-stage>{STAGE_LABEL[f.stage] ?? f.stage}</span>
+                </span>
+                <span className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span className="tabular-nums" data-colorway-dates>{shortDate(f.startDate)} → {shortDate(f.deliveryDate)}</span>
+                  <span className="tabular-nums" data-colorway-progress title="Completed tasks">{f.progress ? `${f.progress.completed}/${f.progress.total}` : ""}</span>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+        {notStarted.map((c) => (
+          <li key={c.id} className="flex items-center justify-between gap-2 px-3 py-1.5" data-colorway-flow={c.id} data-not-started>
+            <span className="min-w-0">
+              <span className="block truncate text-[12px] font-medium leading-tight" data-colorway-name>{c.name}</span>
+              <span className="block text-[11px] text-muted-foreground">Not started</span>
+            </span>
+            {!readOnly && <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => onStart(c.id)} data-start-colorway={c.id}>Start</Button>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  ) : null;
 
   return (
     <aside className="flex flex-col gap-2 xl:w-72 xl:shrink-0" data-sampling-sidebar data-sidebar-state={panelState}>
@@ -94,15 +156,26 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
           {state.data.message}
         </div>
       ) : !flow ? (
-        <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed p-4 text-center" data-sidebar-empty>
-          <Workflow className="h-5 w-5 text-muted-foreground" />
-          <p className="text-sm font-medium">No sampling flow yet</p>
-          <p className="text-xs text-muted-foreground">Start a sampling flow from one of this department&apos;s PLM Templates to plan its tasks.</p>
-          {!readOnly && <Button size="sm" onClick={onStart}>Start Sampling Flow</Button>}
-        </div>
+        <>
+          {colorwayList}
+          <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed p-4 text-center" data-sidebar-empty>
+            <Workflow className="h-5 w-5 text-muted-foreground" />
+            <p className="text-sm font-medium">No sampling flow yet</p>
+            <p className="text-xs text-muted-foreground">
+              {colorwayFlows && !colorways.length
+                ? "Each Colorway gets its own sampling flow. Add a Colorway to this Sample Card and save it, then start its sampling flow."
+                : colorwayFlows
+                  ? "Each Colorway gets its own sampling flow. Start one from a PLM Template of this department to plan its tasks."
+                  : "Start a sampling flow from one of this department's PLM Templates to plan its tasks."}
+            </p>
+            {!readOnly && <Button size="sm" onClick={() => onStart()}>Start Sampling Flow</Button>}
+          </div>
+        </>
       ) : (
         <>
-          <div className="rounded-lg border bg-cyan-100/70 px-3 py-2 dark:bg-cyan-950/40" data-flow-header>
+          {colorwayList}
+          <div className="rounded-lg border bg-cyan-100/70 px-3 py-2 dark:bg-cyan-950/40" data-flow-header data-flow-colorway={flow.colorway?.id ?? "none"}>
+            {colorwayFlows && <p className="text-[11px] font-semibold uppercase tracking-wide text-cyan-900 dark:text-cyan-200" data-flow-header-colorway>Colorway: {colorwayLabel(flow)}</p>}
             <p className="text-sm font-semibold leading-tight">{types || "Sampling flow"}</p>
             <p className="text-xs font-medium">{shortDate(flow.startDate)} ({stageLabel})</p>
             <p className="mt-0.5 text-[11px] text-muted-foreground">
@@ -148,11 +221,18 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
         </div>
       )}
 
+      {/* A database without Colorway flows (staged migration not applied): the card keeps one flow — say why. */}
+      {state.status === "ready" && state.data?.available !== false && state.data?.colorwayMessage && (
+        <p className="text-[11px] leading-snug text-muted-foreground" data-colorway-unavailable>{state.data.colorwayMessage}</p>
+      )}
+
       <AlertDialog open={confirmCancel} onOpenChange={setConfirmCancel}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Cancel Sampling Flow</AlertDialogTitle>
-            <AlertDialogDescription>Cancel this sampling flow (version {flow?.version})? It is kept as history, and a new flow can be started afterwards.</AlertDialogDescription>
+            <AlertDialogDescription>
+              Cancel this sampling flow{flow?.colorway?.name ? ` of Colorway ${flow.colorway.name}` : ""} (version {flow?.version})? It is kept as history, and a new flow can be started afterwards.{colorwayFlows ? " The other Colorways' flows are not affected." : ""}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>No</AlertDialogCancel>

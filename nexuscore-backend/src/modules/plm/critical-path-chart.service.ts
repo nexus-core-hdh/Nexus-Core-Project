@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SampleFlowService, SAMPLE_FLOW_MISSING } from './sample-flow.service';
 import { orderSavedTasks } from './sample-flow-schedule';
+import { readFlowColorways } from './sample-flow-colorway';
 
 // PLM → Critical Path Chart → Style Card Chart (2026-12-02): Style Cards × processes, filled from the SAVED
 // Sampling Flows (SampleFlow / SampleFlowTask — the only real schedule data in NexusCore). READ-ONLY: nothing
@@ -117,6 +118,8 @@ export class CriticalPathChartService {
     });
     const truncated = found.length > CHART_ROW_LIMIT;
     const flows = found.slice(0, CHART_ROW_LIMIT);
+    // Each Colorway has its own flow, so a card can have several rows: each row names its Colorway.
+    const colorways = await readFlowColorways(this.prisma, flows.map((f) => f.id));
 
     const typeIds = [...new Set(flows.flatMap((f) => (Array.isArray(f.sampleTypeIds) ? (f.sampleTypeIds as string[]) : [])))];
     const types = typeIds.length ? await this.prisma.styleSampleType.findMany({ where: { id: { in: typeIds } }, select: { id: true, name: true } }) : [];
@@ -154,6 +157,7 @@ export class CriticalPathChartService {
       const stage = sorted.length && sorted.every((t) => t.status === 'completed') ? 'completed' : sorted.some((t) => t.status !== 'planned') ? 'started' : 'planned';
       return {
         flowId: f.id, version: f.version, stage,
+        colorway: colorways.get(f.id)?.id ? { id: colorways.get(f.id)!.id!, name: colorways.get(f.id)!.name ?? colorways.get(f.id)!.id! } : null,
         startDate: day(f.startDate), deliveryDate: day(f.deliveryDate),
         sampleTypes: (Array.isArray(f.sampleTypeIds) ? (f.sampleTypeIds as string[]) : []).map((id) => typeName.get(id)).filter(Boolean) as string[],
         sampleCard: { id: sc.id, sampleNumber: sc.sampleNumber, title: sc.title },

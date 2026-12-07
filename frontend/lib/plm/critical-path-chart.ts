@@ -26,6 +26,8 @@ export interface ChartRow {
   startDate: unknown;
   deliveryDate: unknown;
   sampleTypes: string[];
+  /** The flow's Colorway — each Colorway of a Sample Card has its own flow (its own row); null = a flow without one. */
+  colorway?: { id: string; name: string } | null;
   sampleCard: { id: string; sampleNumber: string; title: string };
   styleCard: { id: string; styleNumber: string; title: string } | null;
   department: { code: string; name: string } | null;
@@ -141,7 +143,7 @@ export function filterRows(rows: ChartRow[], f: ChartFilters, columns: ChartProc
   const q = f.search.trim().toLowerCase();
   const keys = columns.map((c) => c.key);
   return rows.filter((r) => {
-    if (q && ![rowStyleCode(r), rowStyleName(r), r.sampleCard.sampleNumber, r.sampleCard.title].some((s) => s?.toLowerCase().includes(q))) return false;
+    if (q && ![rowStyleCode(r), rowStyleName(r), r.sampleCard.sampleNumber, r.sampleCard.title, r.colorway?.name].some((s) => s?.toLowerCase().includes(q))) return false;
     if (f.department && f.department !== "all" && (r.department?.code ?? "") !== f.department) return false;
     const tasks = keys.flatMap((k) => r.cells[k] ?? []);
     if (f.process && f.process !== "all" && !tasks.length) return false;

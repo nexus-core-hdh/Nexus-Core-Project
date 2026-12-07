@@ -35,7 +35,7 @@ function buildFlow(cardId, d, prev) {
   const byKey = new Map(kept.map((l) => [l.key, l]));
   const prevTasks = new Map(((prev && prev.tasks) || []).map((t) => [t.templateLineId, t]));
   return {
-    id: "flow-" + (db().flows.length + 1), sampleCardId: cardId, version: prev ? prev.version + 1 : 1, status: "active", stage: "planned",
+    id: "flow-" + (db().flows.length + 1) + (d.colorwayId ? "-" + d.colorwayId : ""), sampleCardId: cardId, version: prev ? prev.version + 1 : 1, status: "active", stage: "planned",
     template: { id: det.template.id, code: det.template.code, name: det.template.name },
     sampleTypes: det.sampleTypes.filter((t) => d.sampleTypeIds.includes(t.id)),
     startDate: d.startDate, deliveryDate: s.deliveryDate, sampleQuantity: d.sampleQuantity, currentTaskId: null,
@@ -53,10 +53,22 @@ function resourceFor(l, c) {
   return l.resource;
 }
 const refreshStage = (f) => { const cur = f.tasks.find((t) => t.status === "started"); f.currentTaskId = cur ? cur.id : null;
+  f.progress = { completed: f.tasks.filter((t) => t.status === "completed").length, total: f.tasks.length };
   f.stage = f.tasks.every((t) => t.status === "completed") ? "completed" : f.tasks.some((t) => t.status !== "planned") ? "started" : "planned"; return f; };
 const active = () => db().flows.find((f) => f.status === "active") || null;
+// A flow action names its flow (with Colorway flows a card has several active ones).
+const flowOf = (fid) => db().flows.find((f) => f.id === fid && f.status === "active");
+// Colorway flows (db().colorwayFlows, the staged migration applied): like the server, every active flow, and the
+// card's saved Colorways (identity = swatchCardId) each with its active flow's id.
+const cardColorways = () => (db().card.colorways || []).map((c) => ({ id: c.swatchCardId, name: c.colorName || c.swatchCardId, pantoneCode: c.pantoneCode || null,
+  flowId: (db().flows.find((f) => f.status === "active" && f.colorway && f.colorway.id === c.swatchCardId) || {}).id || null }));
+const activeFlows = () => { const order = (f) => { const i = (db().card.colorways || []).findIndex((c) => f.colorway && c.swatchCardId === f.colorway.id); return f.colorway ? (i < 0 ? 1e5 : i) : 1e6; };
+  return db().flows.filter((f) => f.status === "active").sort((a, b) => order(a) - order(b)); };
 const sampleFlows = {
-  forCard: (id) => { log(["forCard", id]); return db().forCardError ? fail(db().forCardError) : out({ available: db().available !== false, message: db().available === false ? "The sampling flow isn't available yet: migration 20261201000000_sample_flow is not applied." : null, flow: active(), versions: db().flows.length }); },
+  forCard: (id) => { log(["forCard", id]); if (db().forCardError) return fail(db().forCardError);
+    if (db().available === false) return out({ available: false, message: "The sampling flow isn't available yet: migration 20261201000000_sample_flow is not applied.", flow: null, versions: 0 });
+    if (db().colorwayFlows) { const flows = activeFlows(); return out({ available: true, message: null, colorwayFlows: true, colorwayMessage: null, colorways: cardColorways(), flows, flow: flows[0] || null, versions: db().flows.length }); }
+    return out({ available: true, message: null, flow: active(), versions: db().flows.length }); },
   templates: (id, search) => { log(["templates", id, search || ""]); if (db().templatesError) return fail(db().templatesError);
     if (db().templatesSessionExpired) return new Promise((_r, rej) => setTimeout(() => rej(Object.assign(new Error("Your session has expired. Sign in again to continue."), { status: 401, sessionExpired: true })), 5));
     const dep = db().card.departmentId; if (!dep) return out({ department: null, templates: [], message: "This Sample Card has no Department. Choose its Department and save the card, then start the sampling flow." });
@@ -66,14 +78,20 @@ const sampleFlows = {
   template: (id, tid) => { log(["template", id, tid]); return out({ ...db().details[tid], workingDays: db().workingDays }); },
   create: (id, d) => { log(["create", id, d]); if (db().createError) return fail(db().createError, 50);
     const seen = db().flows.find((f) => f.requestKey === d.requestKey); if (seen) return out(seen, 50);
-    let prev = null; if (d.previousFlowId) { prev = active(); prev.status = "revised"; } else if (active()) return fail("This Sample Card already has an active sampling flow.");
-    try { const f = buildFlow(id, d, prev); f.requestKey = d.requestKey; db().flows.push(f); return out(refreshStage(f), 50); } catch (e) { return fail(e.message); } },
-  nextStep: (fid, day) => { log(["nextStep", fid, day]); const f = active(); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "completed";
+    let prev = null; let colorway = null;
+    if (db().colorwayFlows) {
+      if (d.previousFlowId) { prev = flowOf(d.previousFlowId); if (!prev) return fail("The flow being revised is no longer the active flow of this Sample Card.");
+        colorway = prev.colorway || null; if (d.colorwayId && d.colorwayId !== (colorway && colorway.id)) return fail("A revision keeps its flow's Colorway; it can't be changed."); }
+      else { const c = cardColorways().find((x) => x.id === d.colorwayId); if (!d.colorwayId) return fail("Select a Colorway."); if (!c) return fail("That Colorway is not on this Sample Card.");
+        if (c.flowId) return fail("Colorway " + c.name + " already has an active sampling flow."); colorway = { id: c.id, name: c.name }; }
+    } else if (d.previousFlowId) prev = active(); else if (active()) return fail("This Sample Card already has an active sampling flow.");
+    try { const f = buildFlow(id, d, prev); if (prev) prev.status = "revised"; f.requestKey = d.requestKey; if (db().colorwayFlows) f.colorway = colorway; db().flows.push(f); return out(refreshStage(f), 50); } catch (e) { return fail(e.message); } },
+  nextStep: (fid, day) => { log(["nextStep", fid, day]); const f = flowOf(fid); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "completed";
     const n = f.tasks.find((t) => t.status === "planned"); if (n) n.status = "started"; return out(refreshStage(f)); },
-  previousStep: (fid) => { log(["previousStep", fid]); const f = active(); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "planned";
+  previousStep: (fid) => { log(["previousStep", fid]); const f = flowOf(fid); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "planned";
     const c = f.tasks.filter((t) => t.status === "completed").pop(); if (c) c.status = "started"; return out(refreshStage(f)); },
-  cancel: (fid) => { log(["cancel", fid]); active().status = "cancelled"; return out({ id: fid, status: "cancelled" }); },
-  requestTask: (fid, tid) => { log(["requestTask", fid, tid]); const t = active().tasks.find((x) => x.id === tid); const was = !!t.plmTask; t.plmTask = t.plmTask || { id: "pt-" + tid, taskNumber: "TSK-2026-001", status: "pending" }; return out({ created: !was, plmTask: t.plmTask }); },
+  cancel: (fid) => { log(["cancel", fid]); flowOf(fid).status = "cancelled"; return out({ id: fid, status: "cancelled" }); },
+  requestTask: (fid, tid) => { log(["requestTask", fid, tid]); const t = flowOf(fid).tasks.find((x) => x.id === tid); const was = !!t.plmTask; t.plmTask = t.plmTask || { id: "pt-" + tid, taskNumber: "TSK-2026-001", status: "pending" }; return out({ created: !was, plmTask: t.plmTask }); },
 };
 const known = {
   "plmApi.sampleCards.get": () => out(db().card),
@@ -716,5 +734,127 @@ describe("Sample Card — schedule sidebar actions (real page)", { skip: browser
       await page.waitFor(`[...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.trim() === ${JSON.stringify(tab)}).getAttribute('aria-selected') === 'true'`, { label: tab });
     }
     assert.deepEqual(page.consoleErrors.filter((e) => !/Warning|act\(/.test(e)), []);
+  });
+});
+
+// ── Colorway-wise flows (staged migration 20261207000000_sample_flow_colorway applied: db.colorwayFlows) ──
+const CW = [
+  { swatchCardId: "sw-red", colorName: "Red", pantoneCode: "18-1663" },
+  { swatchCardId: "sw-navy", colorName: "Navy Blue", pantoneCode: "19-3832" },
+];
+/** A saved flow of a Colorway, as the server returns it (Items 1 → 2 → 3 of the main template). */
+const savedFlow = (id, colorway, startDate, deliveryDate, statuses = ["planned", "planned", "planned"]) => ({
+  id, sampleCardId: "card-1", version: 1, status: "active", stage: statuses.every((x) => x === "completed") ? "completed" : statuses.some((x) => x !== "planned") ? "started" : "planned",
+  colorway, template: { id: "tpl-main", code: "40000001", name: "Initial Sample" }, sampleTypes: [ST.init], startDate, deliveryDate, sampleQuantity: 1, currentTaskId: null,
+  progress: { completed: statuses.filter((x) => x === "completed").length, total: 3 }, requestKey: "rk-" + id,
+  tasks: [1, 2, 3].map((n, i) => ({ id: `${id}-t${n}`, itemNo: n, previousOrderNo: n > 1 ? String(n - 1) : null, templateLineId: `L${n}`, sampleType: ST.init, process: MAIN.lines[n - 1].process,
+    explanation: null, resource: null, mandatory: n === 1, duration: 5, plannedStart: startDate, plannedEnd: deliveryDate, status: statuses[i], plmTask: null })),
+});
+const cwDb = (extra = {}) => freshDb({ colorwayFlows: true, card: { ...freshDb().card, colorways: CW }, ...extra });
+const sidebarRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-colorway-flows] li')].map((li) => [...li.querySelectorAll('span, button')].filter((e) => !e.querySelector('span')).map((e) => e.textContent.trim()).join(" | "))`);
+
+describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  it("Start Sampling Flow asks for the Colorway first (only this card's; one with an active flow can't be chosen), then Template → Sample Types → Request Tasks; OK sends the Colorway id", async () => {
+    const page = await open(cwDb({ flows: [savedFlow("f-navy", { id: "sw-navy", name: "Navy Blue" }, "2026-12-10", "2026-12-25")] }));
+    await page.click(`document.querySelector('[data-header-start-flow]')`);
+    await page.click(btn("Yes"));
+    await page.waitFor(`!!${step("colorway")}`, { timeout: 10000, label: "colorway step" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-colorway-option]')].map((tr) => [tr.dataset.colorwayOption, tr.getAttribute('aria-disabled'), tr.textContent.trim()])`),
+      [["sw-red", "false", "Red18-1663Not started"], ["sw-navy", "true", "Navy Blue19-3832Active flow (use Revise)"]]);
+    assert.equal(await page.evaluate(`${btn("OK", step("colorway"))}.disabled`), false, "the only free Colorway (Red) is preselected");
+    await page.click(`document.querySelector('[data-colorway-option="sw-navy"]')`);
+    assert.equal(await page.evaluate(`document.querySelector('[data-colorway-option="sw-navy"] input').checked`), false, "Navy can't be picked");
+    await page.click(btn("OK", step("colorway")));
+    await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "templates" });
+    assert.match(await page.evaluate(`${step("template")}.textContent`), /Colorway Red — Templates of department 002/);
+    await page.click(`document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`);
+    await page.waitFor(`!!${step("types")}`, { label: "types" });
+    await page.click(`document.querySelector('[data-sample-type="st-1"] button[role=checkbox]')`);
+    await page.click(`document.querySelector('[data-sample-type="st-2"] button[role=checkbox]')`);
+    await page.click(btn("OK", step("types")));
+    await page.waitFor(`!!document.querySelector('[data-request-tasks]')`, { timeout: 10000, label: "tasks" });
+    assert.match(await page.evaluate(`${step("tasks")}.textContent`), /Colorway Red — 40000001 Initial Sample — Initial Sample, Lab Dips/);
+    assert.deepEqual(await writes(page), [], "nothing written before OK");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { timeout: 10000, label: "saved" });
+    const sent = (await calls(page, "create"))[0][2];
+    assert.equal(sent.colorwayId, "sw-red");
+    assert.deepEqual(sent.sampleTypeIds, ["st-1", "st-2"], "several Sample Types are one flow of the Colorway");
+    await page.waitFor(`document.querySelectorAll('[data-colorway-flows] button[data-flow-id]').length === 2`, { timeout: 10000, label: "two flows listed" });
+    assert.equal(await page.evaluate(`window.__db.flows.find((f) => f.id === "f-navy").status`), "active", "Navy untouched");
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-header-start-flow]')`), false, "every Colorway has a flow: no Start in the header");
+  });
+
+  it("the schedule panel lists each Colorway's flow (stage, Start → Delivery, progress) and the Colorways not started; choosing one shows only its tasks, and actions act on it alone", async () => {
+    const red = savedFlow("f-red", { id: "sw-red", name: "Red" }, "2026-12-01", "2026-12-16", ["completed", "started", "planned"]);
+    const navy = savedFlow("f-navy", { id: "sw-navy", name: "Navy Blue" }, "2026-12-10", "2026-12-25");
+    const page = await open(cwDb({ card: { ...freshDb().card, colorways: [...CW, { swatchCardId: "sw-black", colorName: "Black" }] }, flows: [navy, red] }));
+    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { label: "list" });
+    assert.deepEqual(await sidebarRows(page), [
+      "Red | Started | 01.12.2026 → 16.12.2026 | 1/3",
+      "Navy Blue | Planned | 10.12.2026 → 25.12.2026 | 0/3",
+      "Black | Not started | Start",
+    ]);
+    assert.match(await page.evaluate(`document.querySelector('[data-flow-header]').textContent`), /Colorway: Red/);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.closest('li') && b.dataset.status)`), ["completed", "started", "planned"]);
+    await page.click(`document.querySelector('[data-colorway-flows] button[data-flow-id="f-navy"]')`);
+    await page.waitFor(`/Colorway: Navy Blue/.test(document.querySelector('[data-flow-header]').textContent)`, { label: "navy shown" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.dataset.status)`), ["planned", "planned", "planned"]);
+    const redBefore = await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`);
+    await page.click(btn("Next Step", `document.querySelector('[data-flow-actions]')`));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "nextStep")`, { label: "stepped" });
+    assert.deepEqual((await calls(page, "nextStep")).map((c) => c[1]), ["f-navy"]);
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]')?.dataset.status === "started"`, { label: "navy started" });
+    assert.equal(await page.evaluate(`/Colorway: Navy Blue/.test(document.querySelector('[data-flow-header]').textContent)`), true, "stays on Navy after reload");
+    assert.equal(await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`), redBefore, "Red unchanged");
+    // Revise opens Navy's Request Tasks, names its Colorway, and never sends another Colorway.
+    await page.click(btn("Revise", `document.querySelector('[data-flow-actions]')`));
+    await page.waitFor(`!!document.querySelector('[data-request-tasks] tbody tr')`, { timeout: 10000, label: "revise grid" });
+    assert.match(await page.evaluate(`${step("tasks")}.textContent`), /Revise Sampling Flow \(version 2\)[\s\S]*Colorway Navy Blue/);
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { timeout: 10000, label: "revised" });
+    const sent = (await calls(page, "create"))[0][2];
+    assert.equal(sent.previousFlowId, "f-navy");
+    assert.ok(!("colorwayId" in sent), "a revision sends no Colorway (it keeps its own)");
+    assert.equal(await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`), redBefore, "Red still unchanged");
+    // Cancel asks about THIS Colorway's flow only.
+    await page.waitFor(`document.querySelectorAll('[data-colorway-flows] button[data-flow-id]').length === 2`, { timeout: 10000, label: "reloaded" });
+    await page.click(btn("Cancel Sampling Flow", `document.querySelector('[data-flow-actions]')`));
+    await page.waitFor(`!!document.querySelector('[role=alertdialog]')`, { label: "confirm cancel" });
+    assert.match(await page.evaluate(`document.querySelector('[role=alertdialog]').textContent`), /of Colorway Red[\s\S]*other Colorways' flows are not affected/);
+  });
+
+  it("a Colorway row's Start opens the wizard with that Colorway chosen; a card without Colorways explains that one must be added first and writes nothing", async () => {
+    const page = await open(cwDb({ flows: [savedFlow("f-red", { id: "sw-red", name: "Red" }, "2026-12-01", "2026-12-16")] }));
+    await page.waitFor(`!!document.querySelector('[data-start-colorway="sw-navy"]')`, { label: "navy row" });
+    await page.click(`document.querySelector('[data-start-colorway="sw-navy"]')`);
+    await page.click(btn("Yes"));
+    await page.waitFor(`!!${step("colorway")}`, { label: "colorway step" });
+    assert.equal(await page.evaluate(`document.querySelector('[data-colorway-option="sw-navy"] input').checked`), true);
+
+    const none = await open(cwDb({ card: { ...freshDb().card, colorways: [] } }));
+    assert.match(await none.evaluate(`document.querySelector('[data-sidebar-empty]').textContent`), /Add a Colorway to this Sample Card and save it/);
+    await none.click(`document.querySelector('[data-header-start-flow]')`);
+    await none.click(btn("Yes"));
+    await none.waitFor(`!!document.querySelector('[data-colorway-empty]')`, { label: "message" });
+    assert.match(await none.evaluate(`document.querySelector('[data-colorway-empty]').textContent`), /no Colorway\. Add a Colorway/);
+    assert.equal(await none.evaluate(`${btn("OK", step("colorway"))}.disabled`), true);
+    assert.deepEqual(await calls(none, "templates"), [], "no template step without a Colorway");
+    assert.deepEqual(await writes(none), []);
+  });
+
+  it("an older flow without a Colorway stays, listed as \"No Colorway\" after the Colorway flows; saving the card creates no flow and reloads the panel", async () => {
+    const old = savedFlow("f-old", null, "2026-11-20", "2026-11-30");
+    const page = await open(cwDb({ card: { ...freshDb().card, colorways: [CW[0]] }, flows: [old] }));
+    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { label: "list" });
+    assert.deepEqual(await sidebarRows(page), ["No Colorway | Planned | 20.11.2026 → 30.11.2026 | 0/3", "Red | Not started | Start"]);
+    // Saving the card (its Colorways may have changed) writes the card only and reloads the panel's Colorways.
+    // (That adding a Colorway never creates a flow is checked on the real server: colorway-flows.test.ts, test 2.)
+    await page.evaluate(`window.__calls = []`);
+    await page.click(btn("Save"));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "updateCard") && (window.__calls || []).some((c) => c[0] === "forCard")`, { timeout: 10000, label: "saved + panel reloaded" });
+    assert.deepEqual((await writes(page)).map((c) => c[0]), ["updateCard"], "no flow created");
+    assert.equal((await calls(page, "updateCard"))[0][2].colorways.length, 1, "the card's Colorways are sent as they are");
+    assert.equal(await page.evaluate(`window.__db.flows.length`), 1);
   });
 });

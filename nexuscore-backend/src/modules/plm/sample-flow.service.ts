@@ -6,6 +6,10 @@ import { PlmOperationsService } from './plm-operations.service';
 import { computeSchedule, orderSavedTasks, toDayNumber, type ScheduleTaskInput } from './sample-flow-schedule';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { assertAssignableResources, assertPlmResourceLink, readResourceLinks, writeResourceLinks, type ResourceRef } from './plm-resource-link';
+import {
+  FLOW_STARTING, SAMPLE_FLOW_COLORWAY_MISSING, activateWithColorway, activeFlowIdFor, cardColorways, isUniqueViolation,
+  readFlowColorways, sampleFlowColorwayReady, type FlowColorway,
+} from './sample-flow-colorway';
 
 // Sample Card → Start Sampling Flow (2026-12-01).
 //
@@ -22,6 +26,12 @@ import { assertAssignableResources, assertPlmResourceLink, readResourceLinks, wr
 //                         flow per Sample Card (partial unique index).
 //   Sidebar actions     — Next / Previous Step, Revise (a new version; the old one is kept as "revised"),
 //                         Request Task (a PLM Task, the existing task pipeline), Cancel Sampling Flow.
+//
+// Colorway-wise flows (2026-12-07, sample-flow-colorway.ts): every flow belongs to ONE of the card's Colorways
+// (chosen first in the wizard) and each Colorway has its own independent flow — its own Template, Sample Types,
+// Start, tasks, Delivery, steps and versions; at most one ACTIVE flow per Sample Card + Colorway. A revision
+// keeps its flow's Colorway. Flows started before that have no Colorway and are kept as they are. Needs the
+// staged migration 20261207000000_sample_flow_colorway; without it the card keeps its single flow.
 //
 // Tables: SampleFlow / SampleFlowTask — migration 20261201000000_sample_flow (applied to development 2026-12-01).
 // A database without it: the flow endpoints answer 503 with that explanation (the template picker still works).
@@ -57,6 +67,9 @@ export interface CreateFlowDto {
   tasks?: FlowTaskChoice[];
   /** Revise: the active flow this new version replaces. */
   previousFlowId?: string | null;
+  /** The Colorway (its swatchCardId on the Sample Card) this flow is for. Required for a new flow once Colorway
+   *  flows are available; a revision keeps its flow's Colorway (may be omitted, must not differ). */
+  colorwayId?: string | null;
 }
 
 /** One shape for a task's resource: a Resource Card (kind 'resource', MA_Resource RecId) or, for templates saved
@@ -104,7 +117,7 @@ export class SampleFlowService {
   private async loadCard(cardId: string, user: User) {
     const card = await this.prisma.sampleCard.findFirst({
       where: { id: cardId, branchId: { in: await this.companyBranchIds(user.companyId) } },
-      select: { id: true, sampleNumber: true, title: true, branchId: true, departmentId: true, department: { select: { id: true, code: true, name: true } } },
+      select: { id: true, sampleNumber: true, title: true, branchId: true, departmentId: true, colorways: true, department: { select: { id: true, code: true, name: true } } },
     });
     if (!card) throw new NotFoundException('Sample card not found');
     return card;
@@ -236,6 +249,23 @@ export class SampleFlowService {
     if (!Number.isInteger(quantity) || quantity < 1) throw new BadRequestException('Sample Quantity must be a whole number of 1 or more.');
     if (toDayNumber(dto.startDate) == null) throw new BadRequestException('Enter a valid Start Date.');
 
+    // The Colorway: one of THIS card's saved Colorways (a new flow), or the revised flow's own (a revision —
+    // never changed, even if the Colorway was since renamed or removed on the card).
+    const colorwayMode = await sampleFlowColorwayReady(this.prisma);
+    const askedColorway = dto.colorwayId == null || String(dto.colorwayId).trim() === '' ? null : String(dto.colorwayId).trim();
+    let colorway: FlowColorway = { id: null, name: null };
+    if (!colorwayMode) {
+      if (askedColorway) throw new ServiceUnavailableException(SAMPLE_FLOW_COLORWAY_MISSING);
+    } else if (dto.previousFlowId) {
+      colorway = (await readFlowColorways(this.prisma, [String(dto.previousFlowId)])).get(String(dto.previousFlowId)) ?? { id: null, name: null };
+      if (askedColorway && askedColorway !== colorway.id) throw new BadRequestException('A revision keeps its flow\'s Colorway; it can\'t be changed.');
+    } else {
+      if (!askedColorway) throw new BadRequestException('Select a Colorway.');
+      const found = cardColorways(card.colorways).find((c) => c.id === askedColorway);
+      if (!found) throw new BadRequestException('That Colorway is not on this Sample Card.');
+      colorway = { id: found.id, name: found.name };
+    }
+
     // Resources: the template's, unless the user assigned a Resource Card / Employee Card of this company or cleared it.
     const finalResource = (l: (typeof kept)[number]) => {
       const c = choices.get(l.key);
@@ -272,21 +302,31 @@ export class SampleFlowService {
 
     try {
       const flowId = await this.prisma.$transaction(async (tx) => {
-        // Versions number every flow of the card (a flow started after a cancelled one continues the count).
-        let version = ((await tx.sampleFlow.aggregate({ where: { sampleCardId: cardId }, _max: { version: true } }))._max.version ?? 0) + 1;
+        if (colorwayMode) await tx.$queryRaw(Prisma.sql`SELECT id FROM "SampleCard" WHERE id = ${cardId} FOR UPDATE`); // one Confirm per card at a time
+        // Versions number every flow of the card — of the card + Colorway with Colorway flows (a flow started
+        // after a cancelled one continues the count).
+        const version = (colorwayMode
+          ? ((await tx.$queryRaw<{ v: number | null }[]>(Prisma.sql`SELECT max("version")::int AS v FROM "SampleFlow" WHERE "sampleCardId" = ${cardId} AND "colorwayId" IS NOT DISTINCT FROM ${colorway.id}`))[0]?.v ?? 0)
+          : ((await tx.sampleFlow.aggregate({ where: { sampleCardId: cardId }, _max: { version: true } }))._max.version ?? 0)) + 1;
         let carried = new Map<string, { status: string; actualStart: Date | null; actualEnd: Date | null; plmTaskId: string | null }>();
         if (dto.previousFlowId) {
           const prev = await tx.sampleFlow.findFirst({ where: { id: dto.previousFlowId, sampleCardId: cardId, status: 'active' }, include: { tasks: true } });
           if (!prev) throw new ConflictException('The flow being revised is no longer the active flow of this Sample Card.');
+          if (colorwayMode) {
+            const now = (await tx.$queryRaw<{ c: string | null }[]>(Prisma.sql`SELECT "colorwayId" AS c FROM "SampleFlow" WHERE id = ${prev.id}`))[0]?.c ?? null;
+            if (now !== colorway.id) throw new ConflictException('The flow being revised changed its Colorway; refresh the Sample Card.');
+          }
           await tx.sampleFlow.update({ where: { id: prev.id }, data: { status: 'revised' } });
           carried = new Map(prev.tasks.filter((t) => t.templateLineId).map((t) => [t.templateLineId!, { status: t.status, actualStart: t.actualStart, actualEnd: t.actualEnd, plmTaskId: t.plmTaskId }]));
+        } else if (colorwayMode) {
+          if (await activeFlowIdFor(tx, cardId, colorway.id)) throw new ConflictException(`Colorway ${colorway.name} already has an active sampling flow.`);
         } else if (await tx.sampleFlow.findFirst({ where: { sampleCardId: cardId, status: 'active' }, select: { id: true } })) {
           throw new ConflictException('This Sample Card already has an active sampling flow.');
         }
         const flow = await tx.sampleFlow.create({
           data: {
             sampleCardId: cardId, templateId: tpl.template.id, templateCode: tpl.template.code, templateName: tpl.template.name,
-            sampleTypeIds: selected, version, status: 'active', startDate: dateIn(dto.startDate), deliveryDate: dateIn(schedule.deliveryDate!),
+            sampleTypeIds: selected, version, status: colorwayMode ? FLOW_STARTING : 'active', startDate: dateIn(dto.startDate), deliveryDate: dateIn(schedule.deliveryDate!),
             sampleQuantity: quantity, requestKey, previousFlowId: dto.previousFlowId ?? null, branchId: card.branchId, createdBy: user.id,
             tasks: {
               create: schedule.tasks.map((s, i) => {
@@ -308,6 +348,7 @@ export class SampleFlowService {
         });
         const links = flow.tasks.map((t) => ({ id: t.id, resourceId: finalResource(byKey.get(t.templateLineId!)!).card })).filter((x) => x.resourceId != null);
         if (links.length) await writeResourceLinks(tx, 'SampleFlowTask', links);
+        if (colorwayMode) await activateWithColorway(tx, flow.id, colorway);
         return flow.id;
       });
       return this.getFlow(flowId);
@@ -315,18 +356,41 @@ export class SampleFlowService {
       // The same Confirm sent twice at once: whichever lost the race returns the flow the winner created.
       const again = await this.prisma.sampleFlow.findUnique({ where: { requestKey }, select: { id: true } });
       if (again) return this.getFlow(again.id);
-      if (e?.code === 'P2002') throw new ConflictException('This Sample Card already has an active sampling flow.');
+      if (isUniqueViolation(e)) throw new ConflictException(colorwayMode ? `Colorway ${colorway.name ?? '(none)'} already has an active sampling flow.` : 'This Sample Card already has an active sampling flow.');
       throw e;
     }
   }
 
   // ── read ──
+  /**
+   * The card's sampling flows. `flows`: every ACTIVE flow — one per Colorway (in the card's Colorway order),
+   * then the card's older flow without a Colorway, if it has one. `colorways`: the card's saved Colorways, each
+   * with its active flow's id (null = none yet; a new flow can be started for it). `flow` (the first active
+   * flow) is kept for older screens. Without the Colorway migration: the single flow, `colorwayFlows: false`.
+   */
   async getCardFlow(cardId: string, user: User) {
-    await this.loadCard(cardId, user);
-    if (!(await this.tablesReady())) return { available: false, message: SAMPLE_FLOW_MISSING, flow: null, versions: 0 };
-    const active = await this.prisma.sampleFlow.findFirst({ where: { sampleCardId: cardId, status: 'active' }, select: { id: true } });
+    const card = await this.loadCard(cardId, user);
+    const saved = cardColorways(card.colorways);
+    if (!(await this.tablesReady())) {
+      return { available: false, message: SAMPLE_FLOW_MISSING, colorwayFlows: false, colorwayMessage: null, colorways: [], flows: [], flow: null, versions: 0 };
+    }
+    const colorwayMode = await sampleFlowColorwayReady(this.prisma);
+    const active = await this.prisma.sampleFlow.findMany({ where: { sampleCardId: cardId, status: 'active' }, orderBy: { createdAt: 'asc' }, select: { id: true } });
+    const flows = await Promise.all(active.map((a) => this.getFlow(a.id)));
+    const pos = (f: { colorway: FlowColorway | null }) => {
+      if (!f.colorway?.id) return 1e6; // the card's older flow without a Colorway: last
+      const i = saved.findIndex((c) => c.id === f.colorway!.id);
+      return i < 0 ? 1e5 : i; // a Colorway since removed from the card: after the current ones
+    };
+    flows.sort((a, b) => pos(a) - pos(b));
     const versions = await this.prisma.sampleFlow.count({ where: { sampleCardId: cardId } });
-    return { available: true, message: null, flow: active ? await this.getFlow(active.id) : null, versions };
+    const colorways = saved.map((c) => ({ ...c, flowId: flows.find((f) => f.colorway?.id === c.id)?.id ?? null }));
+    return {
+      available: true, message: null,
+      colorwayFlows: colorwayMode, colorwayMessage: colorwayMode ? null : SAMPLE_FLOW_COLORWAY_MISSING,
+      colorways: colorwayMode ? colorways : [],
+      flows, flow: flows[0] ?? null, versions,
+    };
   }
 
   async getFlow(flowId: string) {
@@ -349,6 +413,7 @@ export class SampleFlowService {
     const order = this.orderedTaskIds(f);
     const rank = new Map(order.map((k, i) => [k, i]));
     const cards = await readResourceLinks(this.prisma, 'SampleFlowTask', f.tasks.map((t) => t.id));
+    const cw = (await readFlowColorways(this.prisma, [f.id])).get(f.id);
     const tasks = [...f.tasks].sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9) || a.itemNo - b.itemNo).map((t) => ({
       id: t.id, itemNo: t.itemNo, previousOrderNo: t.previousOrderNo, previousItemNo: t.previousItemNo, templateLineId: t.templateLineId,
       sampleType: t.sampleType, process: t.process, explanation: t.explanation,
@@ -363,6 +428,9 @@ export class SampleFlowService {
     const stage = tasks.length && tasks.every((t) => t.status === 'completed') ? 'completed' : tasks.some((t) => t.status !== 'planned') ? 'started' : 'planned';
     return {
       id: f.id, sampleCardId: f.sampleCardId, version: f.version, status: f.status, stage,
+      // The flow's Colorway (null: a flow started before Colorway flows, or a database without them).
+      colorway: cw?.id ? { id: cw.id, name: cw.name ?? cw.id } : null,
+      progress: { completed: tasks.filter((t) => t.status === 'completed').length, total: tasks.length },
       template: { id: f.templateId, code: f.templateCode, name: f.templateName }, sampleTypes,
       startDate: dateOut(f.startDate), deliveryDate: dateOut(f.deliveryDate), sampleQuantity: f.sampleQuantity,
       currentTaskId: current?.id ?? null, createdAt: f.createdAt, tasks,
@@ -448,6 +516,7 @@ export class SampleFlowService {
     });
     if (!task) throw new NotFoundException('Task not found on this flow');
     if (task.plmTask) return { created: false, plmTask: task.plmTask };
+    const colorwayName = (await readFlowColorways(this.prisma, [flowId])).get(flowId)?.name ?? null;
     // The task's resource: its Resource Card when linked, else its Employee Card.
     const assignee = resourceOf((await readResourceLinks(this.prisma, 'SampleFlowTask', [taskId])).get(taskId), task.resourceEmployee ? { id: '', ...task.resourceEmployee } : null);
     // The flow task's row is locked while its PLM Task is raised, so a second click waits and then finds it.
@@ -457,7 +526,7 @@ export class SampleFlowService {
       if (fresh?.plmTask) return { created: false, plmTask: fresh.plmTask };
       const created: any = await this.ops.createTask({
         title: `${task.process?.name || task.explanation || `Item ${task.itemNo}`} — ${flow.sampleCard.sampleNumber}`,
-        description: [task.explanation, `Sampling flow v${flow.version}, Item ${task.itemNo}`].filter(Boolean).join(' — '),
+        description: [task.explanation, `Sampling flow v${flow.version}${colorwayName ? ` (Colorway ${colorwayName})` : ''}, Item ${task.itemNo}`].filter(Boolean).join(' — '),
         taskType: 'sample-flow',
         assignedTo: assignee ? `${assignee.code} - ${assignee.name}` : undefined,
         departmentId: flow.sampleCard.departmentId ?? undefined,

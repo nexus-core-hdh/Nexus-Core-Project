@@ -7,6 +7,8 @@
 //
 // Layout: identification columns frozen on the left (sticky), process headers horizontal and wrapping,
 // sticky header row, rows windowed (only the rows in view are rendered) so large schedules scroll smoothly.
+// Every column (identification and process) is resizable like Excel: drag a header's right edge, double-click
+// it to reset. Widths use the shared useGridColumns hook (session right away, the user's settings debounced).
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,6 +23,7 @@ import { useWorkspaceTabContext } from "@/components/layout/workspace/workspace-
 import { useWorkspaceStore } from "@/lib/store/workspace-store";
 import { plmApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
+import { type GridColumnDef, useGridColumns } from "@/hooks/use-grid-columns";
 import {
   type ChartData, type ChartProcess, type ChartRow, type ChartSort, type ChartTask, type StatusFilter,
   STATUS_FILTERS, STATUS_LABEL, SORTS, filterRows, localToday, parseChartDate, rowStyleCode, rowStyleName,
@@ -41,11 +44,33 @@ const LAYOUT: Record<Density, { rowH: number; procW: number; picH: number }> = {
 const OVERSCAN = 6;
 const COL_OVERSCAN = 2;
 
+/** Column widths (useGridColumns): the identification columns by key, the processes as `dyn:proc:<key>` —
+ *  "dyn:" keys are declared only once the chart has loaded, and the hook keeps their saved widths meanwhile. */
+const CHART_GRID_KEY = "plmCriticalPathChart";
+const procKey = (key: string) => `dyn:proc:${key}`;
+const MIN_ID_WIDTH = 72;
+const MIN_PROC_WIDTH = 80;
+
+/** One process column in view, with its width. */
+interface ProcCol { p: ChartProcess; w: number }
+
+/** The resize handle on a header's right edge. */
+function ResizeHandle({ colKey, label, onResizeStart, onReset }: {
+  colKey: string; label: string; onResizeStart: (key: string) => (e: React.MouseEvent) => void; onReset: (key: string) => void;
+}) {
+  return (
+    <div aria-hidden data-resize={colKey} title={`Drag to resize ${label} · double-click to reset width`}
+      className="absolute right-0 top-0 z-10 h-full w-1.5 cursor-col-resize select-none hover:bg-primary/30"
+      onMouseDown={onResizeStart(colKey)} onDoubleClick={() => onReset(colKey)} onClick={(e) => e.stopPropagation()} />
+  );
+}
+
 interface IdColumn { key: string; label: string; width: number; render: (r: ChartRow, picH: number) => React.ReactNode }
 const ID_COLUMNS: IdColumn[] = [
   { key: "code", label: "Style Code", width: 136, render: (r) => (
     <div className="min-w-0">
       <div className="truncate font-medium" title={rowStyleCode(r)}>{rowStyleCode(r)}</div>
+      {r.colorway && <div className="truncate text-[11px] font-medium text-cyan-800 dark:text-cyan-300" data-row-colorway title={`Colorway ${r.colorway.name}`}>Colorway: {r.colorway.name}</div>}
       {r.sampleTypes.length > 0 && <div className="truncate text-[11px] text-muted-foreground" title={r.sampleTypes.join(", ")}>{r.sampleTypes.join(", ")}</div>}
       {r.styleCard && <div className="truncate text-[11px] text-muted-foreground" title={`Sample Card ${r.sampleCard.sampleNumber}`}>{r.sampleCard.sampleNumber}</div>}
     </div>
@@ -93,7 +118,7 @@ function taskTooltip(row: ChartRow, process: ChartProcess, t: ChartTask, today: 
   const timing = taskTiming(t, today);
   return [
     `${process.name} — Item ${t.itemNo}${t.previousItemNo != null ? ` (after Item ${t.previousItemNo})` : ""}`,
-    `${rowStyleCode(row)} · ${row.sampleCard.sampleNumber}`,
+    `${rowStyleCode(row)} · ${row.sampleCard.sampleNumber}${row.colorway ? ` · Colorway ${row.colorway.name}` : ""}`,
     `Status: ${STATUS_LABEL[t.status] ?? t.status}${t.mandatory ? " · mandatory" : ""}`,
     `Planned: ${show(t.plannedStart)} → ${show(t.plannedEnd)} (${t.duration} d)`,
     `Actual: ${show(t.actualStart)} → ${show(t.actualEnd)}`,
@@ -146,7 +171,7 @@ const TaskChip = memo(function TaskChip({ row, process, task, today, density, se
 
 /** Columns are windowed too: only the process cells in view (± a few) are rendered, with a spacer cell either side. */
 const ChartRowView = memo(function ChartRowView({ row, idCols, frozen, offsets, cols, padL, padR, layout, density, today, selectedTaskId, onSelect }: {
-  row: ChartRow; idCols: IdColumn[]; frozen: number; offsets: number[]; cols: ChartProcess[]; padL: number; padR: number;
+  row: ChartRow; idCols: IdColumn[]; frozen: number; offsets: number[]; cols: ProcCol[]; padL: number; padR: number;
   layout: { rowH: number; procW: number; picH: number }; density: Density; today: string; selectedTaskId: string | null;
   onSelect: (flowId: string, taskId: string) => void;
 }) {
@@ -160,10 +185,10 @@ const ChartRowView = memo(function ChartRowView({ row, idCols, frozen, offsets, 
         </td>
       ))}
       {padL > 0 && <td aria-hidden className="border-b p-0" style={{ width: padL }} />}
-      {cols.map((p) => {
+      {cols.map(({ p, w }) => {
         const tasks = row.cells[p.key];
         return (
-          <td key={p.key} data-cell={p.key} className="border-b border-r p-1 align-top" style={{ width: layout.procW, minWidth: layout.procW, maxWidth: layout.procW }}>
+          <td key={p.key} data-cell={p.key} className="border-b border-r p-1 align-top" style={{ width: w, minWidth: w, maxWidth: w }}>
             {tasks?.length ? (
               <div className="flex flex-col gap-1 overflow-y-auto" style={{ maxHeight: layout.rowH - 8 }}>
                 {tasks.map((t) => <TaskChip key={t.id} row={row} process={p} task={t} today={today} density={density} selected={selectedTaskId === t.id} onSelect={onSelect} />)}
@@ -196,10 +221,11 @@ function Legend() {
 }
 
 /** The scrolling schedule. Scrolling re-renders only this component; rows AND process columns are windowed
- *  (fixed row height / column width), so a large chart mounts only what is in view. */
-const ChartGrid = memo(function ChartGrid({ rows, columns, idCols, offsets, density, today, selected, onSelect, resetToken }: {
-  rows: ChartRow[]; columns: ChartProcess[]; idCols: IdColumn[]; offsets: number[]; density: Density; today: string;
+ *  (fixed row height; each process column's own width), so a large chart mounts only what is in view. */
+const ChartGrid = memo(function ChartGrid({ rows, columns, procWidths, idCols, offsets, density, today, selected, onSelect, resetToken, onResizeStart, onResetWidth }: {
+  rows: ChartRow[]; columns: ChartProcess[]; procWidths: number[]; idCols: IdColumn[]; offsets: number[]; density: Density; today: string;
   selected: { flowId: string; taskId: string } | null; onSelect: (flowId: string, taskId: string) => void; resetToken: number;
+  onResizeStart: (key: string) => (e: React.MouseEvent) => void; onResetWidth: (key: string) => void;
 }) {
   const layout = LAYOUT[density];
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -230,32 +256,42 @@ const ChartGrid = memo(function ChartGrid({ rows, columns, idCols, offsets, dens
   const first = Math.max(0, Math.floor(Math.max(0, view.top - view.head) / layout.rowH) - OVERSCAN);
   const last = Math.min(rows.length, Math.ceil(Math.max(0, view.top + view.height - view.head) / layout.rowH) + OVERSCAN);
   const windowRows = rows.slice(first, last);
-  // Process columns in view (± COL_OVERSCAN): column i spans [frozenAll + i·w, frozenAll + (i+1)·w) in content
-  // coordinates; the visible strip is [scrollLeft + frozen width, scrollLeft + client width).
-  const colFirst = Math.max(0, Math.floor((view.left + frozenW - frozenAll) / layout.procW) - COL_OVERSCAN);
-  const colLast = Math.min(columns.length, Math.ceil((view.left + view.width - frozenAll) / layout.procW) + COL_OVERSCAN);
-  const cols = columns.slice(colFirst, Math.max(colFirst, colLast));
-  const padL = colFirst * layout.procW;
-  const padR = Math.max(0, columns.length - Math.max(colFirst, colLast)) * layout.procW;
+  // Process columns in view (± COL_OVERSCAN): column i spans [frozenAll + starts[i], frozenAll + starts[i+1]) in
+  // content coordinates; the visible strip is [scrollLeft + frozen width, scrollLeft + client width).
+  const starts = useMemo(() => procWidths.reduce<number[]>((acc, w) => { acc.push(acc[acc.length - 1] + w); return acc; }, [0]), [procWidths]);
+  const procTotal = starts[starts.length - 1];
+  const fromX = view.left + frozenW - frozenAll;
+  const toX = view.left + view.width - frozenAll;
+  let inFirst = 0;
+  while (inFirst < columns.length && starts[inFirst + 1] <= fromX) inFirst++;
+  let inEnd = inFirst;
+  while (inEnd < columns.length && starts[inEnd] < toX) inEnd++;
+  const colFirst = Math.max(0, inFirst - COL_OVERSCAN);
+  const colLast = Math.min(columns.length, Math.max(colFirst, inEnd + COL_OVERSCAN));
+  const cols: ProcCol[] = columns.slice(colFirst, colLast).map((p, i) => ({ p, w: procWidths[colFirst + i] }));
+  const padL = starts[colFirst];
+  const padR = procTotal - starts[colLast];
   const span = idCols.length + cols.length + (padL > 0 ? 1 : 0) + (padR > 0 ? 1 : 0);
   return (
     <div ref={scrollRef} onScroll={measure} className="h-full overflow-auto" data-chart-scroll tabIndex={0} aria-label="Style Card schedule">
-      <table className="border-separate border-spacing-0 text-xs" style={{ width: frozenAll + columns.length * layout.procW, tableLayout: "fixed" }}>
+      <table className="border-separate border-spacing-0 text-xs" style={{ width: frozenAll + procTotal, tableLayout: "fixed" }}>
         <thead ref={headRef} className="sticky top-0 z-30">
           <tr>
             {idCols.map((c, i) => (
               <th key={c.key} scope="col" data-col={c.key} data-frozen={i < frozen ? "1" : "0"}
-                className={cn("border-b border-r bg-muted px-2 py-2 text-left align-bottom text-[11px] font-semibold", i < frozen && "sticky z-40", i === frozen - 1 && "shadow-[2px_0_0_0_var(--border)]")}
-                style={{ width: c.width, minWidth: c.width, left: i < frozen ? offsets[i] : undefined }}>
-                {c.label}
+                className={cn("border-b border-r bg-muted px-2 py-2 text-left align-bottom text-[11px] font-semibold", i < frozen ? "sticky z-40" : "relative", i === frozen - 1 && "shadow-[2px_0_0_0_var(--border)]")}
+                style={{ width: c.width, minWidth: c.width, maxWidth: c.width, left: i < frozen ? offsets[i] : undefined }}>
+                <span className="block truncate" title={c.label}>{c.label}</span>
+                <ResizeHandle colKey={c.key} label={c.label} onResizeStart={onResizeStart} onReset={onResetWidth} />
               </th>
             ))}
             {padL > 0 && <th aria-hidden className="border-b bg-muted p-0" style={{ width: padL }} />}
-            {cols.map((p) => (
+            {cols.map(({ p, w }) => (
               <th key={p.key} scope="col" data-process={p.key} title={p.code ? `${p.code} — ${p.name}` : p.name}
-                className="border-b border-r bg-muted px-2 py-2 text-left align-bottom text-[11px] font-semibold"
-                style={{ width: layout.procW, minWidth: layout.procW }}>
+                className="relative border-b border-r bg-muted px-2 py-2 text-left align-bottom text-[11px] font-semibold"
+                style={{ width: w, minWidth: w, maxWidth: w }}>
                 <span className="line-clamp-3 break-words leading-tight">{p.name}</span>
+                <ResizeHandle colKey={procKey(p.key)} label={p.name} onResizeStart={onResizeStart} onReset={onResetWidth} />
               </th>
             ))}
             {padR > 0 && <th aria-hidden className="border-b bg-muted p-0" style={{ width: padR }} />}
@@ -326,8 +362,35 @@ export function StyleCardChart() {
   useEffect(() => { if (department !== "all" && data && !departments.some(([c]) => c === department)) setDepartment("all"); }, [departments, department, data]);
 
   // Identification columns: Customer Style / Explanation only when some row has one.
-  const idCols = useMemo(() => ID_COLUMNS.filter((c) => (c.key === "customerStyle" ? allRows.some((r) => r.customerStyle) : c.key === "explanation" ? allRows.some((r) => r.explanation) : true)), [allRows]);
+  const shownIdCols = useMemo(() => ID_COLUMNS.filter((c) => (c.key === "customerStyle" ? allRows.some((r) => r.customerStyle) : c.key === "explanation" ? allRows.some((r) => r.explanation) : true)), [allRows]);
+
+  // Column widths (drag a header's right edge; double-click resets). A process column's default follows the
+  // density (Comfortable / Compact) until the user resizes it.
+  const procDefault = LAYOUT[density].procW;
+  const gridDefs = useMemo<GridColumnDef<string>[]>(() => [
+    ...ID_COLUMNS.map((c) => ({ key: c.key, label: c.label, defaultWidth: c.width, minWidth: c.key === "picture" ? 88 : MIN_ID_WIDTH })),
+    ...processes.map((p) => ({ key: procKey(p.key), label: p.name, defaultWidth: procDefault, minWidth: MIN_PROC_WIDTH })),
+  ], [processes, procDefault]);
+  const grid = useGridColumns<string>({ storageKey: CHART_GRID_KEY, columns: gridDefs });
+  const getWidth = grid.getWidth;
+  const idCols = useMemo(() => shownIdCols.map((c) => ({ ...c, width: getWidth(c.key) })), [shownIdCols, getWidth]);
+  const procWidths = useMemo(() => columns.map((p) => getWidth(procKey(p.key))), [columns, getWidth]);
   const offsets = useMemo(() => idCols.reduce<number[]>((acc, c, i) => [...acc, i === 0 ? 0 : acc[i - 1] + idCols[i - 1].width], []), [idCols]);
+  // A changed width is kept for this session at once and saved to the user's settings shortly after (not on
+  // every pixel of a drag). The widths restored on open are not written back.
+  const widthsKey = JSON.stringify(grid.colWidths);
+  const restoredWidths = useRef<string | null>(null);
+  const saveWidthsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (grid.isLoadingPreferences) return;
+    if (restoredWidths.current === null) { restoredWidths.current = widthsKey; return; }
+    if (widthsKey === restoredWidths.current) return;
+    grid.persistWidthsSession();
+    if (saveWidthsTimer.current) clearTimeout(saveWidthsTimer.current);
+    saveWidthsTimer.current = setTimeout(() => { grid.persistWidthsPermanently().catch(() => {}); }, 800);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [widthsKey, grid.isLoadingPreferences]);
+  useEffect(() => () => { if (saveWidthsTimer.current) clearTimeout(saveWidthsTimer.current); }, []);
 
   const onSelect = useCallback((flowId: string, taskId: string) => setSelected((s) => (s?.taskId === taskId ? null : { flowId, taskId })), []);
   const selectedInfo = useMemo(() => {
@@ -436,7 +499,8 @@ export function StyleCardChart() {
             <Button size="sm" variant="outline" onClick={resetView}>Clear filters</Button>
           </div>
         ) : (
-          <ChartGrid rows={rows} columns={columns} idCols={idCols} offsets={offsets} density={density} today={today} selected={selected} onSelect={onSelect} resetToken={resetToken} />
+          <ChartGrid rows={rows} columns={columns} procWidths={procWidths} idCols={idCols} offsets={offsets} density={density} today={today} selected={selected} onSelect={onSelect} resetToken={resetToken}
+            onResizeStart={grid.startResize} onResetWidth={grid.resetWidth} />
         )}
       </div>
 
@@ -458,7 +522,7 @@ export function StyleCardChart() {
           <AlertDialogHeader>
             <AlertDialogTitle>Start this task?</AlertDialogTitle>
             <AlertDialogDescription>
-              {selectedInfo ? `Requests a PLM Task for ${selectedInfo.process.name} (Item ${selectedInfo.task.itemNo}) on ${rowStyleCode(selectedInfo.row)} / ${selectedInfo.row.sampleCard.sampleNumber} — the Sampling Flow's Request Task. The schedule's dates don't change.` : ""}
+              {selectedInfo ? `Requests a PLM Task for ${selectedInfo.process.name} (Item ${selectedInfo.task.itemNo}) on ${rowStyleCode(selectedInfo.row)} / ${selectedInfo.row.sampleCard.sampleNumber}${selectedInfo.row.colorway ? ` (Colorway ${selectedInfo.row.colorway.name})` : ""} — the Sampling Flow's Request Task. The schedule's dates don't change.` : ""}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

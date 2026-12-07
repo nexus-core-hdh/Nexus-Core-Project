@@ -54,7 +54,7 @@ import { CARD_TAB_ICONS } from "../style-cards/[id]/_components/tab-icons";
 
 import { OptionSelect } from "@/components/ui/option-select";
 import { SamplingFlowWizard } from "./_components/sampling-flow-wizard";
-import { SamplingScheduleSidebar, type SamplingScheduleState } from "./_components/sampling-schedule-sidebar";
+import { SamplingScheduleSidebar, type SamplingScheduleInfo, type SamplingScheduleState } from "./_components/sampling-schedule-sidebar";
 // Sample Card detail — the REAL SampleCard model (plmApi.sampleCards), a genuinely separate,
 // independent record type from StyleCard. Previously this screen silently edited a StyleCard
 // instead (plmApi.styleCards.*) with borrowed BOM/Measurement/Wash&Care tabs that don't exist on
@@ -160,11 +160,15 @@ export default function SampleCardDetailPage() {
   const [creatingStyle, setCreatingStyle] = useState(false);
   const [createdStyleDialog, setCreatedStyleDialog] = useState<{ id: string; styleNumber: string } | null>(null);
   // Start Sampling Flow / Revise (the wizard) and the schedule panel beside the General tab.
-  const [flowWizard, setFlowWizard] = useState<{ open: boolean; revise: any | null }>({ open: false, revise: null });
-  // The schedule panel's state (it loads the card's saved flow): the header's Start Sampling Flow follows the panel's
-  // own rule — a saved card, edit mode, the flow tables present, and no active flow yet (otherwise Revise applies).
+  // colorwayId: the Colorway preselected in the wizard (started from that Colorway's row in the panel).
+  const [flowWizard, setFlowWizard] = useState<{ open: boolean; revise: any | null; colorwayId?: string | null }>({ open: false, revise: null });
+  // The schedule panel's state (it loads the card's saved flows): the header's Start Sampling Flow follows the panel's
+  // own rule — a saved card, edit mode, the flow tables present, and a flow that can still be started (with Colorway
+  // flows: a saved Colorway without an active flow, or no Colorway yet — the wizard then says to add one; without
+  // them: no active flow yet). An active flow is changed with Revise.
   const [flowState, setFlowState] = useState<SamplingScheduleState>("loading");
-  const canStartFlow = !!recordId && !readOnly && flowState === "empty";
+  const [flowInfo, setFlowInfo] = useState<SamplingScheduleInfo>({ canStart: false, colorwayFlows: false, colorways: [] });
+  const canStartFlow = !!recordId && !readOnly && flowInfo.canStart && (flowState === "empty" || flowState === "flow");
   const [flowRefresh, setFlowRefresh] = useState(0);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -382,6 +386,7 @@ export default function SampleCardDetailPage() {
         setCard(r);
         lastSavedRef.current = { ...header };
         setCustomerLabel(r.currentAccount?.name || r.currentAccount?.code || "");
+        setFlowRefresh((n) => n + 1); // its saved Colorways may have changed: the schedule panel lists them
         toast.success("Updated");
       } else {
         const r: any = await plmApi.sampleCards.create(buildDto());
@@ -405,10 +410,10 @@ export default function SampleCardDetailPage() {
 
   // The template picker uses the Department SAVED on the card (the server reads it) — so unsaved edits must be
   // saved first, never silently ignored.
-  const startSamplingFlow = () => {
+  const startSamplingFlow = (colorwayId?: string | null) => {
     if (!recordId) return toast.error("Save the Sample Card first.");
-    if (isDirty) return toast.error("Save the Sample Card first: it has unsaved changes (the sampling flow uses its saved Department).");
-    setFlowWizard({ open: true, revise: null });
+    if (isDirty) return toast.error("Save the Sample Card first: it has unsaved changes (the sampling flow uses its saved Department and Colorways).");
+    setFlowWizard({ open: true, revise: null, colorwayId: colorwayId ?? null });
   };
 
   const titleText = recordId ? (header.title || "Sample Card") : "New Sample Card";
@@ -770,7 +775,7 @@ export default function SampleCardDetailPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {canStartFlow && (
-            <Button variant="outline" size="sm" onClick={startSamplingFlow} data-header-start-flow>
+            <Button variant="outline" size="sm" onClick={() => startSamplingFlow()} data-header-start-flow>
               <Workflow className="h-3.5 w-3.5 mr-2" />Start Sampling Flow
             </Button>
           )}
@@ -802,7 +807,7 @@ export default function SampleCardDetailPage() {
                 onStart={startSamplingFlow}
                 onRevise={(flow) => setFlowWizard({ open: true, revise: flow })}
                 onCreateStyleCard={() => setCreateStyleConfirmOpen(true)}
-                onStateChange={setFlowState}
+                onStateChange={(st, info) => { setFlowState(st); setFlowInfo(info); }}
               />
             )}
           </div>
@@ -898,11 +903,14 @@ export default function SampleCardDetailPage() {
           open={flowWizard.open}
           sampleCardId={recordId}
           revise={flowWizard.revise}
+          colorwayFlows={flowInfo.colorwayFlows}
+          colorways={flowInfo.colorways}
+          initialColorwayId={flowWizard.colorwayId ?? null}
           onClose={() => setFlowWizard({ open: false, revise: null })}
           onSaved={(flow) => {
             setFlowWizard({ open: false, revise: null });
             setFlowRefresh((n) => n + 1);
-            toast.success(`Sampling flow saved (version ${flow?.version ?? 1})`);
+            toast.success(`Sampling flow saved${flow?.colorway?.name ? ` for ${flow.colorway.name}` : ""} (version ${flow?.version ?? 1})`);
           }}
         />
       )}

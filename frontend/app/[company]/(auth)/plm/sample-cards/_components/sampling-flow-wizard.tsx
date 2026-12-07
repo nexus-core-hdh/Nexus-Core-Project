@@ -1,6 +1,7 @@
 "use client";
 
-// Sample Card → Start Sampling Flow: Confirm transaction → PLM Templates (the Sample Card's saved Department)
+// Sample Card → Start Sampling Flow: Confirm transaction → Colorway (with Colorway flows: one of the card's saved
+// Colorways that has no active flow yet — each Colorway gets its own independent flow) → PLM Templates (the Sample Card's saved Department)
 // → Sample Types → Request Tasks → OK (saves) / Cancel Sampling Flow (discards). Revise opens straight on the
 // Request Tasks of the active flow and saves a new version. The template is never changed, and nothing is
 // written before OK. Dates are recalculated live with lib/plm/sample-flow-schedule.ts — the same rules the
@@ -23,7 +24,8 @@ import { isSessionExpiredError } from "@/lib/session-expiry";
 import { cn } from "@/lib/utils";
 import { Search, AlertTriangle, Loader2 } from "lucide-react";
 
-type Step = "confirm" | "template" | "types" | "tasks";
+type Step = "confirm" | "colorway" | "template" | "types" | "tasks";
+export interface WizardColorway { id: string; name: string; pantoneCode: string | null; flowId: string | null }
 /** A task's resource: a Resource Card (MA_Resource RecId) or — on templates saved before Resource Cards — an
  *  Employee Card. The two ids are never mixed. */
 type Resource =
@@ -64,15 +66,27 @@ const CELL = "whitespace-nowrap border-b border-r px-2 py-0.5 text-[12px]";
 export interface SamplingFlowWizardProps {
   open: boolean;
   sampleCardId: string;
-  /** Revise: the active flow (opens on its Request Tasks; OK saves the next version). */
+  /** Revise: the active flow (opens on its Request Tasks; OK saves the next version — of the same Colorway). */
   revise?: any | null;
+  /** The database has Colorway flows: a new flow starts by choosing one of the card's saved Colorways. */
+  colorwayFlows?: boolean;
+  /** The card's saved Colorways, each with its active flow's id (null = none yet). */
+  colorways?: WizardColorway[];
+  /** Preselects this Colorway (started from its row in the schedule panel). */
+  initialColorwayId?: string | null;
   onClose: () => void;
   onSaved: (flow: any) => void;
 }
 
-export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSaved }: SamplingFlowWizardProps) {
+export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows = false, colorways = [], initialColorwayId = null, onClose, onSaved }: SamplingFlowWizardProps) {
   const [step, setStep] = useState<Step | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Colorway: chosen first (a new flow); a revision keeps its flow's Colorway and never sends another.
+  const [colorwayId, setColorwayId] = useState<string | null>(null);
+  const colorway = colorways.find((c) => c.id === colorwayId) ?? null;
+  const flowColorwayName = revise ? revise.colorway?.name ?? null : colorway?.name ?? null;
+  const colorwayPrefix = colorwayFlows && flowColorwayName ? `Colorway ${flowColorwayName} — ` : "";
 
   // Template picker
   const [search, setSearch] = useState("");
@@ -104,6 +118,15 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
     setError(null); setSearch(""); setDetail(null); setSelectedTypes([]); setTypesError(null);
     setStartDate(localToday()); setRows([]); setSelectedKey(null); setQuantity("1"); setSaving(false);
     savingRef.current = false; requestKey.current = newKey();
+    const pre = colorways.find((c) => c.id === initialColorwayId && !c.flowId) ?? (colorways.filter((c) => !c.flowId).length === 1 ? colorways.find((c) => !c.flowId) : null);
+    setColorwayId(pre?.id ?? null);
+  };
+  // After "Yes": the Colorway step (Colorway flows), else straight to the templates.
+  const afterConfirm = () => setStep(colorwayFlows ? "colorway" : "template");
+  const chooseColorway = () => {
+    if (!colorway || colorway.flowId) { setError("Select a Colorway without an active sampling flow."); return; }
+    setError(null);
+    setStep("template");
   };
 
   // Opening: a new flow starts with "Would you like to confirm transaction?"; Revise loads the active flow.
@@ -230,6 +253,8 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
         startDate,
         sampleQuantity: qty,
         previousFlowId: revise?.id ?? null,
+        // A new flow names its Colorway; a revision keeps its flow's own (the server refuses a different one).
+        ...(colorwayFlows && !revise ? { colorwayId } : {}),
         tasks: rows.map((r) => ({
           key: r.line.key,
           deleted: r.deleted || undefined,
@@ -268,10 +293,56 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel onClick={close}>No</AlertDialogCancel>
-            <AlertDialogAction onClick={(e) => { e.preventDefault(); setStep("template"); }}>Yes</AlertDialogAction>
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); afterConfirm(); }}>Yes</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* 1b. Colorway — the card's saved Colorways; one already having an active flow can't be chosen (Revise it). */}
+      <Dialog open={open && step === "colorway"} onOpenChange={(o) => !o && close()}>
+        <DialogContent className="max-w-lg" data-flow-step="colorway">
+          <DialogHeader>
+            <DialogTitle>Select Colorway</DialogTitle>
+            <DialogDescription>Each Colorway of this Sample Card has its own independent sampling flow.</DialogDescription>
+          </DialogHeader>
+          {!colorways.length ? (
+            <p className="rounded-md border border-dashed p-3 text-xs text-muted-foreground" data-colorway-empty>
+              This Sample Card has no Colorway. Add a Colorway on the General tab and save the card, then start its sampling flow.
+            </p>
+          ) : (
+            <div className="max-h-72 overflow-auto rounded-md border">
+              <table className="w-full border-collapse">
+                <thead><tr><th className={cn(HEAD, "w-10")} /><th className={HEAD}>Colorway</th><th className={HEAD}>Pantone</th><th className={HEAD}>Sampling Flow</th></tr></thead>
+                <tbody>
+                  {colorways.map((c) => {
+                    const taken = !!c.flowId;
+                    const on = colorwayId === c.id;
+                    return (
+                      <tr key={c.id} data-colorway-option={c.id} aria-disabled={taken} tabIndex={taken ? -1 : 0}
+                        onClick={() => { if (!taken) { setColorwayId(c.id); setError(null); } }}
+                        onKeyDown={(e) => { if (!taken && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setColorwayId(c.id); setError(null); } }}
+                        className={cn(taken ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer hover:bg-accent", on && "bg-primary/10")}>
+                        <td className={cn(CELL, "text-center")}><input type="radio" name="flow-colorway" aria-label={`Colorway ${c.name}`} checked={on} disabled={taken} onChange={() => { setColorwayId(c.id); setError(null); }} /></td>
+                        <td className={CELL}>{c.name}</td>
+                        <td className={cn(CELL, "font-mono")}>{c.pantoneCode || ""}</td>
+                        <td className={CELL}>{taken ? "Active flow (use Revise)" : "Not started"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {colorways.length > 0 && colorways.every((c) => c.flowId) && (
+            <p className="text-xs text-muted-foreground" data-colorway-all-started>Every Colorway already has an active sampling flow. Revise a flow from the schedule panel to change it.</p>
+          )}
+          <ErrorLine text={error} />
+          <DialogFooter>
+            <Button variant="outline" onClick={close}>Cancel</Button>
+            <Button onClick={chooseColorway} disabled={!colorway || !!colorway.flowId}>OK</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 2. PLM Templates of the Sample Card's Department */}
       <Dialog open={open && step === "template"} onOpenChange={(o) => !o && close()}>
@@ -279,7 +350,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
           <DialogHeader>
             <DialogTitle>PLM Templates</DialogTitle>
             <DialogDescription>
-              {picker.department ? `Templates of department ${picker.department.code} — ${picker.department.name}` : "Templates of this Sample Card's department"}
+              {colorwayPrefix}{picker.department ? `Templates of department ${picker.department.code} — ${picker.department.name}` : "Templates of this Sample Card's department"}
             </DialogDescription>
           </DialogHeader>
           <InputGroup className="h-8">
@@ -327,7 +398,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
         <DialogContent className="max-w-lg" data-flow-step="types">
           <DialogHeader>
             <DialogTitle>Options</DialogTitle>
-            <DialogDescription>Select Sample Type — {detail?.template.code || ""} {detail?.template.name}</DialogDescription>
+            <DialogDescription>{colorwayPrefix}Select Sample Type — {detail?.template.code || ""} {detail?.template.name}</DialogDescription>
           </DialogHeader>
           {!detail?.sampleTypes.length ? (
             <p className="text-xs text-muted-foreground" data-types-empty>
@@ -369,7 +440,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, onClose, onSave
           <DialogHeader>
             <DialogTitle>{revise ? `Revise Sampling Flow (version ${(revise.version ?? 1) + 1})` : "Request Tasks"}</DialogTitle>
             <DialogDescription>
-              {detail ? `${detail.template.code || ""} ${detail.template.name} — ${detail.sampleTypes.filter((t) => selectedTypes.includes(t.id)).map((t) => t.name).join(", ")}` : "Loading…"}
+              {detail ? `${colorwayPrefix}${detail.template.code || ""} ${detail.template.name} — ${detail.sampleTypes.filter((t) => selectedTypes.includes(t.id)).map((t) => t.name).join(", ")}` : "Loading…"}
             </DialogDescription>
           </DialogHeader>
           {loadingTemplate ? (

@@ -56,8 +56,8 @@ function oracle(lines: OLine[], start: string) {
 
 let keyN = 0;
 const confirm = (cardId: string, templateId: string, sampleTypeIds: string[], extra: any = {}) =>
-  ctrl.createFlow(cardId, { requestKey: `gen-${RUN}-${++keyN}`, templateId, sampleTypeIds, startDate: START, sampleQuantity: 1, ...extra }, A) as Promise<any>;
-const card = async () => (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: T.x, title: 'Gen', departmentId: dept, branchId: A.branchId, createdBy: A.id } })).id;
+  ctrl.createFlow(cardId, { requestKey: `gen-${RUN}-${++keyN}`, templateId, sampleTypeIds, startDate: START, sampleQuantity: 1, colorwayId: 'CW-1', ...extra }, A) as Promise<any>;
+const card = async () => (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: T.x, title: 'Gen', colorways: [{ swatchCardId: 'CW-1', colorName: 'Red' }], departmentId: dept, branchId: A.branchId, createdBy: A.id } })).id;
 let procN = 0;
 const proc = async () => (await prisma.processCard.create({ data: { code: uniq('P'), name: `Process ${++procN}` } })).id;
 /** Creates a template through the real service (header + Detail rows, Item No = row position). */
@@ -128,7 +128,7 @@ describe('Sampling Flow — generated templates', () => {
     const again: any = await ctrl.getCardFlow(c, A);
     assert.deepEqual(byItem(again.flow), o.dates);
     const before = await prisma.sampleFlowTask.count();
-    const replay = await ctrl.createFlow(c, { requestKey: `gen-${RUN}-${keyN}`, templateId: tplB, sampleTypeIds: [T.x], startDate: START, sampleQuantity: 1 }, A) as any;
+    const replay = await ctrl.createFlow(c, { requestKey: `gen-${RUN}-${keyN}`, templateId: tplB, sampleTypeIds: [T.x], startDate: START, sampleQuantity: 1, colorwayId: 'CW-1' }, A) as any;
     assert.equal(replay.id, f.id);
     assert.equal(await prisma.sampleFlowTask.count(), before);
   });

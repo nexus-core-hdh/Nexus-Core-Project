@@ -235,12 +235,12 @@ describe('Resource Cards in PLM Templates and the Sampling Flow', () => {
     const r1 = await create({ explanation: 'Knitter' });
     const r2 = await create({ resourceType: 3, employeeId: null, explanation: 'Machine 7' });
     const t = await template([{ resourceId: r1.id }, { resourceId: r1.id, previousOrderNo: '1' }, { resourceId: null, previousOrderNo: '2' }]);
-    const card = (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: st, title: 'Res card', departmentId: dept, branchId: plmUser.branchId, createdBy: plmUser.id } })).id;
+    const card = (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: st, title: 'Res card', colorways: [{ swatchCardId: 'CW-1', colorName: 'Red' }], departmentId: dept, branchId: plmUser.branchId, createdBy: plmUser.id } })).id;
     const det: any = await as(A, () => flowCtrl.templateForFlow(card, t.id, plmUser));
     assert.deepEqual(det.lines[0].resource, { kind: 'resource', id: r1.id, code: r1.code, name: 'Knitter', resourceType: 1, inUse: true });
     const keys = det.lines.map((l: any) => l.key);
     const flow: any = await as(A, () => flowCtrl.createFlow(card, {
-      requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1,
+      requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1',
       tasks: [{ key: keys[1], resourceId: r2.id }, { key: keys[0], resourceId: null }],
     }, plmUser));
     const by = Object.fromEntries(flow.tasks.map((x: any) => [x.itemNo, x]));
@@ -254,7 +254,7 @@ describe('Resource Cards in PLM Templates and the Sampling Flow', () => {
     // Revise keeps a resource that is meanwhile out of use (it was already assigned).
     await as(A, () => rc.update(r2.id, { inUse: false }, '1'));
     const v2: any = await as(A, () => flowCtrl.createFlow(card, {
-      requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1, previousFlowId: flow.id,
+      requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1', previousFlowId: flow.id,
       tasks: [{ key: keys[1], resourceId: r2.id }, { key: keys[0], resourceId: null }],
     }, plmUser));
     assert.equal(v2.tasks.find((x: any) => x.itemNo === 2).resource.id, r2.id);
@@ -263,10 +263,10 @@ describe('Resource Cards in PLM Templates and the Sampling Flow', () => {
   test('an Employee-Card resource saved on older templates still comes through as an Employee (ids never mixed)', async () => {
     const ec = await prisma.employeeCard.create({ data: { employeeNumber: uniq('EC'), name: 'Legacy emp', departmentId: dept, branchId: plmUser.branchId } });
     const t = await template([{ resourceEmployeeId: ec.id, resourceId: null }]);
-    const card = (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: st, title: 'Emp card', departmentId: dept, branchId: plmUser.branchId, createdBy: plmUser.id } })).id;
+    const card = (await prisma.sampleCard.create({ data: { sampleNumber: uniq('SC'), sampleTypeId: st, title: 'Emp card', colorways: [{ swatchCardId: 'CW-1', colorName: 'Red' }], departmentId: dept, branchId: plmUser.branchId, createdBy: plmUser.id } })).id;
     const det: any = await as(A, () => flowCtrl.templateForFlow(card, t.id, plmUser));
     assert.deepEqual(det.lines[0].resource, { kind: 'employee', id: ec.id, code: ec.employeeNumber, name: 'Legacy emp' });
-    const flow: any = await as(A, () => flowCtrl.createFlow(card, { requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1 }, plmUser));
+    const flow: any = await as(A, () => flowCtrl.createFlow(card, { requestKey: uniq('rk'), templateId: t.id, sampleTypeIds: [st], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1' }, plmUser));
     assert.deepEqual([flow.tasks[0].resource.kind, flow.tasks[0].resource.id], ['employee', ec.id]);
   });
 });
