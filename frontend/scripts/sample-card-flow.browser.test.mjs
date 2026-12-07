@@ -756,6 +756,8 @@ const sidebarRows = (page) => page.evaluate(`[...document.querySelectorAll('[dat
 describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
   it("Start Sampling Flow asks for the Colorway first (only this card's; one with an active flow can't be chosen), then Template → Sample Types → Request Tasks; OK sends the Colorway id", async () => {
     const page = await open(cwDb({ flows: [savedFlow("f-navy", { id: "sw-navy", name: "Navy Blue" }, "2026-12-10", "2026-12-25")] }));
+    // The header button appears once the schedule panel has loaded (it shows only while a Colorway is free).
+    await page.waitFor(`!!document.querySelector('[data-header-start-flow]')`, { timeout: 10000, label: "header Start Sampling Flow" });
     await page.click(`document.querySelector('[data-header-start-flow]')`);
     await page.click(btn("Yes"));
     await page.waitFor(`!!${step("colorway")}`, { timeout: 10000, label: "colorway step" });
@@ -768,7 +770,7 @@ describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: bro
     await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "templates" });
     assert.match(await page.evaluate(`${step("template")}.textContent`), /Colorway Red — Templates of department 002/);
     await page.click(`document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`);
-    await page.waitFor(`!!${step("types")}`, { label: "types" });
+    await page.waitFor(`!!${step("types")}`, { timeout: 10000, label: "types" });
     await page.click(`document.querySelector('[data-sample-type="st-1"] button[role=checkbox]')`);
     await page.click(`document.querySelector('[data-sample-type="st-2"] button[role=checkbox]')`);
     await page.click(btn("OK", step("types")));
@@ -789,7 +791,7 @@ describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: bro
     const red = savedFlow("f-red", { id: "sw-red", name: "Red" }, "2026-12-01", "2026-12-16", ["completed", "started", "planned"]);
     const navy = savedFlow("f-navy", { id: "sw-navy", name: "Navy Blue" }, "2026-12-10", "2026-12-25");
     const page = await open(cwDb({ card: { ...freshDb().card, colorways: [...CW, { swatchCardId: "sw-black", colorName: "Black" }] }, flows: [navy, red] }));
-    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { label: "list" });
+    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { timeout: 10000, label: "list" });
     assert.deepEqual(await sidebarRows(page), [
       "Red | Started | 01.12.2026 → 16.12.2026 | 1/3",
       "Navy Blue | Planned | 10.12.2026 → 25.12.2026 | 0/3",
@@ -798,13 +800,13 @@ describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: bro
     assert.match(await page.evaluate(`document.querySelector('[data-flow-header]').textContent`), /Colorway: Red/);
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.closest('li') && b.dataset.status)`), ["completed", "started", "planned"]);
     await page.click(`document.querySelector('[data-colorway-flows] button[data-flow-id="f-navy"]')`);
-    await page.waitFor(`/Colorway: Navy Blue/.test(document.querySelector('[data-flow-header]').textContent)`, { label: "navy shown" });
+    await page.waitFor(`/Colorway: Navy Blue/.test(document.querySelector('[data-flow-header]').textContent)`, { timeout: 10000, label: "navy shown" });
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.dataset.status)`), ["planned", "planned", "planned"]);
     const redBefore = await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`);
     await page.click(btn("Next Step", `document.querySelector('[data-flow-actions]')`));
-    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "nextStep")`, { label: "stepped" });
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "nextStep")`, { timeout: 10000, label: "stepped" });
     assert.deepEqual((await calls(page, "nextStep")).map((c) => c[1]), ["f-navy"]);
-    await page.waitFor(`document.querySelector('[data-flow-task="1"]')?.dataset.status === "started"`, { label: "navy started" });
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]')?.dataset.status === "started"`, { timeout: 10000, label: "navy started" });
     assert.equal(await page.evaluate(`/Colorway: Navy Blue/.test(document.querySelector('[data-flow-header]').textContent)`), true, "stays on Navy after reload");
     assert.equal(await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`), redBefore, "Red unchanged");
     // Revise opens Navy's Request Tasks, names its Colorway, and never sends another Colorway.
@@ -818,25 +820,29 @@ describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: bro
     assert.ok(!("colorwayId" in sent), "a revision sends no Colorway (it keeps its own)");
     assert.equal(await page.evaluate(`JSON.stringify(window.__db.flows.find((f) => f.id === "f-red"))`), redBefore, "Red still unchanged");
     // Cancel asks about THIS Colorway's flow only.
-    await page.waitFor(`document.querySelectorAll('[data-colorway-flows] button[data-flow-id]').length === 2`, { timeout: 10000, label: "reloaded" });
+    // Wait for the reload itself (the list had two rows before it too): Navy's row is now its version 2, the
+    // panel is back on the first Colorway, and the wizard has closed.
+    await page.waitFor(`(() => { const ids = [...document.querySelectorAll('[data-colorway-flows] button[data-flow-id]')].map((b) => b.dataset.flowId);
+      return ids.length === 2 && !ids.includes("f-navy") && /Colorway: Red/.test(document.querySelector('[data-flow-header]')?.textContent || "") && !document.querySelector('[role=dialog]'); })()`, { timeout: 10000, label: "reloaded" });
     await page.click(btn("Cancel Sampling Flow", `document.querySelector('[data-flow-actions]')`));
-    await page.waitFor(`!!document.querySelector('[role=alertdialog]')`, { label: "confirm cancel" });
+    await page.waitFor(`!!document.querySelector('[role=alertdialog]')`, { timeout: 10000, label: "confirm cancel" });
     assert.match(await page.evaluate(`document.querySelector('[role=alertdialog]').textContent`), /of Colorway Red[\s\S]*other Colorways' flows are not affected/);
   });
 
   it("a Colorway row's Start opens the wizard with that Colorway chosen; a card without Colorways explains that one must be added first and writes nothing", async () => {
     const page = await open(cwDb({ flows: [savedFlow("f-red", { id: "sw-red", name: "Red" }, "2026-12-01", "2026-12-16")] }));
-    await page.waitFor(`!!document.querySelector('[data-start-colorway="sw-navy"]')`, { label: "navy row" });
+    await page.waitFor(`!!document.querySelector('[data-start-colorway="sw-navy"]')`, { timeout: 10000, label: "navy row" });
     await page.click(`document.querySelector('[data-start-colorway="sw-navy"]')`);
     await page.click(btn("Yes"));
-    await page.waitFor(`!!${step("colorway")}`, { label: "colorway step" });
+    await page.waitFor(`!!${step("colorway")}`, { timeout: 10000, label: "colorway step" });
     assert.equal(await page.evaluate(`document.querySelector('[data-colorway-option="sw-navy"] input').checked`), true);
 
     const none = await open(cwDb({ card: { ...freshDb().card, colorways: [] } }));
     assert.match(await none.evaluate(`document.querySelector('[data-sidebar-empty]').textContent`), /Add a Colorway to this Sample Card and save it/);
+    await none.waitFor(`!!document.querySelector('[data-header-start-flow]')`, { timeout: 10000, label: "header Start Sampling Flow" });
     await none.click(`document.querySelector('[data-header-start-flow]')`);
     await none.click(btn("Yes"));
-    await none.waitFor(`!!document.querySelector('[data-colorway-empty]')`, { label: "message" });
+    await none.waitFor(`!!document.querySelector('[data-colorway-empty]')`, { timeout: 10000, label: "message" });
     assert.match(await none.evaluate(`document.querySelector('[data-colorway-empty]').textContent`), /no Colorway\. Add a Colorway/);
     assert.equal(await none.evaluate(`${btn("OK", step("colorway"))}.disabled`), true);
     assert.deepEqual(await calls(none, "templates"), [], "no template step without a Colorway");
@@ -846,7 +852,7 @@ describe("Sample Card — Colorway-wise sampling flows (real page)", { skip: bro
   it("an older flow without a Colorway stays, listed as \"No Colorway\" after the Colorway flows; saving the card creates no flow and reloads the panel", async () => {
     const old = savedFlow("f-old", null, "2026-11-20", "2026-11-30");
     const page = await open(cwDb({ card: { ...freshDb().card, colorways: [CW[0]] }, flows: [old] }));
-    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { label: "list" });
+    await page.waitFor(`!!document.querySelector('[data-colorway-flows]')`, { timeout: 10000, label: "list" });
     assert.deepEqual(await sidebarRows(page), ["No Colorway | Planned | 20.11.2026 → 30.11.2026 | 0/3", "Red | Not started | Start"]);
     // Saving the card (its Colorways may have changed) writes the card only and reloads the panel's Colorways.
     // (That adding a Colorway never creates a flow is checked on the real server: colorway-flows.test.ts, test 2.)
