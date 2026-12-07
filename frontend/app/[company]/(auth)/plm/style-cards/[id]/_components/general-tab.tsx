@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CustomerAccountField } from "@/components/plm/customer-account-field";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,7 +10,6 @@ import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { Save, ImageOff, X, Plus, Ruler } from "lucide-react";
 import { plmApi } from "@/lib/nexuscore-api";
-import { customerApi } from "@/lib/api";
 import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomplete-field";
 import { FormGrid } from "@/components/forms/form-grid";
 import { FormTextField as FieldText, FormSelectField } from "@/components/forms/form-field";
@@ -58,7 +58,8 @@ function generalFormOf(card: any) {
     season: card.season || "",
     gender: card.gender || "",
     category: card.category || "",
-    customerId: card.customerId || "",
+    // Customer = a Current Account (plm-customer-account.ts on the server): its FI_Account id, as text in the form.
+    currentAccountId: card.currentAccount?.id != null ? String(card.currentAccount.id) : "",
     customerStyleNo: card.customerStyleNo || "",
     contactPerson: card.contactPerson || "",
     accessCode: card.accessCode || "",
@@ -78,10 +79,9 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
   const [saving, setSaving] = useState(false);
   const [departments, setDepartments] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
-  // Customer — the resolved Name for the currently stored customerId, sourced from the already-
-  // included `card.customer` relation (getStyleCard's own include), same "id stored, Name shown"
-  // convention as Designer/Representative below. Updated locally on selection so the field
-  // reflects a new pick immediately, without waiting for a reload.
+  // Customer — the Name of the stored Current Account (currentAccountId), from `card.currentAccount`
+  // (getStyleCard returns it), same "id stored, Name shown" convention as Designer/Representative below.
+  // Updated locally on selection so the field reflects a new pick immediately, without waiting for a reload.
   const [customerLabel, setCustomerLabel] = useState("");
   const [sizeInput, setSizeInput] = useState("");
   const [colorwayPick, setColorwayPick] = useState<{ id: string; colorName: string; pantoneCode?: string; color?: string } | null>(null);
@@ -108,7 +108,7 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
   // part of the draft (the Attachments tab owns them), so a restored draft never brings back an old list.
   const generalScope = useMemo(() => styleCardDraftScope(styleCardId, "general"), [styleCardId]);
   const generalServer = useMemo(
-    () => (generalScope ? { key: draftKey(generalScope), value: { form: generalFormOf(card), customerLabel: card.customer?.name || "" } } : null),
+    () => (generalScope ? { key: draftKey(generalScope), value: { form: generalFormOf(card), customerLabel: card.currentAccount?.name || card.currentAccount?.code || "" } } : null),
     [generalScope, card],
   );
   const generalValue = useMemo(() => {
@@ -164,7 +164,7 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
       await plmApi.styleCards.update(styleCardId, {
         ...form,
         departmentId: form.departmentId || null,
-        customerId: form.customerId || null,
+        currentAccountId: form.currentAccountId ? Number(form.currentAccountId) : null,
         designerId: form.designerId || null,
         representativeId: form.representativeId || null,
       });
@@ -214,24 +214,10 @@ export function GeneralTab({ styleCardId, card, onReloadCard }: { styleCardId: s
         </Section>
 
         <Section title="Customer Info">
-          {/* Customer — was a plain <Select> populated from one unfiltered full-table fetch,
-              the only lookup on this tab not using the shared searchable-lookup pattern every
-              other field here (Brand/Season/Gender/Designer/Representative/Colourway) already
-              uses. Reuses customerApi.getCustomers (the existing Finance Customer CRUD's own
-              search-capable list — no new Customer API) and the existing CRM Customer list
-              screen for F2/the search icon, instead of the generic Master Lookup screen. */}
-          <MasterAutocompleteField
-            label="Customer"
-            masterKey="customer"
-            displayValue={customerLabel}
-            fetchOptions={(t) =>
-              customerApi.getCustomers({ search: t }).then((r: any) =>
-                (Array.isArray(r) ? r : r?.data || []).map((c: any) => ({ id: c.id, name: c.name }))
-              )
-            }
-            lookupPath="/crm/customers"
-            onSelect={(o) => { set({ customerId: String(o.id) }); setCustomerLabel(o.name); }}
-            onClear={() => { set({ customerId: "" }); setCustomerLabel(""); }}
+          {/* Customer = a Current Account (components/plm/customer-account-field.tsx — the same field as the Sample Card's). */}
+          <CustomerAccountField
+            account={form.currentAccountId ? { id: Number(form.currentAccountId), code: null, name: customerLabel } : null}
+            onChange={(a) => { set({ currentAccountId: a ? String(a.id) : "" }); setCustomerLabel(a ? a.name || a.code || "" : ""); }}
           />
           <FieldText label="Customer Style No" value={form.customerStyleNo} onChange={(v) => set({ customerStyleNo: v })} />
           <MasterAutocompleteField label="Contact Person" masterKey="contact-person" displayValue={form.contactPerson || ""}

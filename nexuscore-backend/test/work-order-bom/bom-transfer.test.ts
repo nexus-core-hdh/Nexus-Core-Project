@@ -1,7 +1,7 @@
 // Work Order BOM — "Transfer from Style Card" must not persist until the Work Order is saved.
 // Runs against the throwaway test database (`npm run test:bom-transfer`, shared with the Packing
 // List suite's harness). Every test seeds its own Style Card + Work Order; nothing is deleted.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, describe, test } from 'node:test';
@@ -37,7 +37,7 @@ const item = (code: string) => one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId"
 async function world() {
   const fabricId = await item(uniq('FAB'));
   const trimId = await item(uniq('TRM'));
-  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'Transfer test', branchId: 'b1', createdBy: 'u1' } });
+  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'Transfer test', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1' } });
   const base = { styleCardId: style.id, unitId: null, colorCardId: null };
   await prisma.styleBomLine.createMany({
     data: [

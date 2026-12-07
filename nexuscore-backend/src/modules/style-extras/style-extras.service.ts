@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { LegacyMasterLookupService } from '../legacy-erp/legacy-master-lookup.service';
 import { resolveLineUnitId, assertValidItemUnit } from '../legacy-erp/unit-conversion.util';
 import { assertAllNonNegative } from '../legacy-erp/numeric-guards.util';
+import { assertBomRefsInCompany, assertCardInCompany, type CardModel, type ScopeUser } from '../plm/plm-card-scope';
 
 const BOM_LINE_FIELDS = [
   'lineType', 'fabricInventoryId', 'fabricCode', 'fabricName', 'unitId', 'explanation', 'placement', 'process', 'variant',
@@ -82,6 +83,9 @@ export class StyleExtrasService {
     private readonly masterLookupSvc: LegacyMasterLookupService,
   ) {}
 
+  /** 404 unless the card is the user's company's (plm-card-scope.ts) — the controller calls it on every route. */
+  assertCardInCompany(model: CardModel, id: string, user: ScopeUser) { return assertCardInCompany(this.prisma, model, id, user); }
+
   private async findStyleCardOrThrow(styleCardId: string) {
     const style = await this.prisma.styleCard.findUnique({ where: { id: styleCardId } });
     if (!style) throw new NotFoundException('Style card not found');
@@ -104,7 +108,8 @@ export class StyleExtrasService {
     });
   }
 
-  async upsertBomLines(styleCardId: string, lines: any[]) {
+  /** `user` (always passed by the controller): colours / Fabric-Trim Cards must be its company's (plm-card-scope.ts). */
+  async upsertBomLines(styleCardId: string, lines: any[], user?: ScopeUser) {
     await this.findStyleCardOrThrow(styleCardId);
     // Fabric/Trim Card = IM_Item (fabricInventoryId is that Item's RecId — see bom-tab.tsx's
     // own comment) so the exact same Item -> Unit resolution/validation Purchase Order and
@@ -122,7 +127,9 @@ export class StyleExtrasService {
       await assertValidItemUnit(this.prisma, line.fabricInventoryId, line.unitId);
       return line;
     }));
-    const existingIds = new Set((await this.prisma.styleBomLine.findMany({ where: { styleCardId }, select: { id: true } })).map((r) => r.id));
+    const existing = await this.prisma.styleBomLine.findMany({ where: { styleCardId }, select: { id: true, colorCardId: true, fabricInventoryId: true } });
+    if (user) await assertBomRefsInCompany(this.prisma, picked, user, existing);
+    const existingIds = new Set(existing.map((r) => r.id));
     const kept = keepRowIds(lines || [], picked, existingIds);
     await this.prisma.$transaction([
       this.prisma.styleBomLine.deleteMany({ where: { styleCardId } }),
@@ -141,7 +148,7 @@ export class StyleExtrasService {
     });
   }
 
-  async upsertSampleBomLines(sampleCardId: string, lines: any[]) {
+  async upsertSampleBomLines(sampleCardId: string, lines: any[], user?: ScopeUser) {
     await this.findSampleCardOrThrow(sampleCardId);
     // Validate first, then replace in one transaction — same as upsertBomLines above.
     const picked = await Promise.all((lines || []).map(async (l) => {
@@ -150,7 +157,9 @@ export class StyleExtrasService {
       await assertValidItemUnit(this.prisma, line.fabricInventoryId, line.unitId);
       return line;
     }));
-    const existingIds = new Set((await this.prisma.sampleBomLine.findMany({ where: { sampleCardId }, select: { id: true } })).map((r) => r.id));
+    const existing = await this.prisma.sampleBomLine.findMany({ where: { sampleCardId }, select: { id: true, colorCardId: true, fabricInventoryId: true } });
+    if (user) await assertBomRefsInCompany(this.prisma, picked, user, existing);
+    const existingIds = new Set(existing.map((r) => r.id));
     const kept = keepRowIds(lines || [], picked, existingIds);
     await this.prisma.$transaction([
       this.prisma.sampleBomLine.deleteMany({ where: { sampleCardId } }),

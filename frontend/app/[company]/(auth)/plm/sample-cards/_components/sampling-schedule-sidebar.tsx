@@ -26,9 +26,14 @@ export interface SamplingScheduleSidebarProps {
   onRevise: (flow: any) => void;
   onCreateStyleCard: () => void;
   readOnly?: boolean;
+  /** Told the panel's state after every load, so the page header can offer Start Sampling Flow under the same rule
+   *  as the panel's own button: shown only when the card has no active flow ("empty"). */
+  onStateChange?: (state: SamplingScheduleState) => void;
 }
 
-export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onRevise, onCreateStyleCard, readOnly }: SamplingScheduleSidebarProps) {
+export type SamplingScheduleState = "loading" | "error" | "unavailable" | "empty" | "flow";
+
+export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onRevise, onCreateStyleCard, readOnly, onStateChange }: SamplingScheduleSidebarProps) {
   const [state, setState] = useState<{ status: "loading" | "ready" | "error"; data: any; error?: string }>({ status: "loading", data: null });
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -69,11 +74,14 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
     }
   };
 
+  const panelState: SamplingScheduleState = state.status === "ready" ? (state.data?.available === false ? "unavailable" : flow ? "flow" : "empty") : state.status;
+  useEffect(() => { onStateChange?.(panelState); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [panelState]);
+
   const types = (flow?.sampleTypes || []).map((t: any) => t.name).join(", ");
   const stageLabel = flow ? (flow.stage === "completed" ? "Completed" : flow.stage === "started" ? "Started" : "Planned") : "";
 
   return (
-    <aside className="flex flex-col gap-2 xl:w-72 xl:shrink-0" data-sampling-sidebar data-sidebar-state={state.status === "ready" ? (state.data?.available === false ? "unavailable" : flow ? "flow" : "empty") : state.status}>
+    <aside className="flex flex-col gap-2 xl:w-72 xl:shrink-0" data-sampling-sidebar data-sidebar-state={panelState}>
       {state.status === "loading" && !state.data ? (
         <div className="flex items-center gap-2 rounded-lg border p-3 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />Loading the sampling schedule…</div>
       ) : state.status === "error" ? (

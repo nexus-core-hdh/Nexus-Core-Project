@@ -46,3 +46,20 @@ export function useTestDatabase() {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   require('../../src/modules/legacy-erp/legacy-company-scope').setNonHttpLegacyCompanyDefault({ companyId: 'test-default', legacyCompanyId: 1, workplaceId: 1 });
 }
+
+/**
+ * A branch of the company mapped to legacy company 1 (the default legacy company above), on the TEST database
+ * only — for fixtures whose Style Cards are linked from legacy company 1's Work Orders. Style Cards belong to the
+ * company of their branch, and a Work Order only reads its own company's Style Card (plm-card-scope.ts), so such a
+ * card must be on this company's branch. Creates the company mapping / branch once if the test database has none.
+ */
+export async function legacyCompanyOneBranchId(prisma: { $queryRaw: any; company: any; branch: any }): Promise<string> {
+  const [{ db }] = await prisma.$queryRaw`SELECT current_database() AS db`;
+  assertSafeTestDatabase(db);
+  const company = (await prisma.company.findFirst({ where: { legacyCompanyId: 1 }, select: { id: true } }))
+    ?? (await prisma.company.create({ data: { name: 'Legacy company 1 (tests)', legacyCompanyId: 1 }, select: { id: true } }));
+  const name = 'Legacy company 1 test branch';
+  const branch = (await prisma.branch.findFirst({ where: { companyId: company.id, name }, select: { id: true } }))
+    ?? (await prisma.branch.create({ data: { companyId: company.id, name }, select: { id: true } }));
+  return branch.id;
+}

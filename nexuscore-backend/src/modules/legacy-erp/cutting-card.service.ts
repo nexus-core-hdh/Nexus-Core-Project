@@ -6,6 +6,7 @@ import { LegacyMasterLookupService } from './legacy-master-lookup.service';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges, enrichDisplayRefs, FkResolver } from '../audit/audit.service';
 import { FabricYarnRequirementsService } from './fabric-yarn-requirements.service';
 import { assertNonNegative, assertAllNonNegative } from './numeric-guards.util';
+import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 
 // Matches work-order.service.ts's/fabric-yarn-requirements.service.ts's own COLOR_SIZE_SEP exactly
 // — the existing client-side convention that already encodes Manufacturing Quantities' Color+Size
@@ -149,7 +150,7 @@ export class CuttingCardService {
     }
     if (sizesSeen.size) return Array.from(sizesSeen);
     const wo: any = await this.workOrderSvc.get(workOrderId).catch(() => null);
-    const styleCardId = wo?.styleCardId;
+    const styleCardId = await ownStyleCardIdForRequest(this.prisma, wo?.styleCardId); // never another company's card
     if (!styleCardId) return [];
     const style = await this.prisma.styleCard.findUnique({ where: { id: styleCardId }, select: { sizes: true } }).catch(() => null);
     const sizes = Array.isArray(style?.sizes) ? (style!.sizes as any[]) : [];

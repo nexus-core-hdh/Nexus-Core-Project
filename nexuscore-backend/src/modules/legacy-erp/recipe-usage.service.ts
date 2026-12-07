@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { sanitizeRawRow } from './raw-row.util';
 import { currentLegacyCompany } from './legacy-company-scope';
+import { cardOfLegacyCompanySql } from '../plm/plm-card-scope';
 
 // Recipe Usage ("Where Used") — ONE generic resolver shared by Fabric Cards, Yarn Cards, Trim
 // Cards and Inventory Cards (fabric-card.service.ts / yarn-card.service.ts /
@@ -79,8 +80,10 @@ export class RecipeUsageService {
   // `cid`: the caller's legacy company — the Fabric / Order branches only reach that company's own
   // items and Work Orders (company isolation); Style / Sample stay scoped by branch as before.
   private rawUsageCte(inventoryId: number, branchId: string | undefined, cid: number): Prisma.Sql {
-    const branchFilterStyle = branchId ? Prisma.sql`AND sc."branchId" = ${branchId}` : Prisma.sql``;
-    const branchFilterSample = branchId ? Prisma.sql`AND sam."branchId" = ${branchId}` : Prisma.sql``;
+    // Style / Sample Cards: only the caller's company's (cid → its NexusCore company), never another company's
+    // card that happens to use this item; the user's branch narrows it further as before.
+    const branchFilterStyle = Prisma.sql`AND ${cardOfLegacyCompanySql('sc', cid)} ${branchId ? Prisma.sql`AND sc."branchId" = ${branchId}` : Prisma.empty}`;
+    const branchFilterSample = Prisma.sql`AND ${cardOfLegacyCompanySql('sam', cid)} ${branchId ? Prisma.sql`AND sam."branchId" = ${branchId}` : Prisma.empty}`;
     return Prisma.sql`
       raw_usage AS (
         -- Style — direct (item itself is the Fabric/Trim on the BOM line)

@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { sanitizeRawRow } from './raw-row.util';
+import { cardOfLegacyCompanySql } from '../plm/plm-card-scope';
 
 // Process Follow-up Report — the data of the Report Builder's Process Follow-up document source
 // (reports/process-follow-up.report.ts lays it out). Read-only. One line per Process × Work Order
@@ -169,7 +170,7 @@ export class ProcessFollowUpService {
         FROM "MA_WorkOrderProduction" p
         JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
         JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId"
-        LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId"
+        LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')}
         JOIN LATERAL (
           SELECT SUM(v."Quantity") as qty, MIN(trim(split_part(iv."Explanation", ${COLOR_SIZE_SEP}, 1))) as color
           FROM "MA_WorkOrderProductionVariant" v
@@ -187,7 +188,7 @@ export class ProcessFollowUpService {
         to_char(MIN(l."productionDate"), 'YYYY-MM-DD') as "firstDate", to_char(MAX(l."productionDate"), 'YYYY-MM-DD') as "lastDate"
       FROM lines l
       JOIN "MA_WorkOrder" wo ON wo."RecId" = l."workOrderId"
-      LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId"
+      LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')}
       LEFT JOIN "MA_Process" pr ON pr."RecId" = l."processId"
       LEFT JOIN "FI_Account" c ON c."RecId" = wo."CurrentAccountId"
       LEFT JOIN "FI_Account" f ON f."RecId" = l."factoryId"

@@ -27,9 +27,11 @@ const card = (id, styleNumber, title, extra = {}) => ({
   bomRouteCode: "", bomEmbroideryRoute: "", bomCmtPrice: 0, bomRunningQuantity: 0, bomRouteCardId: null, ...extra,
 });
 const DB = {
+  // Current Accounts eligible as Customer (what GET plm/customer-accounts returns).
+  accounts: [{ id: 11, code: "C-0001", name: "Acme Customer Ltd", type: 1, eligible: true }, { id: 12, code: "CS-0001", name: "Both Ways Traders", type: 0, eligible: true }],
   cards: {
     "sc-1": card("sc-1", "SC-2026-8611", "JOGGERS PANT", { explanations: "Saved note A" }),
-    "sc-2": card("sc-2", "SC-2026-8612", "HOODIE", { explanations: "Saved note B" }),
+    "sc-2": card("sc-2", "SC-2026-8612", "HOODIE", { explanations: "Saved note B", customerStyleNo: "CSN-HOODIE", currentAccount: null }),
   },
   bom: {
     "sc-1": [
@@ -49,10 +51,14 @@ const STUBS = {
     const anything = () => new Proxy(function () { return Promise.resolve([]); }, { get: (t, k) => (k === "then" ? undefined : anything()) });
     const loose = (target) => new Proxy(target, { get: (t, k) => (k in t ? t[k] : typeof k === "string" ? anything() : undefined) });
     exports.plmApi = loose({
+      customerAccounts: (search) => out(window.__db.accounts.filter((a) => !search || (a.code + " " + a.name).toLowerCase().includes(String(search).toLowerCase()))),
       styleCards: loose({
         // window.__cardLoads counts completed card loads (a section's save reloads the card).
         get: (id) => out(window.__db.cards[id], (window.__delay || {})[id] || 5).then((c) => { window.__cardLoads = (window.__cardLoads || 0) + 1; return c; }),
-        update: (id, d) => { log(["updateCard", id, d]); if (window.__failSave) return fail(); Object.assign(window.__db.cards[id], d); return out(window.__db.cards[id]); },
+        // Like the server: currentAccountId is stored as the link and returned as currentAccount.
+        update: (id, d) => { log(["updateCard", id, d]); if (window.__failSave) return fail(); const { currentAccountId, ...rest } = d; Object.assign(window.__db.cards[id], rest);
+          if (currentAccountId !== undefined) window.__db.cards[id].currentAccount = currentAccountId == null ? null : window.__db.accounts.find((a) => a.id === Number(currentAccountId)) || null;
+          return out(window.__db.cards[id]); },
         previewNextCode: () => out({ code: "SC-NEW" }),
       }),
       styleBom: loose({
@@ -314,6 +320,52 @@ describe("Style Card: unsaved drafts survive workspace and card-tab switching", 
     assert.equal(await activeSection(), "General");
     await page.waitFor(`${field("Garment Dye")}?.value === "ENZYME WASH"`, { label: "General restored" });
     assert.ok((await draftKeys()).some((k) => k.endsWith(":sc-1:general")));
+  });
+
+  it("General → Customer is a Current Account: search by code or name ('code — name'), pick, Save sends its id, reopen shows it; unrelated fields untouched; a failed Save keeps the pick; clearing saves none", async () => {
+    const custInput = `[...document.querySelectorAll('#screen label')].find((l) => l.textContent.trim() === 'Customer')?.closest('div.space-y-2')?.querySelector('input')`;
+    const styleNo = `[...document.querySelectorAll('#screen label')].find((l) => l.textContent.trim() === 'Customer Style No')?.closest('div.space-y-2')?.querySelector('input')`;
+    await page.evaluate(`window.__calls = []; window.__failSave = false`);
+    await openCard("sc-2");
+    await openSection("General");
+    await page.waitFor(`!!${custInput}`, { label: "Customer field" });
+    assert.equal(await page.evaluate(`${custInput}.value`), "");
+    // By code …
+    await setInput(custInput, "CS-00");
+    await page.waitFor(`[...document.querySelectorAll('[role=option]')].some((o) => o.textContent.includes('Both Ways Traders'))`, { label: "found by code" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role=option]')].map((o) => o.textContent.trim())`), ["CS-0001 — Both Ways Traders"]);
+    // … and by name.
+    await setInput(custInput, "acme");
+    await page.waitFor(`[...document.querySelectorAll('[role=option]')].some((o) => o.textContent.includes('Acme Customer Ltd'))`, { label: "found by name" });
+    await page.click(`[...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes('Acme Customer Ltd'))`);
+    await page.waitFor(`${custInput}.value === "Acme Customer Ltd" && !!document.querySelector('#screen [data-testid="draft-notice"]')`, { label: "picked, unsaved" });
+    // A failed Save keeps the pick (and the unsaved state).
+    await page.evaluate(`window.__failSave = true`);
+    await clickButton("Save General Info");
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "updateCard")`, { label: "save tried" });
+    assert.equal(await page.evaluate(`${custInput}.value`), "Acme Customer Ltd");
+    assert.ok((await notice()).length, "still unsaved");
+    // Save: the account's id, not its text; Customer Style No is sent unchanged.
+    await page.evaluate(`window.__failSave = false; window.__calls = []`);
+    await clickButton("Save General Info");
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "updateCard")`, { label: "saved" });
+    const sent = (await calls("updateCard"))[0][2];
+    assert.equal(sent.currentAccountId, 11);
+    assert.equal(sent.customerStyleNo, "CSN-HOODIE");
+    assert.ok(!("customerId" in sent), "the old CRM Customer link isn't sent");
+    // Reopen: the saved customer comes back.
+    await openList();
+    await openCard("sc-2");
+    await openSection("General");
+    await page.waitFor(`${custInput}?.value === "Acme Customer Ltd"`, { label: "reopened with the customer" });
+    assert.equal(await page.evaluate(`${styleNo}.value`), "CSN-HOODIE");
+    // Clearing saves no customer.
+    await page.evaluate(`(() => { const el = ${custInput}; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, ''); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await page.waitFor(`!!document.querySelector('#screen [data-testid="draft-notice"]')`, { label: "cleared, unsaved" });
+    await page.evaluate(`window.__calls = []`);
+    await clickButton("Save General Info");
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "updateCard")`, { label: "saved cleared" });
+    assert.equal((await calls("updateCard"))[0][2].currentAccountId, null);
   });
 
   it("closing a tab with unsaved changes asks first (no false Save & Close); Close Without Saving discards its drafts; a clean tab closes without asking", async () => {

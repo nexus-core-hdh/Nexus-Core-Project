@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { itemUnitNameLateral } from '../legacy-erp/inventory-card.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
+import { assertBranchRowInCompany, assertCardInCompany, assertCardLinksInCompany, inCompanyBranches, type CardModel, type ScopeUser } from '../plm/plm-card-scope';
 import { LegacyMasterLookupService } from '../legacy-erp/legacy-master-lookup.service';
 import { resolveLineUnitId, assertValidItemUnit } from '../legacy-erp/unit-conversion.util';
 
@@ -176,7 +177,16 @@ export class CostingService {
     return { data, meta: { total, page, pages: Math.ceil(total / limit) || 1 } };
   }
 
-  async create(dto: any, branchId: string, createdBy: string, companyId?: string) {
+  // ── Company ownership (plm-card-scope.ts) ─────────────────────────────────────────────────
+  // A sheet belongs to the company of its branch. The controller checks it on every by-id route; another
+  // company's sheet answers 404 like a missing one. A sheet's Style / Sample Card must be the company's own.
+
+  async assertSheetInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'costingSheet', id, user, 'Costing sheet not found'); }
+  async assertCardInCompany(model: CardModel, id: string, user: ScopeUser) { await assertCardInCompany(this.prisma, model, id, user); }
+
+  /** `user` (always passed by the controller): the header's Style / Sample Card must be its company's. */
+  async create(dto: any, branchId: string, createdBy: string, companyId?: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, pickHeader(dto ?? {}), user);
     const costingNo = dto.costingNo || `CS-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 90000) + 10000)}`;
     return this.createSheet({ ...pickHeader(dto), costingNo, branchId, createdBy }, companyId);
   }
@@ -496,8 +506,9 @@ export class CostingService {
     return new Map<number, any[]>(unique.map((id, i) => [id, lists[i]]));
   }
 
-  async update(id: string, dto: any) {
-    await this.findUnlocked(id);
+  async update(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.findUnlocked(id);
+    if (user) await assertCardLinksInCompany(this.prisma, pickHeader(dto ?? {}), user, saved);
     return this.prisma.costingSheet.update({ where: { id }, data: pickHeader(dto) });
   }
 
@@ -598,9 +609,10 @@ export class CostingService {
     return this.prisma.costingOtherLine.findMany({ where: { costingSheetId: id }, orderBy: { sortOrder: 'asc' } });
   }
 
-  async listForStyleCard(styleCardId: string) {
+  /** The card's sheets — only the caller's company's (an older sheet of another company pointing here is never shown). */
+  async listForStyleCard(styleCardId: string, user?: ScopeUser) {
     const sheets = await this.prisma.costingSheet.findMany({
-      where: { styleCardId },
+      where: { styleCardId, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: {
         rawMaterialLines: { orderBy: { sortOrder: 'asc' } },
         laborLines: { orderBy: { sortOrder: 'asc' } },
@@ -611,7 +623,8 @@ export class CostingService {
     return sheets.map((sheet) => ({ ...sheet, totals: computeTotals(sheet) }));
   }
 
-  async issueForStyleCard(styleCardId: string, dto: any, branchId: string, createdBy: string, companyId?: string) {
+  async issueForStyleCard(styleCardId: string, dto: any, branchId: string, createdBy: string, companyId?: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { ...pickHeader(dto || {}), styleCardId: undefined }, user);
     const style = await this.prisma.styleCard.findUnique({ where: { id: styleCardId } });
     if (!style) throw new NotFoundException('Style card not found');
     const costingNo = dto?.costingNo || `CS-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 90000) + 10000)}`;
@@ -629,9 +642,10 @@ export class CostingService {
   // Exact mirror of listForStyleCard/issueForStyleCard above, own sampleCardId column — the
   // sheet itself is the same CostingSheet/lines model either way, just tagged to a Sample Card
   // instead of a Style Card.
-  async listForSampleCard(sampleCardId: string) {
+  /** The card's sheets — only the caller's company's (an older sheet of another company pointing here is never shown). */
+  async listForSampleCard(sampleCardId: string, user?: ScopeUser) {
     const sheets = await this.prisma.costingSheet.findMany({
-      where: { sampleCardId },
+      where: { sampleCardId, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: {
         rawMaterialLines: { orderBy: { sortOrder: 'asc' } },
         laborLines: { orderBy: { sortOrder: 'asc' } },
@@ -642,7 +656,8 @@ export class CostingService {
     return sheets.map((sheet) => ({ ...sheet, totals: computeTotals(sheet) }));
   }
 
-  async issueForSampleCard(sampleCardId: string, dto: any, branchId: string, createdBy: string, companyId?: string) {
+  async issueForSampleCard(sampleCardId: string, dto: any, branchId: string, createdBy: string, companyId?: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { ...pickHeader(dto || {}), sampleCardId: undefined }, user);
     const sample = await this.prisma.sampleCard.findUnique({ where: { id: sampleCardId } });
     if (!sample) throw new NotFoundException('Sample card not found');
     const costingNo = dto?.costingNo || `CS-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 90000) + 10000)}`;

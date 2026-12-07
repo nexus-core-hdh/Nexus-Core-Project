@@ -5,7 +5,7 @@
 // per movement kind, the quality split, Balance (also against the reference PDF's own figures),
 // grouping and Process totals, duplicate prevention, deleted records, each filter alone and
 // combined, date boundaries, validation, exports (with a picture) and a saved report.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, test } from 'node:test';
@@ -62,7 +62,8 @@ before(async () => {
   reports = new ReportBuilderService(prisma, new AuditService(prisma), undefined, undefined, undefined, undefined, new ProcessFollowUpService(prisma));
   const company = await prisma.company.create({ data: { name: `Process ${RUN}` } });
   companyId = company.id;
-  const branchId = (await prisma.branch.create({ data: { name: 'PF', companyId } })).id;
+  // Style Cards linked from legacy company 1's Work Orders must be that company's (plm-card-scope.ts).
+  const branchId = await legacyCompanyOneBranchId(prisma);
 
   const account = (name: string) => one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "IsDeleted") VALUES (1, ${uniq('A')}, ${name}, 0) RETURNING "RecId" as id`);
   ids.tap = await account(`Tap E Oeil ${RUN}`);

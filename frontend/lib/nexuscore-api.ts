@@ -221,6 +221,8 @@ export const plmApi = {
   },
   // Cards
   moodBoards: { list: (q?: any) => api.get(plm('/mood-boards', q)), create: (d: any) => api.post(plm('/mood-boards'), d), get: (id: string) => api.get(plm(`/mood-boards/${id}`)), update: (id: string, d: any) => api.put(plm(`/mood-boards/${id}`), d), delete: (id: string) => api.delete(plm(`/mood-boards/${id}`)), addImages: (id: string, images: string[]) => api.post(plm(`/mood-boards/${id}/images`), { images }) },
+  /** Style / Sample Card → Customer: the company's eligible Current Accounts (Customer / Customer + Supplier, in use). */
+  customerAccounts: (search?: string) => api.get(plm('/customer-accounts', search ? { search } : undefined)),
   styleCards: {
     // Sample Card Master screen — Code preview, same convention as legacyErpApi.yarnCards'
     // previewNextCode().

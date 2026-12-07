@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertOwnedRow } from './legacy-company-scope';
+import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 import { sanitizeRawRow } from './raw-row.util';
 import { WorkOrderService, calculatedBomConsumption } from './work-order.service';
 import { FabricYarnRequirementsService } from './fabric-yarn-requirements.service';
@@ -59,9 +60,10 @@ export class WorkOrderOrderFormService {
       companyId ? this.prisma.company.findUnique({ where: { id: companyId }, select: { name: true } }) : null,
     ]);
     const extra = sanitizeRawRow(extraRows)[0] ?? {};
-    const styleCard = header.styleCardId
+    const ownStyleCardId = await ownStyleCardIdForRequest(this.prisma, header.styleCardId); // never another company's card
+    const styleCard = ownStyleCardId
       ? await this.prisma.styleCard.findUnique({
-        where: { id: header.styleCardId },
+        where: { id: ownStyleCardId },
         select: {
           styleNumber: true, title: true, category: true, season: true, brand: true, customerStyleNo: true, attachments: true,
           bomLines: { orderBy: { sortOrder: 'asc' } },

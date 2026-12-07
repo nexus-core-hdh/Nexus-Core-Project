@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { sanitizeRawRow } from './raw-row.util';
 import { PackingListService } from './packing-list.service';
 import { lineTotals, packingTotals } from './packing-list.calc';
+import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 
 // Packing List printout — the data of the Report Builder's "Packing List" document source
 // (reports/packing-list.report.ts lays it out). Opened from Legacy ERP → Manage Reports (Packing List
@@ -96,8 +97,8 @@ export class PackingListReportService {
     const id = Number(workOrderId);
     if (!Number.isInteger(id) || id <= 0) return null;
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT "StyleCardId" as "styleCardId" FROM "MA_WorkOrder" WHERE "RecId" = ${id}`);
-    const styleCardId = sanitizeRawRow(rows)[0]?.styleCardId;
+    const styleCardId = await ownStyleCardIdForRequest(this.prisma, sanitizeRawRow(rows)[0]?.styleCardId ?? null); // never another company's card
     if (!styleCardId) return null;
-    return this.prisma.styleCard.findUnique({ where: { id: String(styleCardId) }, select: { styleNumber: true, title: true } }).catch(() => null);
+    return this.prisma.styleCard.findUnique({ where: { id: styleCardId }, select: { styleNumber: true, title: true } }).catch(() => null);
   }
 }

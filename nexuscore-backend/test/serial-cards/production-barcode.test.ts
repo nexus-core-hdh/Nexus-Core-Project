@@ -2,7 +2,7 @@
 // lookup, and the production details (Work Order, Style, Fabric, Yarn Recipe) read from the
 // card's real linked records. Throwaway full-schema test database (`npm run test:serial-cards`);
 // every test seeds its own uniquely-coded rows; nothing is deleted.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, describe, test } from 'node:test';
@@ -33,7 +33,8 @@ before(async () => {
   const user = await prisma.user.create({ data: { companyId: company.id, name: 'serial-barcode-test', email: `sb-${RUN}@test.invalid`, password: 'x' } });
   userId = user.id;
   companyId = company.id;
-  branchId = branch.id;
+  // Style Cards linked from legacy company 1's Work Orders must be that company's (plm-card-scope.ts).
+  void branch; branchId = await legacyCompanyOneBranchId(prisma);
 });
 after(async () => { await prisma.$disconnect(); });
 

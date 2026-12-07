@@ -1,4 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { readCustomerAccounts, resolveCustomerAccountChoice, searchCustomerAccounts, writeCustomerAccount, type CardTable } from './plm-customer-account';
+import { assertBranchChangeInCompany, assertBranchRowInCompany, assertCardInCompany, branchForCreate, listBranchWhere, assertCardLinksInCompany, assertCardRefsInCompany, cardRefFields, docketTemplateScopeForBranch, DOCKET_TEMPLATE_OWN_FIRST, hideForeignCards, inCompanyBranches, ownStyleCardId, type ScopeUser } from './plm-card-scope';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MessagingService } from '../../messaging/messaging.service';
 import { DeleteDependencyService } from '../legacy-erp/delete-dependency.service';
@@ -25,27 +27,34 @@ export class PlmCardsService {
   }
 
   // ── Mood Boards ───────────────────────────────────────────────────────────────
-  async listMoodBoards(branchId: string, q?: Record<string, string>) {
+  // Mood Boards belong to the company of their branch (plm-card-scope.ts). `user` is always passed by the controller.
+  async assertMoodBoardInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'moodBoard', id, user, 'MoodBoard not found'); }
+  async listMoodBoards(branchId: string, q?: Record<string, string>, user?: ScopeUser & { branchId?: string | null }) {
     return this.prisma.moodBoard.findMany({
-      where: { branchId, ...(q?.status ? { status: q.status } : {}) },
+      where: { ...(user ? await listBranchWhere(this.prisma, user) : { branchId }), ...(q?.status ? { status: q.status } : {}) },
       include: { _count: { select: { styleCards: true } } },
       orderBy: { createdAt: 'desc' },
     });
   }
-  async createMoodBoard(dto: any, branchId: string, createdBy: string) {
-    return this.prisma.moodBoard.create({ data: { ...dto, branchId, createdBy } });
+  async createMoodBoard(dto: any, branchId: string, createdBy: string, user?: ScopeUser & { branchId?: string | null }) {
+    const { id: _id, ...data } = dto ?? {};
+    const branch = user ? await branchForCreate(this.prisma, user, branchId) : branchId;
+    return this.prisma.moodBoard.create({ data: { ...data, branchId: branch, createdBy } });
   }
-  async getMoodBoard(id: string) {
+  /** `user`: the board's Style Cards are listed only when they are the user's company's. */
+  async getMoodBoard(id: string, user?: ScopeUser) {
     const r = await this.prisma.moodBoard.findUnique({
       where: { id },
-      include: { styleCards: { select: { id: true, styleNumber: true, title: true, status: true } } },
+      include: { styleCards: { where: user ? await inCompanyBranches(this.prisma, user.companyId) : undefined, select: { id: true, styleNumber: true, title: true, status: true } } },
     });
     if (!r) throw new NotFoundException('MoodBoard not found');
     return r;
   }
-  async updateMoodBoard(id: string, dto: any) {
-    await this.getMoodBoard(id);
-    return this.prisma.moodBoard.update({ where: { id }, data: dto });
+  async updateMoodBoard(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getMoodBoard(id);
+    const { id: _id, styleCards: _sc, ...data } = dto ?? {};
+    if (user) await assertBranchChangeInCompany(this.prisma, data, user, saved.branchId);
+    return this.prisma.moodBoard.update({ where: { id }, data });
   }
   async deleteMoodBoard(id: string) {
     await this.getMoodBoard(id);
@@ -97,20 +106,42 @@ export class PlmCardsService {
     return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createStyleCard(dto: any, branchId: string, createdBy: string) {
+  /** Company ownership (plm-card-scope.ts): 404 for another company's card — called by every by-id route. */
+  async assertStyleCardInCompany(id: string, user: ScopeUser) { await assertCardInCompany(this.prisma, 'styleCard', id, user); }
+  async assertSampleCardInCompany(id: string, user: ScopeUser) { await assertCardInCompany(this.prisma, 'sampleCard', id, user); }
+
+  /** The card's saved link values, so an unchanged link isn't re-checked on save. */
+  private async savedRefs(model: 'styleCard' | 'sampleCard', id: string): Promise<Record<string, unknown>> {
+    const select = Object.fromEntries(cardRefFields(model).map((f) => [f, true]));
+    const row = model === 'styleCard'
+      ? await this.prisma.styleCard.findUnique({ where: { id }, select: select as any })
+      : await this.prisma.sampleCard.findUnique({ where: { id }, select: select as any });
+    return (row as Record<string, unknown>) ?? {};
+  }
+
+  /** `user` (the signed-in user — always passed by the controller): links must be its company's records. */
+  async createStyleCard(dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
     // Sample Card Master screen ("Code must be visible and read-only when creating records and
     // unique per entity") — switched from Math.random() to the same nextNumber() helper already
     // used for SampleCard/ProductCard numbering in this file, so styleNumber is sequential and
     // genuinely collision-safe, and can be previewed server-side before Save (see
     // previewNextStyleNumber() below). Same "SC-YYYY-NNN" format, so no visible change for the
     // existing style-cards screen beyond becoming reliably unique.
+    // Customer = a Current Account (plm-customer-account.ts): validated before anything is written.
+    const { currentAccountId, currentAccount: _shown, ...fields } = dto ?? {};
+    if (user) await assertCardRefsInCompany(this.prisma, 'styleCard', { ...fields, branchId: undefined }, user); // branchId: always the user's own (below)
+    const account = await resolveCustomerAccountChoice(this.prisma, 'StyleCard', null, currentAccountId);
     const styleNumber = await this.nextNumber('SC', 'styleCard', 'styleNumber');
-    const card = await this.prisma.styleCard.create({
-      data: { ...dto, styleNumber, branchId, createdBy },
-      include: { moodBoard: { select: { id: true, title: true } } },
+    const card = await this.prisma.$transaction(async (tx) => {
+      const c = await tx.styleCard.create({
+        data: { ...fields, styleNumber, branchId, createdBy },
+        include: { moodBoard: { select: { id: true, title: true } } },
+      });
+      if (account != null) await writeCustomerAccount(tx, 'StyleCard', c.id, account);
+      return c;
     });
     await this.autoCreateDocket('style_card', card.id, `Docket — ${card.styleNumber}`, branchId, createdBy);
-    return card;
+    return this.withCustomerAccount('StyleCard', card);
   }
 
   // Read-only preview for the Sample Card Master screen's Code field, mirroring
@@ -120,7 +151,10 @@ export class PlmCardsService {
     return this.nextNumber('SC', 'styleCard', 'styleNumber');
   }
 
-  async getStyleCard(id: string) {
+  /** `user` (always passed by the controller): the nested samples / product cards / study templates are only
+   *  that company's — an older link from another company's record to this card is never shown. */
+  async getStyleCard(id: string, user?: ScopeUser) {
+    const own = user ? await inCompanyBranches(this.prisma, user.companyId) : undefined;
     const r = await this.prisma.styleCard.findUnique({
       where: { id },
       include: {
@@ -139,31 +173,58 @@ export class PlmCardsService {
         bomRouteCard: { select: { id: true, name: true, code: true } },
         washCare: true,
         details: { include: { designDetailType: true } },
-        sampleCards: { select: { id: true, sampleNumber: true, title: true, status: true } },
-        productCards: { select: { id: true, productNumber: true, title: true, status: true } },
+        sampleCards: { where: own, select: { id: true, sampleNumber: true, title: true, status: true } },
+        productCards: { where: own, select: { id: true, productNumber: true, title: true, status: true } },
         criticalPath: { include: { tasks: { orderBy: { sequence: 'asc' } } } },
-        studyTemplates: { select: { id: true, name: true } },
+        studyTemplates: { where: own, select: { id: true, name: true } },
       },
     });
     if (!r) throw new NotFoundException('StyleCard not found');
-    return r;
+    return this.withCustomerAccount('StyleCard', r);
   }
 
-  async getStyleCardOrders(id: string) {
+  /** Style Card → Samples / Products tabs: only the company's own records linked to this card. */
+  async getStyleCardSamples(id: string, user: ScopeUser) {
+    return this.prisma.sampleCard.findMany({ where: { styleCardId: id, ...(await inCompanyBranches(this.prisma, user.companyId)) }, include: { sampleType: true } });
+  }
+  async getStyleCardProducts(id: string, user: ScopeUser) {
+    return this.prisma.productCard.findMany({ where: { styleCardId: id, ...(await inCompanyBranches(this.prisma, user.companyId)) } });
+  }
+
+  async getStyleCardOrders(id: string, user?: ScopeUser) {
     return this.prisma.plmOrder.findMany({
-      where: { styleCardId: id },
+      where: { styleCardId: id, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: { sampleType: true },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async updateStyleCard(id: string, dto: any) {
+  async updateStyleCard(id: string, dto: any, user?: ScopeUser) {
     await this.getStyleCard(id);
-    return this.prisma.styleCard.update({
-      where: { id },
-      data: dto,
-      include: { moodBoard: { select: { id: true, title: true } }, bomRouteCard: { select: { id: true, name: true, code: true } } },
+    const { currentAccountId, currentAccount: _shown, ...fields } = dto ?? {};
+    if (user) await assertCardRefsInCompany(this.prisma, 'styleCard', fields, user, await this.savedRefs('styleCard', id));
+    const account = await resolveCustomerAccountChoice(this.prisma, 'StyleCard', id, currentAccountId);
+    const card = await this.prisma.$transaction(async (tx) => {
+      const c = await tx.styleCard.update({
+        where: { id },
+        data: fields,
+        include: { moodBoard: { select: { id: true, title: true } }, bomRouteCard: { select: { id: true, name: true, code: true } } },
+      });
+      if (account !== undefined) await writeCustomerAccount(tx, 'StyleCard', id, account);
+      return c;
     });
+    return this.withCustomerAccount('StyleCard', card);
+  }
+
+  /** The card with its Customer (Current Account) as saved — `currentAccount`: { id, code, name, type, eligible } | null. */
+  private async withCustomerAccount<T extends { id: string }>(table: CardTable, card: T): Promise<T & { currentAccount: Awaited<ReturnType<typeof readCustomerAccounts>> extends Map<string, infer V> ? V : never }> {
+    const links = await readCustomerAccounts(this.prisma, table, [card.id]);
+    return { ...card, currentAccount: links.get(card.id) ?? null };
+  }
+
+  /** Customer lookup for Style / Sample Cards: the company's eligible Current Accounts. */
+  async customerAccounts(search?: string) {
+    return searchCustomerAccounts(this.prisma, search);
   }
 
   async deleteStyleCard(id: string) {
@@ -236,7 +297,7 @@ export class PlmCardsService {
   }
 
   // ── Sample Cards ──────────────────────────────────────────────────────────────
-  async listSampleCards(branchId: string, q?: Record<string, string>) {
+  async listSampleCards(branchId: string, q?: Record<string, string>, user?: ScopeUser) {
     const where: any = { branchId };
     if (q?.status) where.status = q.status;
     if (q?.sampleTypeId) where.sampleTypeId = q.sampleTypeId;
@@ -260,13 +321,17 @@ export class PlmCardsService {
       }),
       this.prisma.sampleCard.count({ where }),
     ]);
-    return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
+    // Another company's Style Card (an older link) is never shown in the list.
+    return { data: user ? await hideForeignCards(this.prisma, user.companyId, data, 'styleCard') : data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createSampleCard(dto: any, branchId: string, createdBy: string) {
+  async createSampleCard(dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
+    const { currentAccountId, currentAccount: _shown, ...fields } = dto ?? {};
+    if (user) await assertCardRefsInCompany(this.prisma, 'sampleCard', { ...fields, branchId: undefined }, user); // branchId: always the user's own (below)
+    const account = await resolveCustomerAccountChoice(this.prisma, 'SampleCard', null, currentAccountId);
     const sampleNumber = await this.nextNumber('SC', 'sampleCard', 'sampleNumber');
-    const card = await this.prisma.sampleCard.create({
-      data: { ...dto, sampleNumber, branchId, createdBy },
+    const card = await this.prisma.$transaction(async (tx) => { const c = await tx.sampleCard.create({
+      data: { ...fields, sampleNumber, branchId, createdBy },
       include: {
         sampleType: { select: { id: true, name: true, code: true } },
         styleCard: { select: { id: true, styleNumber: true, title: true } },
@@ -274,11 +339,15 @@ export class PlmCardsService {
         department: true, customer: true, designer: true, representative: true,
       },
     });
+      if (account != null) await writeCustomerAccount(tx, 'SampleCard', c.id, account);
+      return c;
+    });
     await this.autoCreateDocket('sample_card', card.id, `Docket — ${card.sampleNumber}`, branchId, createdBy);
-    return card;
+    return this.withCustomerAccount('SampleCard', card);
   }
 
-  async getSampleCard(id: string) {
+  /** `user` (always passed by the controller): another company's Style Card (an older link) is shown as none. */
+  async getSampleCard(id: string, user?: ScopeUser) {
     const r = await this.prisma.sampleCard.findUnique({
       where: { id },
       include: {
@@ -296,14 +365,17 @@ export class PlmCardsService {
       },
     });
     if (!r) throw new NotFoundException('SampleCard not found');
-    return r;
+    return this.withCustomerAccount('SampleCard', user ? (await hideForeignCards(this.prisma, user.companyId, [r], 'styleCard'))[0] : r);
   }
 
-  async updateSampleCard(id: string, dto: any) {
+  async updateSampleCard(id: string, dto: any, user?: ScopeUser) {
     await this.getSampleCard(id);
-    return this.prisma.sampleCard.update({
+    const { currentAccountId, currentAccount: _shown, ...fields } = dto ?? {};
+    if (user) await assertCardRefsInCompany(this.prisma, 'sampleCard', fields, user, await this.savedRefs('sampleCard', id));
+    const account = await resolveCustomerAccountChoice(this.prisma, 'SampleCard', id, currentAccountId);
+    const card = await this.prisma.$transaction(async (tx) => { const c = await tx.sampleCard.update({
       where: { id },
-      data: dto,
+      data: fields,
       include: {
         sampleType: true,
         styleCard: { select: { id: true, styleNumber: true, title: true } },
@@ -312,6 +384,10 @@ export class PlmCardsService {
         department: true, customer: true, designer: true, representative: true,
       },
     });
+      if (account !== undefined) await writeCustomerAccount(tx, 'SampleCard', id, account);
+      return c;
+    });
+    return this.withCustomerAccount('SampleCard', user ? (await hideForeignCards(this.prisma, user.companyId, [card], 'styleCard'))[0] : card);
   }
 
   async deleteSampleCard(id: string) {
@@ -373,21 +449,23 @@ export class PlmCardsService {
   // Order Info tab — exact mirror of getStyleCardOrders above. Orders created against a Sample
   // Card set sampleCardId (not styleCardId) — see PlmOperationsService.createOrder, unchanged;
   // the DTO's own sampleCardId/styleCardId key decides which this row belongs to.
-  async getSampleCardOrders(id: string) {
+  async getSampleCardOrders(id: string, user?: ScopeUser) {
     return this.prisma.plmOrder.findMany({
-      where: { sampleCardId: id },
+      where: { sampleCardId: id, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: { sampleType: true },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async duplicateSampleCard(id: string, createdBy: string) {
+  async duplicateSampleCard(id: string, createdBy: string, user?: ScopeUser) {
     const sc = await this.getSampleCard(id);
+    // The copy never carries an older link to another company's Style Card.
+    const styleCardId = user ? await ownStyleCardId(this.prisma, user.companyId, sc.styleCardId) : sc.styleCardId;
     const sampleNumber = await this.nextNumber('SC', 'sampleCard', 'sampleNumber');
     return this.prisma.sampleCard.create({
       data: {
         sampleNumber,
-        styleCardId: sc.styleCardId,
+        styleCardId,
         sampleTypeId: sc.sampleTypeId,
         title: `${sc.title} (Copy)`,
         description: sc.description,
@@ -462,8 +540,10 @@ export class PlmCardsService {
   }
 
   // ── Swatch Cards ──────────────────────────────────────────────────────────────
-  async listSwatchCards(branchId: string, q?: Record<string, string>) {
-    const where: any = { branchId };
+  // Swatch Cards belong to the company of their branch (plm-card-scope.ts). `user` is always passed by the controller.
+  async assertSwatchCardInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'swatchCard', id, user, 'SwatchCard not found'); }
+  async listSwatchCards(branchId: string, q?: Record<string, string>, user?: ScopeUser & { branchId?: string | null }) {
+    const where: any = user ? await listBranchWhere(this.prisma, user) : { branchId };
     if (q?.status) where.status = q.status;
     if (q?.search) where.colorName = { contains: q.search, mode: 'insensitive' };
     const page = parseInt(q?.page || '1');
@@ -475,7 +555,10 @@ export class PlmCardsService {
     return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createSwatchCard(dto: any, branchId: string) {
+  async createSwatchCard(dto: any, branchId: string, user?: ScopeUser & { branchId?: string | null }) {
+    if (user) branchId = await branchForCreate(this.prisma, user, branchId);
+    const { id: _id, ...rest } = dto ?? {};
+    dto = rest;
     const swatchNumber = `SW-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 9000) + 1000)}`;
     return this.prisma.swatchCard.create({ data: { ...dto, swatchNumber, branchId } });
   }
@@ -486,9 +569,11 @@ export class PlmCardsService {
     return r;
   }
 
-  async updateSwatchCard(id: string, dto: any) {
-    await this.getSwatchCard(id);
-    return this.prisma.swatchCard.update({ where: { id }, data: dto });
+  async updateSwatchCard(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getSwatchCard(id);
+    const { id: _id, productCards: _pc, ...data } = dto ?? {};
+    if (user) await assertBranchChangeInCompany(this.prisma, data, user, saved.branchId);
+    return this.prisma.swatchCard.update({ where: { id }, data });
   }
 
   async deleteSwatchCard(id: string) {
@@ -497,7 +582,9 @@ export class PlmCardsService {
     return { message: 'Deleted' };
   }
 
-  async linkSwatchToProduct(swatchId: string, productCardId: string, isPrimary = false) {
+  /** `user` (always passed by the controller): both the swatch and the product card must be its company's. */
+  async linkSwatchToProduct(swatchId: string, productCardId: string, isPrimary = false, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { swatchCardId: String(swatchId ?? ''), productCardId: String(productCardId ?? '') }, user);
     return this.prisma.productCardSwatch.upsert({
       where: { productCardId_swatchCardId: { productCardId, swatchCardId: swatchId } },
       create: { productCardId, swatchCardId: swatchId, isPrimary },
@@ -526,7 +613,12 @@ export class PlmCardsService {
     return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createProductCard(dto: any, branchId: string, createdBy: string) {
+  // Product Cards belong to the company of their branch (plm-card-scope.ts): the controller checks it on every
+  // by-id route; a product's Style Card / swatches must be the company's own; its related samples are only the company's.
+  async assertProductCardInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'productCard', id, user, 'ProductCard not found'); }
+
+  async createProductCard(dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { ...dto, branchId: undefined }, user);
     const productNumber = await this.nextNumber('PC', 'productCard', 'productNumber');
     const card = await this.prisma.productCard.create({
       data: { ...dto, productNumber, branchId, createdBy },
@@ -536,7 +628,7 @@ export class PlmCardsService {
     return card;
   }
 
-  async getProductCard(id: string) {
+  async getProductCard(id: string, user?: ScopeUser) {
     const r = await this.prisma.productCard.findUnique({
       where: { id },
       include: {
@@ -546,11 +638,12 @@ export class PlmCardsService {
       },
     });
     if (!r) throw new NotFoundException('ProductCard not found');
-    return r;
+    return user ? (await hideForeignCards(this.prisma, user.companyId, [r], 'styleCard'))[0] : r;
   }
 
-  async updateProductCard(id: string, dto: any) {
-    await this.getProductCard(id);
+  async updateProductCard(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getProductCard(id);
+    if (user) await assertCardLinksInCompany(this.prisma, dto, user, saved);
     return this.prisma.productCard.update({ where: { id }, data: dto });
   }
 
@@ -592,14 +685,16 @@ export class PlmCardsService {
     });
   }
 
-  async getProductSwatches(id: string) {
+  /** `user`: another company's swatch (an older link) is not listed. */
+  async getProductSwatches(id: string, user?: ScopeUser) {
     return this.prisma.productCardSwatch.findMany({
-      where: { productCardId: id },
+      where: { productCardId: id, ...(user ? { swatchCard: await inCompanyBranches(this.prisma, user.companyId) } : {}) },
       include: { swatchCard: true },
     });
   }
 
-  async addProductSwatch(id: string, swatchCardId: string, isPrimary: boolean) {
+  async addProductSwatch(id: string, swatchCardId: string, isPrimary: boolean, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { swatchCardId: String(swatchCardId ?? '') }, user);
     return this.prisma.productCardSwatch.upsert({
       where: { productCardId_swatchCardId: { productCardId: id, swatchCardId } },
       create: { productCardId: id, swatchCardId, isPrimary },
@@ -614,20 +709,21 @@ export class PlmCardsService {
     return { message: 'Swatch removed' };
   }
 
-  async getProductSamples(id: string) {
+  async getProductSamples(id: string, user?: ScopeUser) {
     return this.prisma.sampleCard.findMany({
-      where: { styleCard: { productCards: { some: { id } } } },
+      where: { styleCard: { productCards: { some: { id } } }, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: { sampleType: { select: { id: true, name: true, code: true } } },
     });
   }
 
-  async duplicateProductCard(id: string, createdBy: string) {
+  async duplicateProductCard(id: string, createdBy: string, user?: ScopeUser) {
     const pc = await this.getProductCard(id);
+    const styleCardId = user ? await ownStyleCardId(this.prisma, user.companyId, pc.styleCardId) : pc.styleCardId; // never another company's
     const productNumber = await this.nextNumber('PC', 'productCard', 'productNumber');
     return this.prisma.productCard.create({
       data: {
         productNumber,
-        styleCardId: pc.styleCardId,
+        styleCardId,
         title: `${pc.title} (Copy)`,
         category: pc.category,
         subCategory: pc.subCategory,
@@ -652,10 +748,12 @@ export class PlmCardsService {
     templateCode?: string,
   ) {
     try {
+      // Only the card's company's own templates, or shared ones (never another company's).
       const template = await (this.prisma as any).docketTemplate.findFirst({
-        where: templateCode
-          ? { code: templateCode, isActive: true }
-          : { entityType, isDefault: true, isActive: true },
+        where: {
+          AND: [await docketTemplateScopeForBranch(this.prisma, branchId), templateCode ? { code: templateCode, isActive: true } : { entityType, isDefault: true, isActive: true }],
+        },
+        orderBy: DOCKET_TEMPLATE_OWN_FIRST,
         include: { items: { include: { documentTypeCard: true }, orderBy: { sequence: 'asc' } } },
       });
 

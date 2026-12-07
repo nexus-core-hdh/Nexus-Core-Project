@@ -77,7 +77,10 @@ const sampleFlows = {
 };
 const known = {
   "plmApi.sampleCards.get": () => out(db().card),
-  "plmApi.sampleCards.update": (id, d) => { log(["updateCard", id, d]); Object.assign(db().card, d); return out(db().card); },
+  // Like the server: currentAccountId is stored as the link and returned as currentAccount.
+  "plmApi.sampleCards.update": (id, d) => { log(["updateCard", id, d]); if (db().updateError) return fail(db().updateError); const { currentAccountId, ...rest } = d; Object.assign(db().card, rest);
+    if (currentAccountId !== undefined) db().card.currentAccount = currentAccountId == null ? null : (db().accounts || []).find((a) => a.id === Number(currentAccountId)) || null; return out(db().card); },
+  "plmApi.customerAccounts": (search) => out((db().accounts || []).filter((a) => !search || (a.code + " " + a.name).toLowerCase().includes(String(search).toLowerCase()))),
   "plmApi.sampleCards.createStyleCard": (id) => { log(["createStyleCard", id]); return out({ id: "style-1", styleNumber: "STY-1" }); },
   "plmApi.sampleTypes.list": () => out([{ id: "sct-1", name: "Proto" }]),
   "plmApi.departments.list": () => out(db().departments),
@@ -155,6 +158,8 @@ const freshDb = (extra = {}) => ({
   ],
   details: { "tpl-main": MAIN, "tpl-cycle": CYCLE },
   flows: [],
+  // Current Accounts eligible as Customer (what GET plm/customer-accounts returns for this company).
+  accounts: [{ id: 11, code: "C-0001", name: "Acme Customer Ltd", type: 1, eligible: true }, { id: 12, code: "CS-0001", name: "Both Ways Traders", type: 0, eligible: true }],
   // The company's Working Days. These scenarios use every day (the calendar-day baseline); the Working Days
   // scenario sets Monday–Saturday.
   workingDays: [0, 1, 2, 3, 4, 5, 6],
@@ -164,9 +169,9 @@ const freshDb = (extra = {}) => ({
 let js;
 const pages = [];
 after(async () => { for (const p of pages) await p.close().catch(() => {}); });
-async function open(db, { css = "" } = {}) {
+async function open(db, { css = "", search = "id=card-1&mode=edit" } = {}) {
   js ??= bundle(path.join(FRONTEND, "scripts", "fixtures", "sample-card-flow.harness.tsx"), { stubs: STUBS });
-  const page = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(db)}; window.__search = "id=card-1&mode=edit";</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1600, height: 1000 });
+  const page = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__db = ${JSON.stringify(db)}; window.__search = ${JSON.stringify(search)};</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1600, height: 1000 });
   pages.push(page);
   await page.waitFor(`!!document.querySelector('[data-sampling-sidebar]') && document.querySelector('[data-sampling-sidebar]').dataset.sidebarState !== "loading"`, { timeout: 60000, label: "sample card + sidebar ready" });
   return page;
@@ -193,6 +198,30 @@ async function toTasks(page, { template = "tpl-main", types = ["st-1"] } = {}) {
 }
 
 describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  it("the header toolbar offers Start Sampling Flow first (before List, New, Save, Create Style Card) and it opens the same wizard; hidden with an active flow, in View mode or without the flow tables", async () => {
+    const toolbar = `document.querySelector('[data-header-start-flow]')?.parentElement`;
+    const page = await open(freshDb());
+    const labels = await page.evaluate(`[...${toolbar}.children].map((el) => el.textContent.trim())`);
+    assert.deepEqual(labels.slice(0, 1), ["Start Sampling Flow"], "first in the toolbar");
+    assert.ok(["List", "New", "Save", "Create Style Card"].every((l) => labels.includes(l)), "List / New / Save / Create Style Card unchanged: " + labels.join(", "));
+    assert.ok(labels.indexOf("List") > 0, "List comes after it");
+    await page.click(`document.querySelector('[data-header-start-flow]')`);
+    await page.waitFor(`!!${step("confirm")}`, { label: "the wizard's confirmation" });
+    await page.click(btn("Yes"));
+    await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "template picker" });
+    assert.deepEqual((await calls(page, "templates")).map((c) => c[1]), ["card-1"], "the selected Sample Card's id is passed to the wizard");
+    assert.deepEqual(await writes(page), [], "opening the wizard writes nothing");
+
+    const hidden = async (pg, why) => assert.equal(await pg.evaluate(`!!document.querySelector('[data-header-start-flow]')`), false, why);
+    const withFlow = await open(freshDb());
+    await toTasks(withFlow);
+    await withFlow.click(btn("OK", step("tasks")));
+    await withFlow.waitFor(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState === "flow"`, { timeout: 10000, label: "flow saved" });
+    await hidden(withFlow, "an active flow is revised, not started again");
+    await hidden(await open(freshDb(), { search: "id=card-1&mode=view" }), "View mode (no edit rights)");
+    await hidden(await open(freshDb({ available: false })), "the flow tables are not there yet");
+  });
+
   it("no flow yet: the sidebar shows an empty state with Start Sampling Flow; No on the confirmation closes it and writes nothing", async () => {
     const page = await open(freshDb());
     assert.equal(await page.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "empty");
@@ -649,6 +678,35 @@ describe("Sample Card — schedule sidebar actions (real page)", { skip: browser
     assert.equal(await missing.evaluate(`document.querySelector('[data-sampling-sidebar]').dataset.sidebarState`), "unavailable");
     assert.match(await missing.evaluate(`document.querySelector('[data-sampling-sidebar]').textContent`), /20261201000000_sample_flow/);
     assert.equal(await missing.evaluate(`!!${btn("Start Sampling Flow")}`), false);
+  });
+
+  it("General → Customer is a Current Account (the same field as the Style Card's): search by code or name, pick, a failed Save keeps it, Save sends the account id, reopening shows it; Customer Style No untouched", async () => {
+    const custInput = `[...document.querySelectorAll('label')].find((l) => l.textContent.trim() === 'Customer')?.closest('div.space-y-2')?.querySelector('input')`;
+    const page = await open(freshDb({ card: { ...freshDb().card, customerStyleNo: "PTL JOGG PANT", currentAccount: null } }));
+    await page.waitFor(`!!${custInput}`, { timeout: 10000, label: "Customer field" });
+    await setInput(page, custInput, "C-00");
+    await page.waitFor(`[...document.querySelectorAll('[role=option]')].some((o) => o.textContent.includes('Acme Customer Ltd'))`, { label: "found by code" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role=option]')].map((o) => o.textContent.trim())`), ["C-0001 — Acme Customer Ltd"], "supplier-only accounts are not offered (the server lists customers only)");
+    await setInput(page, custInput, "both ways");
+    await page.waitFor(`[...document.querySelectorAll('[role=option]')].some((o) => o.textContent.includes('Both Ways Traders'))`, { label: "found by name" });
+    await page.click(`[...document.querySelectorAll('[role=option]')].find((o) => o.textContent.includes('Both Ways Traders'))`);
+    await page.waitFor(`${custInput}.value === "Both Ways Traders"`, { label: "picked" });
+    // A failed Save keeps the pick.
+    await page.evaluate(`window.__db.updateError = "Server rejected the save"`);
+    await page.click(btn("Save"));
+    await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "error" && /Server rejected the save/.test(m))`, { label: "save failed" });
+    assert.equal(await page.evaluate(`${custInput}.value`), "Both Ways Traders");
+    await page.evaluate(`delete window.__db.updateError; window.__calls = []`);
+    await page.click(btn("Save"));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "updateCard")`, { label: "saved" });
+    const sent = (await calls(page, "updateCard"))[0][2];
+    assert.equal(sent.currentAccountId, 12);
+    assert.equal(sent.customerStyleNo, "PTL JOGG PANT");
+    assert.ok(!("customerId" in sent), "the old CRM Customer link isn't sent");
+    // Reopen with what was saved.
+    const saved = await page.evaluate(`window.__db.card`);
+    const again = await open(freshDb({ card: saved }));
+    await again.waitFor(`${custInput}?.value === "Both Ways Traders"`, { timeout: 10000, label: "reopened with the customer" });
   });
 
   it("the other Sample Card tabs still open", async () => {

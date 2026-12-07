@@ -27,14 +27,15 @@ export class CostingController {
   @Get('costing-sheets/lock-permissions') lockPermissions(@CurrentUser() u: any) { return this.svc.lockPermissions(u.id); }
   // Picker data (Work Order → Detail → Initial Cost): ?search= / ?id= / ?take= — see CostingService.lookup.
   @Get('costing-sheets/lookup') lookup(@CurrentUser() u: any, @Query() q: any) { return this.svc.lookup(u, q); }
-  @Post('costing-sheets') create(@Body() dto: any, @CurrentUser() u: any) { return this.svc.create(dto, requireBranch(u), u.id, u.companyId); }
-  @Get('costing-sheets/:id') get(@Param('id') id: string) { return this.svc.get(id); }
-  @Put('costing-sheets/:id') update(@Param('id') id: string, @Body() dto: any) { return this.svc.update(id, dto); }
-  @Delete('costing-sheets/:id') remove(@Param('id') id: string) { return this.svc.delete(id); }
+  @Post('costing-sheets') create(@Body() dto: any, @CurrentUser() u: any) { return this.svc.create(dto, requireBranch(u), u.id, u.companyId, u); }
+  // Every by-id route checks the sheet is the signed-in user's company's first (404 like a missing sheet).
+  @Get('costing-sheets/:id') async get(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.get(id); }
+  @Put('costing-sheets/:id') async update(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.update(id, dto, u); }
+  @Delete('costing-sheets/:id') async remove(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.delete(id); }
 
-  @Put('costing-sheets/:id/raw-material-lines') upsertRawMaterialLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertRawMaterialLines(id, lines); }
-  @Put('costing-sheets/:id/labor-lines') upsertLaborLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertLaborLines(id, lines); }
-  @Put('costing-sheets/:id/other-lines') upsertOtherLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertOtherLines(id, lines); }
+  @Put('costing-sheets/:id/raw-material-lines') async upsertRawMaterialLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.upsertRawMaterialLines(id, lines); }
+  @Put('costing-sheets/:id/labor-lines') async upsertLaborLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.upsertLaborLines(id, lines); }
+  @Put('costing-sheets/:id/other-lines') async upsertOtherLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.upsertOtherLines(id, lines); }
 
   // Lock / Unlock — explicit permissions (synced into the permission catalog at startup and granted
   // to the Admin role; other roles get them from the Role/Permission screen). While locked, every
@@ -47,11 +48,11 @@ export class CostingController {
   @Permissions({ module: 'costing', action: 'unlock' })
   unlock(@Param('id') id: string, @CurrentUser() u: any) { return this.svc.unlock(id, u, requireBranch(u)); }
 
-  @Get('costing-sheets/:id/profit-breakdown') getProfitBreakdown(@Param('id') id: string) { return this.svc.getProfitBreakdown(id); }
+  @Get('costing-sheets/:id/profit-breakdown') async getProfitBreakdown(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertSheetInCompany(id, u); return this.svc.getProfitBreakdown(id); }
 
-  @Get('style-cards/:id/costing-sheets') listForStyleCard(@Param('id') id: string) { return this.svc.listForStyleCard(id); }
-  @Post('style-cards/:id/issue-costing-sheet') issueForStyleCard(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { return this.svc.issueForStyleCard(id, dto, requireBranch(u), u.id, u.companyId); }
+  @Get('style-cards/:id/costing-sheets') async listForStyleCard(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertCardInCompany('styleCard', id, u); return this.svc.listForStyleCard(id, u); }
+  @Post('style-cards/:id/issue-costing-sheet') async issueForStyleCard(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertCardInCompany('styleCard', id, u); return this.svc.issueForStyleCard(id, dto, requireBranch(u), u.id, u.companyId, u); }
 
-  @Get('sample-cards/:id/costing-sheets') listForSampleCard(@Param('id') id: string) { return this.svc.listForSampleCard(id); }
-  @Post('sample-cards/:id/issue-costing-sheet') issueForSampleCard(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { return this.svc.issueForSampleCard(id, dto, requireBranch(u), u.id, u.companyId); }
+  @Get('sample-cards/:id/costing-sheets') async listForSampleCard(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertCardInCompany('sampleCard', id, u); return this.svc.listForSampleCard(id, u); }
+  @Post('sample-cards/:id/issue-costing-sheet') async issueForSampleCard(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertCardInCompany('sampleCard', id, u); return this.svc.issueForSampleCard(id, dto, requireBranch(u), u.id, u.companyId, u); }
 }

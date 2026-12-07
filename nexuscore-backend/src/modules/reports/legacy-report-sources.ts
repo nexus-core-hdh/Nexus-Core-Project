@@ -17,6 +17,7 @@ import { RECEIPT_TYPES, DIRECTION_CLASS } from '../legacy-erp/receipt-types.conf
 import { ORDER_TYPES } from '../legacy-erp/order-types.config';
 import { CONTRACT_TYPES } from '../legacy-erp/contract-types.config';
 import { stockOnHandSumSql } from '../legacy-erp/inventory-card.service';
+import { cardOfLegacyCompanyCondition } from '../plm/plm-card-scope';
 /** The request's legacy company inside a report query (set per transaction by the report builder). */
 const LEGACY_COMPANY = "current_setting('nexus.legacy_company_id')::int";
 /** Supplier/customer ledger entries of live (not deleted / cancelled) vouchers only. */
@@ -380,7 +381,7 @@ const WORK_ORDER_FROM = `"MA_WorkOrder" wo
     LEFT JOIN "FI_Account" a ON a."RecId" = wo."CurrentAccountId"
     LEFT JOIN "FI_Account" fa ON fa."RecId" = wo."FactoryId"
     LEFT JOIN "IM_Warehouse" w ON w."RecId" = wo."WarehouseId"
-    LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId"`;
+    LEFT JOIN "StyleCard" sc ON sc."id" = wo."StyleCardId" AND ${cardOfLegacyCompanyCondition('sc', 'wo."CompanyId"')}`;
 const WORK_ORDER_HEADER: Spec[] = [
   ['workOrderNo', 'Work Order No', 'string', `wo."WorkOrderNo"`],
   ['workOrderDate', 'Work Order Date', 'date', `wo."WorkOrderDate"`],

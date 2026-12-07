@@ -5,7 +5,7 @@
 // then does exactly what the Work Order screen does: load the BOM, read the Transfer preview, apply the
 // frontend's own rule (frontend/lib/plm/production-colour-mapping.ts), save (PUT) and reload (GET).
 // Nothing outside the seeded rows is touched; nothing is deleted.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import 'reflect-metadata';
@@ -77,7 +77,7 @@ async function world() {
   for (const name of new Set(STYLE.flatMap(([, , cs]) => cs))) {
     colourId[name] = (await prisma.colorCard.create({ data: { code: uniq('CC'), name, color: '#000000', branchId: 'b1' } })).id;
   }
-  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'new test', branchId: 'b1', createdBy: 'u1' } });
+  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'new test', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1' } });
   let sortOrder = 0;
   for (const [variant, f, colours] of STYLE) {
     for (const c of colours) {
@@ -142,7 +142,7 @@ async function world8611({ twoRows = false }: { twoRows?: boolean } = {}) {
   const dd = await card('DARK DENIM', 'DARK DENIM');
   const jb = await card('19-5414 TCX', 'JUNE BUG 19-5414 TCX');
   const mg = await card('MIXED GRAY R-5', 'MIXED GRAY R-5');
-  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'JOGGERS PANT', branchId: 'b1', createdBy: 'u1' } });
+  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'JOGGERS PANT', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1' } });
   const lines: [string, number, string][] = [['F1', fabric[0], dd.id], ['F1', fabric[0], jb.id], ['F1', fabric[0], mg.id], ['F2', fabric[1], dd.id]];
   for (const [i, [variant, inv, cc]] of lines.entries()) {
     await prisma.styleBomLine.create({ data: { styleCardId: style.id, lineType: 'fabric', sortOrder: i, fabricInventoryId: inv, variant, colorCardId: cc, quantity: variant === 'F1' ? 0.85 : 0.05, unitPrice: 2, wastePct: 4, mainFabric: false } as any });
@@ -402,7 +402,7 @@ async function world8605(quantities: { f1: number; f2: number }) {
   const dd = await card('DARK DENIM', 'DARK DENIM');
   const nb = await card('NAVY BLUE', 'NAVY BLUE TCX 041621');
   const ot = await card('OXFORD TAN 15-1306 TCX', 'OXFORD TAN 15-1306 TCX');
-  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'test2', branchId: 'b1', createdBy: 'u1' } });
+  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'test2', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1' } });
   const lines: [string, string, number][] = [['F1', dd.id, quantities.f1], ['F2', nb.id, quantities.f2], ['F2', ot.id, quantities.f2]];
   for (const [i, [variant, cc, qty]] of lines.entries()) {
     await prisma.styleBomLine.create({ data: { styleCardId: style.id, lineType: 'fabric', sortOrder: i, fabricInventoryId: inv, fabricCode: 'FABRIC-00003', variant, colorCardId: cc, quantity: qty, unitPrice: 0, wastePct: 0, mainFabric: false } as any });

@@ -5,7 +5,8 @@ import { sanitizeRawRow } from './raw-row.util';
 import { assertOwnedChild, assertOwnedRow, currentLegacyCompany } from './legacy-company-scope';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges } from '../audit/audit.service';
 import { WORK_ORDER_SCREEN_KEY } from './work-order.service';
-import { screenKeyFor } from './inventory-receipt.service';
+import { screenKeyFor } from './inventory-receipt.service';
+import { cardOfLegacyCompanySql } from '../plm/plm-card-scope';
 
 // Received Allocation — NOT a new entity, NOT a second allocation system. IM_ItemAllocation /
 // IM_ItemAllocationHistory are real, pre-existing legacy tables (confirmed live via
@@ -130,7 +131,7 @@ export class ItemAllocationService {
       LEFT JOIN "MD_UnitSetItem" usi ON usi."RecId" = ri."UnitId"
       LEFT JOIN "MA_WorkOrderItem" wi ON wi."RecId" = ri."WorkOrderReceiptItemId" AND wi."IsDeleted" = 0
       LEFT JOIN "MA_WorkOrder" wo ON wo."RecId" = wi."WorkOrderId" AND wo."IsDeleted" = 0
-      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId"
+      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')}
       LEFT JOIN "ColorCard" cc ON cc.id = ri."ColorCardId"
       LEFT JOIN LATERAL (
         SELECT SUM(rl."Quantity") as "returnedQty" FROM "IM_ReceiptItem" rl
@@ -244,7 +245,7 @@ export class ItemAllocationService {
       FROM "IM_ItemAllocation" a
       LEFT JOIN "MA_WorkOrderItem" wi ON wi."RecId" = a."WorkOrderItemId"
       LEFT JOIN "MA_WorkOrder" wo ON wo."RecId" = wi."WorkOrderId"
-      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId"
+      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')}
       LEFT JOIN "FI_Account" cust ON cust."RecId" = wo."CurrentAccountId"
       LEFT JOIN "MA_Requirement" rq ON rq."RecId" = a."RequirementId"
       LEFT JOIN "ColorCard" rcc ON rcc.id = rq."ColorCardId"

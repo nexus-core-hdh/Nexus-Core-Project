@@ -15,23 +15,29 @@ export class SharingController {
 
   // ── Authenticated sharing management ─────────────────────────────────────────
 
+  // Each route checks the docket (or the share link's docket) is the user's company's first — 404 otherwise,
+  // like a missing one (docket-scope.ts).
   @Post('dockets/:id/share-links')
-  createShareLink(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) {
+  async createShareLink(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) {
+    await this.svc.assertDocketInCompany(id, u);
     return this.svc.createShareLink(id, dto, u.id);
   }
 
   @Get('dockets/:id/share-links')
-  listShareLinks(@Param('id') id: string) {
+  async listShareLinks(@Param('id') id: string, @CurrentUser() u: any) {
+    await this.svc.assertDocketInCompany(id, u);
     return this.svc.listShareLinks(id);
   }
 
   @Get('dockets/:id/buyer-access-log')
-  getBuyerAccessLog(@Param('id') id: string) {
+  async getBuyerAccessLog(@Param('id') id: string, @CurrentUser() u: any) {
+    await this.svc.assertDocketInCompany(id, u);
     return this.svc.getBuyerAccessLog(id);
   }
 
   @Post('dockets/:id/external-review')
-  createExternalReview(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) {
+  async createExternalReview(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) {
+    await this.svc.assertDocketInCompany(id, u);
     return this.svc.createExternalReview(id, dto, u.id);
   }
 
@@ -42,12 +48,14 @@ export class SharingController {
   }
 
   @Delete('dockets/share-links/:linkId')
-  deactivateShareLink(@Param('linkId') linkId: string) {
+  async deactivateShareLink(@Param('linkId') linkId: string, @CurrentUser() u: any) {
+    await this.svc.assertShareLinkInCompany(linkId, u);
     return this.svc.deactivateShareLink(linkId);
   }
 
   @Patch('dockets/share-links/:linkId')
-  updateShareLink(@Param('linkId') linkId: string, @Body() dto: any) {
+  async updateShareLink(@Param('linkId') linkId: string, @Body() dto: any, @CurrentUser() u: any) {
+    await this.svc.assertShareLinkInCompany(linkId, u);
     return this.svc.updateShareLink(linkId, dto);
   }
 

@@ -4,7 +4,7 @@
 // ProcessCard.legacyProcessId links, Route Cards, Style Cards, Work Orders and entries — modelled
 // on the live STANDARD ROUTE (Knitting / Sewing / Garment Dyeing / Printing / Packing, where only
 // Sewing has a legacy process, under another code). Route Card master data is only created here.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, test } from 'node:test';
@@ -40,7 +40,8 @@ before(async () => {
   };
   svc = new OrderManufacturingService(prisma, audit, new WorkOrderService(prisma, audit, lookup), cuttingStub as any, { resolveBomLines: async () => [] } as any);
   companyId = (await prisma.company.create({ data: { name: `OM Route ${RUN}` } })).id;
-  const branchId = (await prisma.branch.create({ data: { name: 'OMR', companyId } })).id;
+  // Style Cards linked from legacy company 1's Work Orders must be that company's (plm-card-scope.ts).
+  const branchId = await legacyCompanyOneBranchId(prisma);
 
   // Legacy process master (what entries store).
   const maProcess = (code: string, name: string, deleted = 0) => one(Prisma.sql`INSERT INTO "MA_Process" ("ProcessCode", "ProcessName", "IsDeleted") VALUES (${code}, ${name}, ${deleted}) RETURNING "RecId" as id`);

@@ -7,6 +7,7 @@ import { CuttingCardService } from './cutting-card.service';
 import { FabricYarnRequirementsService } from './fabric-yarn-requirements.service';
 import { sanitizeRawRow } from './raw-row.util';
 import { assertOwnedRow, assertRefsSameCompany } from './legacy-company-scope';
+import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 import { assertAllNonNegative } from './numeric-guards.util';
 
 // Order Manufacturing Entry — MenuItem.href, same screenKey convention every audited screen uses.
@@ -189,7 +190,8 @@ export class OrderManufacturingService {
       .map((r: any) => ({ id: Number(r.id), code: (r.code as string | null) ?? null, name: (r.name as string | null) ?? null }));
     const wo = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT "StyleCardId" as "styleCardId" FROM "MA_WorkOrder" WHERE "RecId" = ${workOrderId} AND "IsDeleted" = 0`);
     if (!wo[0]) throw new NotFoundException('Work order not found');
-    const styleCardId = wo[0].styleCardId as string | null;
+    // Only the company's own Style Card's Route (an older link to another company's card counts as no route).
+    const styleCardId = await ownStyleCardIdForRequest(this.prisma, wo[0].styleCardId as string | null);
     const routes = styleCardId ? await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT rc."id", rc."code", rc."name" FROM "StyleCard" sc JOIN "RouteCard" rc ON rc."id" = sc."bomRouteCardId" WHERE sc."id" = ${styleCardId}`) : [];
     const route = routes[0] ? { id: String(routes[0].id), code: String(routes[0].code), name: String(routes[0].name) } : null;
@@ -397,9 +399,10 @@ export class OrderManufacturingService {
       this.accountNames([wo.currentAccountId]),
     ]);
     const processId = processIdParam ?? (rawProc[0]?.pid != null ? Number(rawProc[0].pid) : null);
+    const ownStyle = await ownStyleCardIdForRequest(this.prisma, wo.styleCardId); // never another company's card
     const [process, style] = await Promise.all([
       this.processInfo(processId),
-      wo.styleCardId ? this.prisma.styleCard.findUnique({ where: { id: wo.styleCardId }, select: { id: true, styleNumber: true, title: true, attachments: true } }) : Promise.resolve(null),
+      ownStyle ? this.prisma.styleCard.findUnique({ where: { id: ownStyle }, select: { id: true, styleNumber: true, title: true, attachments: true } }) : Promise.resolve(null),
     ]);
     const att = Array.isArray(style?.attachments) ? (style!.attachments as any[]) : [];
     const image = att.find((a) => typeof a?.type === 'string' && a.type.startsWith('image/') && a.url);

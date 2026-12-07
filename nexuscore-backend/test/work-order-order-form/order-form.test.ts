@@ -3,7 +3,7 @@
 // (`npm run test:order-form`); every test seeds its own Work Orders, like the Cutting suite. Checks
 // each section against the rows it is built from, that two Work Orders never mix, and that the
 // standard Order Form report validates, runs, prompts and exports through the Report Builder.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, test } from 'node:test';
@@ -324,7 +324,8 @@ test('invalid section column settings are rejected with the section named', asyn
 
 /** A Work Order linked to a Style Card that has one Ornament line (the Embellishment Details source). */
 async function seedStyleWorkOrder() {
-  const branch = await prisma.branch.create({ data: { companyId, name: `Order Form ${RUN} ${++seq}` } });
+  // Style Cards linked from legacy company 1's Work Orders must be that company's (plm-card-scope.ts).
+  const branch = { id: await legacyCompanyOneBranchId(prisma) };
   const style = await prisma.styleCard.create({
     data: {
       styleNumber: uniq('SC-'), title: 'Sweat', category: 'Sweatshirt', customerStyleNo: 'CS-21634', branchId: branch.id, createdBy: 'order-form-test',

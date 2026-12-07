@@ -7,6 +7,7 @@ import { AuditService, AUDIT_ACTIONS, hasRealChanges } from '../audit/audit.serv
 import { screenKeyFor } from './inventory-receipt.service';
 import { FabricYarnRequirementsService } from './fabric-yarn-requirements.service';
 import { FabricYarnRecipeService } from './fabric-yarn-recipe.service';
+import { cardOfLegacyCompanySql } from '../plm/plm-card-scope';
 
 // Generate Serial Cards for a FABRIC receipt line — backed by the real, pre-existing
 // IM_SerialCard / IM_SerialTransaction tables (confirmed via a live schema audit: 49 and 14
@@ -50,7 +51,7 @@ const PRODUCTION_SELECT = Prisma.sql`
   comp."CompositionName" as "fabricComposition", gsm."FinishGSMName" as "fabricGsm",
   it."FWidth" as "fabricWidth", it."FWeight" as "fabricWeight"`;
 const PRODUCTION_JOINS = Prisma.sql`
-  LEFT JOIN "StyleCard" stc ON stc.id = wo."StyleCardId"
+  LEFT JOIN "StyleCard" stc ON stc.id = wo."StyleCardId" AND ${cardOfLegacyCompanySql('stc', 'wo."CompanyId"')}
   LEFT JOIN "MD_Composition" comp ON comp."RecId"::text = it."UD_FabComposition"
   LEFT JOIN "MD_FinishGSM" gsm ON gsm."RecId"::text = it."UD_FabGSM"`;
 

@@ -1,10 +1,15 @@
 import { Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { v4 as uuidv4 } from 'uuid';
+import { assertBranchRowInCompany, type ScopeUser } from '../plm/plm-card-scope';
+import { assertShareLinkInCompany } from './docket-scope';
 
 @Injectable()
 export class SharingService {
   constructor(private readonly prisma: PrismaService) {}
+
+  async assertDocketInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'docket', id, user, 'Docket not found'); }
+  async assertShareLinkInCompany(id: string, user: ScopeUser) { await assertShareLinkInCompany(this.prisma, id, user); }
 
   // ── Share Links ───────────────────────────────────────────────────────────────
 
@@ -208,7 +213,12 @@ export class SharingService {
       throw new UnauthorizedException('Share link has expired');
     }
 
-    const doc = await this.prisma.docketDocument.findUnique({ where: { id: docId } });
+    // Only a document the link actually shares: the latest file of an approved item of THIS link's docket (and, when
+    // the link names its items, one of those) — never another docket's (or another company's) document by its id.
+    const allowedItems = Array.isArray(shareLink.allowedItems) && (shareLink.allowedItems as unknown[]).length ? (shareLink.allowedItems as unknown[]).map(String) : null;
+    const doc = await this.prisma.docketDocument.findFirst({
+      where: { id: String(docId ?? ''), isLatest: true, docketItem: { docketId: shareLink.docketId, status: 'approved', ...(allowedItems ? { id: { in: allowedItems } } : {}) } },
+    });
     if (!doc) throw new NotFoundException('Document not found');
 
     await this.prisma.shareLinkAccessLog.create({

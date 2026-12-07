@@ -4,7 +4,7 @@
 // ReportExportService — the same calls the report view makes, whether it was opened from Manage
 // Reports or from the Packing List screen's Print Packing List button. Throwaway test database only
 // (`npm run test:packing-list-report`); every test seeds its own Work Order and Packing List.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import { after, before, describe, test } from 'node:test';
@@ -81,7 +81,8 @@ after(async () => { await prisma.$disconnect(); });
 /** A Work Order with a Style Card and Manufacturing Quantities ([color, size, qty] in Order sequence). */
 async function workOrder(variants: [string, string, number][]) {
   const customer = await one(Prisma.sql`INSERT INTO "FI_Account" ("CompanyId", "CurrentAccountCode", "CurrentAccountName", "IsDeleted") VALUES (1, ${uniq('C')}, 'Harness Customer', 0) RETURNING "RecId" as id`);
-  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('ST'), title: 'Harness Sweat', branchId, createdBy: 'test' } });
+  // The Work Order is legacy company 1's, so its Style Card is on that company's branch (plm-card-scope.ts).
+  const style = await prisma.styleCard.create({ data: { styleNumber: uniq('ST'), title: 'Harness Sweat', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'test' } });
   const no = uniq('W/O');
   const id = await one(Prisma.sql`
     INSERT INTO "MA_WorkOrder" ("CompanyId", "WorkOrderNo", "CurrentAccountId", "CustomerOrderNo", "StyleCardId", "IsDeleted")

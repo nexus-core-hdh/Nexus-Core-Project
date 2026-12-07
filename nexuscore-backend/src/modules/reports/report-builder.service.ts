@@ -122,6 +122,48 @@ export interface ReportResult {
   notice?: string | null;
 }
 
+// ── Company ownership of related records ─────────────────────────────────────────────────────────
+// A report's base rows are scoped to the user's branch / company (scope()), but a related record reached through a
+// column's path (a Sample Card's Style Card, a Style Card's department, customer, mood board, ...) may — through an
+// older cross-company link — be another company's. The same rule as the PLM screens (plm-card-scope.ts): a record with
+// a branchId belongs to that branch's company (an unbranched one, where the schema allows it, is shared); a record with
+// a companyId belongs to that company (NULL = shared). Another company's related record is treated as no record at
+// all: its values are never read into a row (preview and export alike), filters never match through it, and counts of
+// related rows include only the company's own. Read from the Prisma schema, so every source and relation is covered.
+type Ownership = { column: 'branchId' | 'companyId'; nullable: boolean };
+interface OwnerContext { companyId: string; branches: string[] }
+const ownershipCache = new Map<string, Ownership | null>();
+function ownershipOf(modelName: string | undefined): Ownership | null {
+  if (!modelName) return null;
+  if (!ownershipCache.has(modelName)) {
+    const m = Prisma.dmmf.datamodel.models.find((x) => x.name === modelName);
+    // String columns only: an Int companyId is a Legacy ERP company number, not a NexusCore company.
+    const f = m?.fields.find((x) => x.kind === 'scalar' && x.type === 'String' && x.name === 'branchId')
+      ?? m?.fields.find((x) => x.kind === 'scalar' && x.type === 'String' && x.name === 'companyId');
+    ownershipCache.set(modelName, f ? { column: f.name as Ownership['column'], nullable: !f.isRequired } : null);
+  }
+  return ownershipCache.get(modelName)!;
+}
+/** The model reached by each relation of `rels`, starting from the delegate `model` (e.g. 'sampleCard'). */
+function relationModels(model: string, rels: string[]): (string | undefined)[] {
+  const models = Prisma.dmmf.datamodel.models;
+  let current = models.find((m) => m.name === model[0].toUpperCase() + model.slice(1));
+  return rels.map((rel) => {
+    const f = current?.fields.find((x) => x.name === rel && x.kind === 'object');
+    current = models.find((m) => m.name === f?.type);
+    return current?.name;
+  });
+}
+function ownerWhere(o: Ownership, ctx: OwnerContext): Record<string, unknown> {
+  const own = o.column === 'branchId' ? { branchId: { in: ctx.branches } } : { companyId: ctx.companyId };
+  return o.nullable ? { OR: [own, { [o.column]: null }] } : own;
+}
+function isOwn(record: any, o: Ownership, ctx: OwnerContext): boolean {
+  const v = record?.[o.column];
+  if (v === null || v === undefined) return o.nullable;
+  return o.column === 'branchId' ? ctx.branches.includes(v) : v === ctx.companyId;
+}
+
 /** Nullability along a field's path, read from the Prisma schema itself. */
 function pathInfo(model: string, path: string[]) {
   const models = Prisma.dmmf.datamodel.models;
@@ -582,6 +624,8 @@ export class ReportBuilderService {
 
     const conditions: unknown[] = [];
     const appliedFilters: string[] = [];
+    // Related records of another company never match a filter (see ownershipOf).
+    const owner = source.kind !== 'sql' ? await this.ownerContext(user) : undefined;
     for (const f of def.filters ?? []) {
       const field = fieldByKey.get(f.field);
       if (!field) continue;
@@ -590,7 +634,7 @@ export class ReportBuilderService {
       const value2 = String(supplied.value2 ?? '').trim();
       // An unanswered prompt filter means "no restriction".
       if (!VALUELESS_OPERATORS.has(f.operator) && (!value || (f.operator === 'between' && !value2))) continue;
-      conditions.push(this.condition(source, field, f.operator, value, value2));
+      conditions.push(this.condition(source, field, f.operator, value, value2, owner));
       appliedFilters.push(
         `${field.label} ${OPERATOR_LABEL[f.operator] ?? f.operator}${VALUELESS_OPERATORS.has(f.operator) ? '' : ` ${value}${f.operator === 'between' ? ` and ${value2}` : ''}`}`,
       );
@@ -915,24 +959,31 @@ export class ReportBuilderService {
   }
 
   /** A filter condition in the source's own query language (Prisma where-object or SQL). */
-  private condition(source: ReportSource, field: ReportField, operator: string, value: string, value2: string): unknown {
+  private condition(source: ReportSource, field: ReportField, operator: string, value: string, value2: string, owner?: OwnerContext): unknown {
     if (source.kind === 'document') throw new BadRequestException('Document reports have no query conditions'); // handled by executeDocument
     return source.kind === 'sql'
       ? sqlCondition(field, operator, value, value2)
-      : this.toCondition(source.model, field, operator, value, value2);
+      : this.toCondition(source.model, field, operator, value, value2, owner);
+  }
+
+  /** The user's company and its branches — what "own" means for related records (ownershipOf). */
+  private async ownerContext(user: ReportUser): Promise<OwnerContext> {
+    const branches = await this.prisma.branch.findMany({ where: { companyId: user.companyId }, select: { id: true } });
+    return { companyId: user.companyId, branches: branches.map((b) => b.id) };
   }
 
   private async fetchPrisma(
     source: PrismaReportSource, fields: ReportField[], conditions: Record<string, unknown>[],
     sorts: { field: ReportField; direction: 'asc' | 'desc' }[], take: number, user: ReportUser,
   ): Promise<Record<string, unknown>[]> {
+    const owner = await this.ownerContext(user);
     const records: any[] = await (this.prisma as any)[source.model].findMany({
       where: { AND: [await this.scope(user, source), ...conditions] },
-      select: this.toSelect(fields),
+      select: this.toSelect(fields, source.model, owner),
       orderBy: sorts.map((s) => this.toOrderBy(s.field, s.direction)),
       take,
     });
-    return records.map((r) => Object.fromEntries(fields.map((f) => [f.key, this.readValue(r, f)])));
+    return records.map((r) => Object.fromEntries(fields.map((f) => [f.key, this.readValue(r, f, source.model, owner)])));
   }
 
   private async fetchSql(
@@ -979,40 +1030,57 @@ export class ReportBuilderService {
     return source.scope.reduceRight<Record<string, unknown>>((inner, rel) => ({ [rel]: { is: inner } }), condition);
   }
 
-  private toSelect(fields: ReportField[]) {
+  /** `model` + `owner`: each related record also selects its owner column (read back by readValue), and counts of
+   *  related rows count only the company's own (ownershipOf). */
+  private toSelect(fields: ReportField[], model?: string, owner?: OwnerContext) {
     const select: Record<string, any> = { id: true };
     for (const f of fields) {
       if (f.countOf) {
         select._count ??= { select: {} };
-        select._count.select[f.countOf] = true;
+        const o = model && owner ? ownershipOf(relationModels(model, [f.countOf])[0]) : null;
+        select._count.select[f.countOf] = o && owner ? { where: ownerWhere(o, owner) } : true;
         continue;
       }
       for (const path of f.compute ? f.compute.deps : [f.path!]) {
+        const targets = model ? relationModels(model, path.slice(0, -1)) : [];
         let node = select;
-        for (const rel of path.slice(0, -1)) {
+        path.slice(0, -1).forEach((rel, i) => {
           if (node[rel] === true || !node[rel]) node[rel] = { select: {} };
           node = node[rel].select;
-        }
+          const o = owner ? ownershipOf(targets[i]) : null;
+          if (o) node[o.column] = true;
+        });
         node[path[path.length - 1]] = true;
       }
     }
     return select;
   }
 
-  private readValue(record: any, field: ReportField): unknown {
+  private readValue(record: any, field: ReportField, model?: string, owner?: OwnerContext): unknown {
     if (field.compute) {
       const values = field.compute.deps.map((path) => {
-        const v = this.normalizeValue(this.readPath(record, path));
+        const v = this.normalizeValue(this.readPath(record, path, model, owner));
         return typeof v === 'number' ? v : 0;
       });
       const result = field.compute.fn(values);
       return Number.isFinite(result) ? result : null;
     }
-    return this.normalizeValue(field.countOf ? record?._count?.[field.countOf] : this.readPath(record, field.path!));
+    return this.normalizeValue(field.countOf ? record?._count?.[field.countOf] : this.readPath(record, field.path!, model, owner));
   }
 
-  private readPath(record: any, path: string[]) {
-    return path.reduce((v: any, key) => (v === null || v === undefined ? v : v[key]), record);
+  /** Follows the path; a related record of another company reads as missing (null) — its values are never returned. */
+  private readPath(record: any, path: string[], model?: string, owner?: OwnerContext) {
+    const targets = model && owner ? relationModels(model, path.slice(0, -1)) : [];
+    let v: any = record;
+    for (let i = 0; i < path.length; i++) {
+      if (v === null || v === undefined) return v;
+      v = v[path[i]];
+      if (i < path.length - 1 && owner && v !== null && v !== undefined) {
+        const o = ownershipOf(targets[i]);
+        if (o && !isOwn(v, o, owner)) return null;
+      }
+    }
+    return v;
   }
 
   private normalizeValue(raw: any): unknown {
@@ -1029,14 +1097,38 @@ export class ReportBuilderService {
     return path.slice(0, -1).reduceRight<Record<string, unknown>>((inner, rel) => ({ [rel]: inner }), { [path[path.length - 1]]: direction });
   }
 
-  /** Wraps a scalar condition in its relation chain: ['customer','name'] → { customer: { is: { name: cond } } }. */
-  private wrap(path: string[], condition: unknown): Record<string, unknown> {
-    return path.slice(0, -1).reduceRight<Record<string, unknown>>((inner, rel) => ({ [rel]: { is: inner } }), { [path[path.length - 1]]: condition });
+  /** Wraps a scalar condition in its relation chain: ['customer','name'] → { customer: { is: { name: cond } } }.
+   *  With `owner`, each related record must also be the company's own (ownershipOf). */
+  private wrap(path: string[], condition: unknown, model?: string, owner?: OwnerContext): Record<string, unknown> {
+    const rels = path.slice(0, -1);
+    const targets = model && owner ? relationModels(model, rels) : [];
+    return rels.reduceRight<Record<string, unknown>>((inner, rel, i) => {
+      const o = owner ? ownershipOf(targets[i]) : null;
+      return { [rel]: { is: o && owner ? { AND: [inner, ownerWhere(o, owner)] } : inner } };
+    }, { [path[path.length - 1]]: condition });
   }
 
-  private toCondition(model: string, field: ReportField, operator: string, value: string, value2: string): Record<string, unknown> {
+  private toCondition(model: string, field: ReportField, operator: string, value: string, value2: string, owner?: OwnerContext): Record<string, unknown> {
     const path = field.path!;
-    const wrap = (cond: unknown) => this.wrap(path, cond);
+    const wrap = (cond: unknown) => this.wrap(path, cond, model, owner);
+    // A related record of another company counts as missing: "is empty" matches it.
+    const foreign = (): Record<string, unknown>[] => {
+      if (!owner) return [];
+      const rels = path.slice(0, -1);
+      const targets = relationModels(model, rels);
+      const out: Record<string, unknown>[] = [];
+      rels.forEach((rel, i) => {
+        const o = ownershipOf(targets[i]);
+        if (!o) return;
+        const prefix = rels.slice(0, i);
+        const prefixTargets = targets.slice(0, i);
+        out.push(prefix.reduceRight<Record<string, unknown>>((inner, r, j) => {
+          const po = ownershipOf(prefixTargets[j]);
+          return { [r]: { is: po ? { AND: [inner, ownerWhere(po, owner)] } : inner } };
+        }, { [rel]: { is: { NOT: ownerWhere(o, owner) } } }));
+      });
+      return out;
+    };
     const empty = (): Record<string, unknown> => {
       const { nullable, firstOptional } = pathInfo(model, path);
       const options: Record<string, unknown>[] = [];
@@ -1046,6 +1138,7 @@ export class ReportBuilderService {
       if (firstOptional >= 0) {
         options.push(path.slice(0, firstOptional).reduceRight<Record<string, unknown>>((inner, rel) => ({ [rel]: { is: inner } }), { [path[firstOptional]]: { is: null } }));
       }
+      options.push(...foreign());
       // A required, non-text value can never be empty: match nothing.
       return options.length ? { OR: options } : { id: { in: [] } };
     };

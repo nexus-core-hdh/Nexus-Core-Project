@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameCompany, currentLegacyCompany, legacyStampSql } from './legacy-company-scope';
+import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 import { sanitizeRawRow } from './raw-row.util';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { assertAllNonNegative } from './numeric-guards.util';
@@ -214,7 +215,8 @@ export class WorkOrderService {
       projectId: byKey('project'),
       brokerId: byKey('current-account'),
       styleCardId: async (id) => {
-        const sc = await this.prisma.styleCard.findUnique({ where: { id: String(id) }, select: { styleNumber: true, title: true } }).catch(() => null);
+        const own = await this.ownStyleCard(id); // another company's Style Card (an older link) is never named
+        const sc = own ? await this.prisma.styleCard.findUnique({ where: { id: own }, select: { styleNumber: true, title: true } }).catch(() => null) : null;
         return sc ? { code: sc.styleNumber, name: sc.title } : null;
       },
       costingSheetId: async (id) => {
@@ -241,6 +243,13 @@ export class WorkOrderService {
   /** The caller's legacy company id (company isolation: Work Orders are always one company's own). */
   private async cid(): Promise<number> {
     return (await currentLegacyCompany(this.prisma)).legacyCompanyId;
+  }
+
+  /** The Style Card id when it is the caller's company's own, else null — a Work Order's older link to another
+   *  company's Style Card (from before company isolation) is treated as no Style Card: nothing of that card is
+   *  read, shown, compared or copied (plm-card-scope.ts). */
+  async ownStyleCard(styleCardId: unknown): Promise<string | null> {
+    return ownStyleCardIdForRequest(this.prisma, styleCardId);
   }
 
   /** A Work Order of the caller's company, else 404 — guards every child read/write by Work Order id. */
@@ -279,7 +288,9 @@ export class WorkOrderService {
   async list(search?: string, styleCardId?: string, paging: ListPaging | null = null) {
     const cid = await this.cid();
     const searchFilter = search ? Prisma.sql`AND "WorkOrderNo" ILIKE ${`%${search}%`}` : Prisma.sql``;
-    const styleFilter = styleCardId ? Prisma.sql`AND "StyleCardId" = ${styleCardId}` : Prisma.sql``;
+    // Another company's Style Card id matches nothing (Style Card → Order Info shows only the company's own card's orders).
+    const ownStyle = styleCardId ? await this.ownStyleCard(styleCardId) : null;
+    const styleFilter = styleCardId ? (ownStyle ? Prisma.sql`AND "StyleCardId" = ${ownStyle}` : Prisma.sql`AND FALSE`) : Prisma.sql``;
     return runLegacyList(this.prisma, {
       // currentAccountName: display value for a Customized Worklist's "Current Account" column
       // (the raw currentAccountId stays on the row).
@@ -670,7 +681,7 @@ export class WorkOrderService {
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT "StyleCardId" as "styleCardId" FROM "MA_WorkOrder" WHERE "RecId" = ${workOrderId} AND "IsDeleted" = 0
     `);
-    return rows[0]?.styleCardId ?? null;
+    return this.ownStyleCard(rows[0]?.styleCardId ?? null);
   }
 
   // The Style Card's current lines of one type, in Work Order BOM shape (the Transfer mapping),
@@ -796,7 +807,7 @@ export class WorkOrderService {
     // Every Work Order BOM write (BOM tab, C/S Details, Transfer, Requirements edits, Copy Order)
     // comes through here, so this is where the baseline for resolveEffectiveBom is recorded: the
     // lines just written were based on the Style Card as it is now.
-    await this.writeBomBaseline(workOrderId, lineType, header.styleCardId ?? null);
+    await this.writeBomBaseline(workOrderId, lineType, await this.ownStyleCard(header.styleCardId ?? null));
     const after = await this.listStoredBom(workOrderId, lineType);
     if (currentUserId && companyId && hasRealChanges({ lines: before }, { lines: after })) {
       this.audit.recordSafe({
@@ -884,6 +895,7 @@ export class WorkOrderService {
     if (!styleCardId) throw new BadRequestException('styleCardId is required');
     if (lineType && !BOM_LINE_TYPES.includes(lineType)) throw new BadRequestException(`Unknown BOM line type "${lineType}"`);
     await this.get(workOrderId);
+    if (!(await this.ownStyleCard(styleCardId))) throw new NotFoundException('Style card not found');
     const lineTypes = lineType ? [lineType] : [...BOM_LINE_TYPES];
     const styleLines = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType: { in: lineTypes } }, orderBy: { sortOrder: 'asc' } });
     const lines: Record<string, any[]> = {};
@@ -906,6 +918,7 @@ export class WorkOrderService {
   // position.
   async transferBomFromStyleCardForType(workOrderId: number, styleCardId: string, lineType: BomLineType, userId: number) {
     await this.get(workOrderId);
+    if (!(await this.ownStyleCard(styleCardId))) throw new NotFoundException('Style card not found');
     const styleLines = await this.prisma.styleBomLine.findMany({ where: { styleCardId, lineType }, orderBy: { sortOrder: 'asc' } });
     // One line per Style line, in the same order (the caller's implicit-promotion matching depends
     // on position), Variant-2 blank — no Production Color is ever assigned here.

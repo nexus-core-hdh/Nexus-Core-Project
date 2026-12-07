@@ -16,11 +16,12 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { plmApi } from "@/lib/nexuscore-api";
-import { customerApi, uploadApi } from "@/lib/api";
+import { uploadApi } from "@/lib/api";
+import { CustomerAccountField } from "@/components/plm/customer-account-field";
 import { getCurrentUser } from "@/lib/auth";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { Save, FilePlus2, Shirt, Lock, ExternalLink, Wand2, X, Plus, Ruler, Upload, ClipboardPaste, File as FileIcon, ImageOff } from "lucide-react";
+import { Save, FilePlus2, Shirt, Lock, ExternalLink, Wand2, X, Plus, Ruler, Upload, ClipboardPaste, File as FileIcon, ImageOff, Workflow } from "lucide-react";
 import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { useWorkspaceDirty } from "@/hooks/use-workspace-dirty";
 import { useWorkspaceRecordLabel } from "@/hooks/use-workspace-tab-title";
@@ -53,7 +54,7 @@ import { CARD_TAB_ICONS } from "../style-cards/[id]/_components/tab-icons";
 
 import { OptionSelect } from "@/components/ui/option-select";
 import { SamplingFlowWizard } from "./_components/sampling-flow-wizard";
-import { SamplingScheduleSidebar } from "./_components/sampling-schedule-sidebar";
+import { SamplingScheduleSidebar, type SamplingScheduleState } from "./_components/sampling-schedule-sidebar";
 // Sample Card detail — the REAL SampleCard model (plmApi.sampleCards), a genuinely separate,
 // independent record type from StyleCard. Previously this screen silently edited a StyleCard
 // instead (plmApi.styleCards.*) with borrowed BOM/Measurement/Wash&Care tabs that don't exist on
@@ -92,7 +93,7 @@ const emptyHeader = {
   routeCardId: "",
   // General tab parity with Style Card's own general-tab.tsx.
   brand: "", departmentId: "", groupCode: "", gender: "", category: "",
-  customerId: "", customerStyleNo: "", contactPerson: "",
+  currentAccountId: "", customerStyleNo: "", contactPerson: "",
   accessCode: "", specialCode: "",
   designerId: "", representativeId: "", garmentWash: "", garmentDye: "",
   masterSize: "", sizes: [] as string[], colorways: [] as { swatchCardId: string; colorName: string; pantoneCode?: string }[],
@@ -160,6 +161,10 @@ export default function SampleCardDetailPage() {
   const [createdStyleDialog, setCreatedStyleDialog] = useState<{ id: string; styleNumber: string } | null>(null);
   // Start Sampling Flow / Revise (the wizard) and the schedule panel beside the General tab.
   const [flowWizard, setFlowWizard] = useState<{ open: boolean; revise: any | null }>({ open: false, revise: null });
+  // The schedule panel's state (it loads the card's saved flow): the header's Start Sampling Flow follows the panel's
+  // own rule — a saved card, edit mode, the flow tables present, and no active flow yet (otherwise Revise applies).
+  const [flowState, setFlowState] = useState<SamplingScheduleState>("loading");
+  const canStartFlow = !!recordId && !readOnly && flowState === "empty";
   const [flowRefresh, setFlowRefresh] = useState(0);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -182,7 +187,7 @@ export default function SampleCardDetailPage() {
         routeCardId: r.routeCardId || "",
         brand: r.brand || "", departmentId: r.departmentId || "", groupCode: r.groupCode || "",
         gender: r.gender || "", category: r.category || "",
-        customerId: r.customerId || "", customerStyleNo: r.customerStyleNo || "", contactPerson: r.contactPerson || "",
+        currentAccountId: r.currentAccount?.id != null ? String(r.currentAccount.id) : "", customerStyleNo: r.customerStyleNo || "", contactPerson: r.contactPerson || "",
         accessCode: r.accessCode || "", specialCode: r.specialCode || "",
         designerId: r.designerId || "", representativeId: r.representativeId || "",
         garmentWash: r.garmentWash || "", garmentDye: r.garmentDye || "",
@@ -191,7 +196,7 @@ export default function SampleCardDetailPage() {
       setHeader(h);
       lastSavedRef.current = h;
       setRecordId(r.id);
-      setCustomerLabel(r.customer?.name || "");
+      setCustomerLabel(r.currentAccount?.name || r.currentAccount?.code || "");
       setAttachments(Array.isArray(r.attachments) ? r.attachments : []);
       setImages(Array.isArray(r.images) ? r.images : []);
     } catch (e: any) {
@@ -346,7 +351,8 @@ export default function SampleCardDetailPage() {
     groupCode: header.groupCode || undefined,
     gender: header.gender || undefined,
     category: header.category || undefined,
-    customerId: header.customerId || null,
+    // Customer = a Current Account (FI_Account id); the server checks it is one of this company's customers.
+    currentAccountId: header.currentAccountId ? Number(header.currentAccountId) : null,
     customerStyleNo: header.customerStyleNo || undefined,
     contactPerson: header.contactPerson || undefined,
     accessCode: header.accessCode || undefined,
@@ -375,7 +381,7 @@ export default function SampleCardDetailPage() {
         const r: any = await plmApi.sampleCards.update(recordId, buildDto());
         setCard(r);
         lastSavedRef.current = { ...header };
-        setCustomerLabel(r.customer?.name || "");
+        setCustomerLabel(r.currentAccount?.name || r.currentAccount?.code || "");
         toast.success("Updated");
       } else {
         const r: any = await plmApi.sampleCards.create(buildDto());
@@ -520,12 +526,10 @@ export default function SampleCardDetailPage() {
           </Section>
 
           <Section title="Customer Info">
-            <MasterAutocompleteField
-              label="Customer" masterKey="customer" displayValue={customerLabel}
-              fetchOptions={(t) => customerApi.getCustomers({ search: t }).then((r: any) => (Array.isArray(r) ? r : r?.data || []).map((c: any) => ({ id: c.id, name: c.name })))}
-              lookupPath="/crm/customers"
-              onSelect={(o) => { set("customerId", String(o.id)); setCustomerLabel(o.name); }}
-              onClear={() => { set("customerId", ""); setCustomerLabel(""); }}
+            {/* Customer = a Current Account (components/plm/customer-account-field.tsx — the same field as the Style Card's). */}
+            <CustomerAccountField
+              account={header.currentAccountId ? { id: Number(header.currentAccountId), code: null, name: customerLabel } : null}
+              onChange={(a) => { set("currentAccountId", a ? String(a.id) : ""); setCustomerLabel(a ? a.name || a.code || "" : ""); }}
             />
             <FieldText label="Customer Style No" value={header.customerStyleNo} onChange={(v) => set("customerStyleNo", v)} />
             <MasterAutocompleteField label="Contact Person" masterKey="contact-person" displayValue={header.contactPerson || ""}
@@ -765,6 +769,11 @@ export default function SampleCardDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canStartFlow && (
+            <Button variant="outline" size="sm" onClick={startSamplingFlow} data-header-start-flow>
+              <Workflow className="h-3.5 w-3.5 mr-2" />Start Sampling Flow
+            </Button>
+          )}
           <ListButton href={"/plm/sample-cards-list"} />
           <Button variant="outline" size="sm" onClick={newRecord}><FilePlus2 className="h-3.5 w-3.5 mr-2" />New</Button>
           {!readOnly && <Button size="sm" onClick={save} disabled={saving}><Save className="h-3.5 w-3.5 mr-2" />{saving ? "Saving..." : "Save"}</Button>}
@@ -793,6 +802,7 @@ export default function SampleCardDetailPage() {
                 onStart={startSamplingFlow}
                 onRevise={(flow) => setFlowWizard({ open: true, revise: flow })}
                 onCreateStyleCard={() => setCreateStyleConfirmOpen(true)}
+                onStateChange={setFlowState}
               />
             )}
           </div>

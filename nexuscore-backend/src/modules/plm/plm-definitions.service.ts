@@ -5,6 +5,28 @@ import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
 import { randomUUID } from 'crypto';
 import { assertPlmLineProcess, plmLineProcessReady } from './plm-template-line-process';
 import { assertAssignableResources, assertPlmResourceLink, plmResourceLinkReady, readResourceLinks, writeResourceLinks } from './plm-resource-link';
+import {
+  assertBranchChangeInCompany, assertBranchRowInCompany, assertCardLinksInCompany, assertRefsInCompany, branchForCreate, inCompanyBranches,
+  listBranchWhere, OWNED_REFS, SHARED_WHEN_UNBRANCHED, type OwnedRef, type ScopeUser, type SharedAccess,
+} from './plm-card-scope';
+
+// Branch-owned PLM masters (General Definitions): each belongs to the company of its branch (plm-card-scope.ts).
+// A Measurement Chart without a branch is shared — every company reads and links it, none changes it.
+export type MasterModel = 'measurementChart' | 'departmentCard' | 'employeeCard' | 'resourceCard' | 'activityTypeCard' | 'colorCard'
+  | 'brandCard' | 'seasonCard' | 'genderCard' | 'sizeCard' | 'sampleTaskType' | 'routeCard';
+const MASTER_NOT_FOUND: Record<MasterModel, string> = {
+  measurementChart: 'MeasurementChart not found', departmentCard: 'DepartmentCard not found', employeeCard: 'EmployeeCard not found',
+  resourceCard: 'ResourceCard not found', activityTypeCard: 'ActivityTypeCard not found', colorCard: 'ColorCard not found',
+  brandCard: 'BrandCard not found', seasonCard: 'SeasonCard not found', genderCard: 'GenderCard not found', sizeCard: 'SizeCard not found',
+  sampleTaskType: 'SampleTaskType not found', routeCard: 'RouteCard not found',
+};
+/** Records a master links to that must be the same company's. */
+const MASTER_REFS: Partial<Record<MasterModel, Record<string, OwnedRef>>> = {
+  employeeCard: { departmentId: OWNED_REFS.department },
+  activityTypeCard: { departmentId: OWNED_REFS.department, resourceId: OWNED_REFS.resource },
+};
+type MasterUser = ScopeUser & { branchId?: string | null };
+
 
 // Translates a Prisma unique-constraint violation (P2002) into a clean, user-facing message
 // instead of letting the raw Prisma error object (full stack trace, internal file paths) reach
@@ -86,10 +108,35 @@ export class PlmDefinitionsService {
     return { message: 'Deleted' };
   }
 
+  // ── Branch-owned masters: company checks used by every route below (controller) ──────────────
+  /** 404 (as for a missing id) unless the master is the company's; a shared Measurement Chart passes for 'read' only. */
+  async assertMasterInCompany(model: MasterModel, id: string, user: ScopeUser, access: SharedAccess) {
+    await assertBranchRowInCompany(this.prisma, model, id, user, MASTER_NOT_FOUND[model], access);
+  }
+  /** A list / lookup: a requested branch must be the company's (403); else the user's branch; never another company's. */
+  async masterListScope(model: MasterModel, user: MasterUser, requestedBranchId?: string) {
+    return listBranchWhere(this.prisma, user, requestedBranchId, { shared: SHARED_WHEN_UNBRANCHED.has(model) });
+  }
+  /** The data a create may write: its branch is the company's (the one sent, else the user's own) and its links are the company's. */
+  async masterCreateData(model: MasterModel, dto: any, user: MasterUser) {
+    const { id: _id, ...data } = dto ?? {};
+    data.branchId = await branchForCreate(this.prisma, user, data.branchId);
+    await assertRefsInCompany(this.prisma, data, user, MASTER_REFS[model] ?? {});
+    return data;
+  }
+  /** The data an update may write: never another company's branch (nor clearing it), and its links stay the company's. */
+  async masterUpdateData(model: MasterModel, id: string, dto: any, user: ScopeUser) {
+    const saved = await (this.prisma[model] as any).findUnique({ where: { id } });
+    const { id: _id, ...data } = dto ?? {};
+    await assertBranchChangeInCompany(this.prisma, data, user, saved?.branchId);
+    await assertRefsInCompany(this.prisma, data, user, MASTER_REFS[model] ?? {}, saved ?? {});
+    return data;
+  }
+
   // ── Measurement Charts ────────────────────────────────────────────────────────
-  async listMeasurementCharts(branchId?: string) {
+  async listMeasurementCharts(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.measurementChart.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       include: { lines: { include: { measurementDefinition: true } } },
       orderBy: { name: 'asc' },
     });
@@ -132,9 +179,9 @@ export class PlmDefinitionsService {
   }
 
   // ── Department Cards ──────────────────────────────────────────────────────────
-  async listDepartments(branchId?: string) {
+  async listDepartments(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.departmentCard.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       include: { _count: { select: { employees: true, processCards: true } } },
       orderBy: { name: 'asc' },
     });
@@ -142,10 +189,11 @@ export class PlmDefinitionsService {
   async createDepartment(dto: any) {
     return this.prisma.departmentCard.create({ data: dto });
   }
-  async getDepartment(id: string) {
+  /** `user`: only the company's employees are listed (an employee of another company on this department is not). */
+  async getDepartment(id: string, user?: ScopeUser) {
     const r = await this.prisma.departmentCard.findUnique({
       where: { id },
-      include: { employees: true, processCards: true },
+      include: { employees: user ? { where: await inCompanyBranches(this.prisma, user.companyId) } : true, processCards: true },
     });
     if (!r) throw new NotFoundException('DepartmentCard not found');
     return r;
@@ -159,8 +207,8 @@ export class PlmDefinitionsService {
     await this.prisma.departmentCard.delete({ where: { id } });
     return { message: 'Deleted' };
   }
-  async getDepartmentEmployees(id: string) {
-    return this.prisma.employeeCard.findMany({ where: { departmentId: id }, orderBy: { name: 'asc' } });
+  async getDepartmentEmployees(id: string, user?: ScopeUser) {
+    return this.prisma.employeeCard.findMany({ where: { departmentId: id, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) }, orderBy: { name: 'asc' } });
   }
 
   // ── Process Cards ─────────────────────────────────────────────────────────────
@@ -229,10 +277,10 @@ export class PlmDefinitionsService {
   }
 
   // ── Employee Cards ────────────────────────────────────────────────────────────
-  async listEmployees(branchId?: string, departmentId?: string) {
+  async listEmployees(branchId?: string, departmentId?: string, scope?: Record<string, unknown>) {
     return this.prisma.employeeCard.findMany({
       where: {
-        ...(branchId ? { branchId } : {}),
+        ...(scope ?? (branchId ? { branchId } : {})),
         ...(departmentId ? { departmentId } : {}),
       },
       include: { department: { select: { id: true, name: true } } },
@@ -264,9 +312,9 @@ export class PlmDefinitionsService {
   }
 
   // ── Resource Cards ────────────────────────────────────────────────────────────
-  async listResources(branchId?: string, type?: string) {
+  async listResources(branchId?: string, type?: string, scope?: Record<string, unknown>) {
     return this.prisma.resourceCard.findMany({
-      where: { ...(branchId ? { branchId } : {}), ...(type ? { type } : {}) },
+      where: { ...(scope ?? (branchId ? { branchId } : {})), ...(type ? { type } : {}) },
       orderBy: { name: 'asc' },
     });
   }
@@ -289,17 +337,28 @@ export class PlmDefinitionsService {
   }
 
   // ── Study Template Cards ──────────────────────────────────────────────────────
-  async listStudyTemplates(branchId?: string, styleCardId?: string, sampleCardId?: string) {
+  // Study Templates (Style / Sample Card → Study tab) belong to the company of their branch (plm-card-scope.ts):
+  // the list never leaves the user's company (a requested branch must be one of its branches), by-id routes
+  // answer 404 for another company's template, and a template's card / branch must be the company's own.
+  async assertStudyTemplateInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'studyTemplateCard', id, user, 'StudyTemplateCard not found'); }
+
+  async listStudyTemplates(branchId?: string, styleCardId?: string, sampleCardId?: string, user?: ScopeUser) {
+    let company: { branchId: { in: string[] } } | undefined;
+    if (user) {
+      company = await inCompanyBranches(this.prisma, user.companyId);
+      if (branchId && !company.branchId.in.includes(branchId)) throw new ForbiddenException("That branch is not one of your company's branches.");
+    }
     return this.prisma.studyTemplateCard.findMany({
-      where: { ...(branchId ? { branchId } : {}), ...(styleCardId ? { styleCardId } : {}), ...(sampleCardId ? { sampleCardId } : {}) },
+      where: { ...(company ?? {}), ...(branchId ? { branchId } : {}), ...(styleCardId ? { styleCardId } : {}), ...(sampleCardId ? { sampleCardId } : {}) },
       include: {
         lines: { include: { processCard: { select: { id: true, name: true } } }, orderBy: { sequence: 'asc' } },
       },
       orderBy: { name: 'asc' },
     });
   }
-  async createStudyTemplate(dto: any, createdBy: string) {
+  async createStudyTemplate(dto: any, createdBy: string, user?: ScopeUser) {
     const { lines, ...data } = dto;
+    if (user) await assertCardLinksInCompany(this.prisma, data, user);
     return this.prisma.studyTemplateCard.create({
       data: { ...data, createdBy, lines: lines ? { create: lines } : undefined },
       include: { lines: { include: { processCard: true }, orderBy: { sequence: 'asc' } } },
@@ -313,9 +372,10 @@ export class PlmDefinitionsService {
     if (!r) throw new NotFoundException('StudyTemplateCard not found');
     return r;
   }
-  async updateStudyTemplate(id: string, dto: any) {
-    await this.getStudyTemplate(id);
+  async updateStudyTemplate(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getStudyTemplate(id);
     const { lines, ...data } = dto;
+    if (user) await assertCardLinksInCompany(this.prisma, data, user, saved);
     return this.prisma.studyTemplateCard.update({ where: { id }, data });
   }
   async deleteStudyTemplate(id: string) {
@@ -331,14 +391,17 @@ export class PlmDefinitionsService {
     });
   }
   async deleteStudyTemplateLine(templateId: string, lineId: string) {
+    // The line must be on this template (a line id is never trusted on its own).
+    const line = await this.prisma.studyTemplateLine.findFirst({ where: { id: String(lineId ?? ''), studyTemplateId: String(templateId ?? '') }, select: { id: true } });
+    if (!line) throw new NotFoundException('Study template line not found');
     await this.prisma.studyTemplateLine.delete({ where: { id: lineId } });
     return { message: 'Line deleted' };
   }
 
   // ── Activity Type Cards ───────────────────────────────────────────────────────
-  async listActivityTypes(branchId?: string) {
+  async listActivityTypes(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.activityTypeCard.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       include: { department: true, resource: true, process: true, sampleType: true },
       orderBy: { name: 'asc' },
     });
@@ -365,9 +428,9 @@ export class PlmDefinitionsService {
   }
 
   // ── Color Cards ───────────────────────────────────────────────────────────────
-  async listColors(branchId?: string) {
+  async listColors(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.colorCard.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       orderBy: { name: 'asc' },
     });
   }
@@ -390,10 +453,10 @@ export class PlmDefinitionsService {
   }
 
   // ── Brand Cards ───────────────────────────────────────────────────────────────
-  async listBrands(branchId?: string, search?: string) {
+  async listBrands(branchId?: string, search?: string, scope?: Record<string, unknown>) {
     return this.prisma.brandCard.findMany({
       where: {
-        ...(branchId ? { branchId } : {}),
+        ...(scope ?? (branchId ? { branchId } : {})),
         ...(search ? { OR: [{ code: { contains: search, mode: 'insensitive' } }, { name: { contains: search, mode: 'insensitive' } }] } : {}),
       },
       orderBy: { name: 'asc' },
@@ -418,10 +481,10 @@ export class PlmDefinitionsService {
   }
 
   // ── Season Cards ──────────────────────────────────────────────────────────────
-  async listSeasons(branchId?: string, search?: string) {
+  async listSeasons(branchId?: string, search?: string, scope?: Record<string, unknown>) {
     return this.prisma.seasonCard.findMany({
       where: {
-        ...(branchId ? { branchId } : {}),
+        ...(scope ?? (branchId ? { branchId } : {})),
         ...(search ? { OR: [{ code: { contains: search, mode: 'insensitive' } }, { name: { contains: search, mode: 'insensitive' } }] } : {}),
       },
       orderBy: { name: 'asc' },
@@ -446,10 +509,10 @@ export class PlmDefinitionsService {
   }
 
   // ── Gender Cards ──────────────────────────────────────────────────────────────
-  async listGenders(branchId?: string, search?: string) {
+  async listGenders(branchId?: string, search?: string, scope?: Record<string, unknown>) {
     return this.prisma.genderCard.findMany({
       where: {
-        ...(branchId ? { branchId } : {}),
+        ...(scope ?? (branchId ? { branchId } : {})),
         ...(search ? { OR: [{ code: { contains: search, mode: 'insensitive' } }, { name: { contains: search, mode: 'insensitive' } }] } : {}),
       },
       orderBy: { name: 'asc' },
@@ -474,10 +537,10 @@ export class PlmDefinitionsService {
   }
 
   // ── Size Cards ────────────────────────────────────────────────────────────────
-  async listSizes(branchId?: string, search?: string) {
+  async listSizes(branchId?: string, search?: string, scope?: Record<string, unknown>) {
     return this.prisma.sizeCard.findMany({
       where: {
-        ...(branchId ? { branchId } : {}),
+        ...(scope ?? (branchId ? { branchId } : {})),
         ...(search ? { OR: [{ code: { contains: search, mode: 'insensitive' } }, { name: { contains: search, mode: 'insensitive' } }] } : {}),
       },
       orderBy: { sequence: 'asc' },
@@ -524,9 +587,9 @@ export class PlmDefinitionsService {
   }
 
   // ── Sample Task Types ─────────────────────────────────────────────────────────
-  async listSampleTaskTypes(branchId?: string) {
+  async listSampleTaskTypes(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.sampleTaskType.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       orderBy: { sequence: 'asc' },
     });
   }
@@ -549,9 +612,9 @@ export class PlmDefinitionsService {
   }
 
   // ── Route Cards ───────────────────────────────────────────────────────────────
-  async listRouteCards(branchId?: string) {
+  async listRouteCards(branchId?: string, scope?: Record<string, unknown>) {
     return this.prisma.routeCard.findMany({
-      where: branchId ? { branchId } : undefined,
+      where: scope ?? (branchId ? { branchId } : undefined),
       include: { lines: { include: { process: true }, orderBy: { sequence: 'asc' } } },
       orderBy: { name: 'asc' },
     });
@@ -588,10 +651,18 @@ export class PlmDefinitionsService {
     await this.getRouteCard(routeCardId);
     return this.prisma.routeCardLine.create({ data: { ...dto, routeCardId }, include: { process: true } });
   }
-  async updateRouteCardLine(lineId: string, dto: any) {
-    return this.prisma.routeCardLine.update({ where: { id: lineId }, data: dto, include: { process: true } });
+  /** `routeCardId` (the route in the address): the line must be that route's — never another route's line by its id. */
+  async updateRouteCardLine(lineId: string, dto: any, routeCardId?: string) {
+    if (routeCardId !== undefined) await this.assertRouteLine(routeCardId, lineId);
+    const { id: _id, routeCardId: _r, ...data } = dto ?? {};
+    return this.prisma.routeCardLine.update({ where: { id: lineId }, data: routeCardId !== undefined ? data : dto, include: { process: true } });
   }
-  async deleteRouteCardLine(lineId: string) {
+  private async assertRouteLine(routeCardId: string, lineId: string) {
+    const line = await this.prisma.routeCardLine.findFirst({ where: { id: String(lineId ?? ''), routeCardId: String(routeCardId ?? '') }, select: { id: true } });
+    if (!line) throw new NotFoundException('Route line not found');
+  }
+  async deleteRouteCardLine(lineId: string, routeCardId?: string) {
+    if (routeCardId !== undefined) await this.assertRouteLine(routeCardId, lineId);
     await this.prisma.routeCardLine.delete({ where: { id: lineId } });
     return { message: 'Line deleted' };
   }

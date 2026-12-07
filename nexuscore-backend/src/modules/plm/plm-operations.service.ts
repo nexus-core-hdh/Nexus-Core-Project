@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { PrismaService } from '../../prisma/prisma.service';
 import { MessagingService } from '../../messaging/messaging.service';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
+import { assertBranchRowInCompany, assertCardInCompany, assertCardLinksInCompany, assertEntityInCompany, branchForCreate, docketTemplateScopeForBranch, DOCKET_TEMPLATE_OWN_FIRST, hideForeignCards, inCompanyBranches, listBranchWhere, type ScopeUser } from './plm-card-scope';
 
 @Injectable()
 export class PlmOperationsService {
@@ -22,8 +23,15 @@ export class PlmOperationsService {
     return `${prefix}-${year}-${String(seq).padStart(3, '0')}`;
   }
 
+  // ── Company ownership (plm-card-scope.ts) ─────────────────────────────────────────────────────
+  // PLM Orders and Tasks belong to the company of their branch; the controller checks it on every by-id route
+  // (404 like a missing record). Their Style / Sample / Product Card, PLM Order and branch must be the
+  // company's own when a save sets or changes them; another company's card is never shown nested in them.
+  async assertOrderInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'plmOrder', id, user, 'PLM Order not found'); }
+  async assertTaskInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'plmTask', id, user, 'PLM Task not found'); }
+
   // ── PLM Orders ────────────────────────────────────────────────────────────────
-  async listOrders(branchId: string, q?: Record<string, string>) {
+  async listOrders(branchId: string, q?: Record<string, string>, user?: ScopeUser) {
     const where: any = { branchId };
     if (q?.status) where.status = q.status;
     if (q?.buyerName) where.buyerName = { contains: q.buyerName, mode: 'insensitive' };
@@ -48,10 +56,11 @@ export class PlmOperationsService {
       }),
       this.prisma.plmOrder.count({ where }),
     ]);
-    return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
+    return { data: user ? await hideForeignCards(this.prisma, user.companyId, data, 'styleCard') : data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createOrder(dto: any, branchId: string, createdBy: string) {
+  async createOrder(dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { ...dto, branchId: undefined }, user); // branchId: the user's own (below)
     const orderNumber = await this.nextNumber('PLM-ORD', 'plmOrder', 'orderNumber');
     const order = await this.prisma.plmOrder.create({
       data: { ...dto, orderNumber, branchId, createdBy },
@@ -62,20 +71,21 @@ export class PlmOperationsService {
     return order;
   }
 
-  async getOrder(id: string) {
+  async getOrder(id: string, user?: ScopeUser) {
     const r = await this.prisma.plmOrder.findUnique({
       where: { id },
       include: {
         styleCard: { select: { id: true, styleNumber: true, title: true } },
-        tasks: { orderBy: { createdAt: 'asc' } },
+        tasks: { where: user ? await inCompanyBranches(this.prisma, user.companyId) : undefined, orderBy: { createdAt: 'asc' } },
       },
     });
     if (!r) throw new NotFoundException('PLM Order not found');
-    return r;
+    return user ? (await hideForeignCards(this.prisma, user.companyId, [r], 'styleCard'))[0] : r;
   }
 
-  async updateOrder(id: string, dto: any) {
-    await this.getOrder(id);
+  async updateOrder(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getOrder(id);
+    if (user) await assertCardLinksInCompany(this.prisma, dto, user, saved);
     return this.prisma.plmOrder.update({ where: { id }, data: dto });
   }
 
@@ -113,12 +123,13 @@ export class PlmOperationsService {
     return updated;
   }
 
-  async getOrderTasks(orderId: string) {
-    return this.prisma.plmTask.findMany({ where: { plmOrderId: orderId }, orderBy: { createdAt: 'asc' } });
+  async getOrderTasks(orderId: string, user?: ScopeUser) {
+    return this.prisma.plmTask.findMany({ where: { plmOrderId: orderId, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) }, orderBy: { createdAt: 'asc' } });
   }
 
-  async createOrderTask(orderId: string, dto: any, branchId: string, createdBy: string) {
+  async createOrderTask(orderId: string, dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
     const order = await this.getOrder(orderId);
+    if (user) await assertCardLinksInCompany(this.prisma, { ...dto, plmOrderId: undefined, branchId: undefined }, user);
     const taskNumber = await this.nextNumber('TSK', 'plmTask', 'taskNumber');
     return this.prisma.plmTask.create({
       data: { ...dto, taskNumber, plmOrderId: orderId, branchId, createdBy },
@@ -126,7 +137,7 @@ export class PlmOperationsService {
   }
 
   // ── PLM Tasks ─────────────────────────────────────────────────────────────────
-  async listTasks(branchId: string, q?: Record<string, string>) {
+  async listTasks(branchId: string, q?: Record<string, string>, user?: ScopeUser) {
     const where: any = { branchId };
     if (q?.status) where.status = q.status;
     if (q?.taskType) where.taskType = q.taskType;
@@ -158,15 +169,16 @@ export class PlmOperationsService {
       }),
       this.prisma.plmTask.count({ where }),
     ]);
-    return { data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
+    return { data: user ? await hideForeignCards(this.prisma, user.companyId, data, 'styleCard') : data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
   }
 
-  async createTask(dto: any, branchId: string, createdBy: string) {
+  async createTask(dto: any, branchId: string, createdBy: string, user?: ScopeUser) {
+    if (user) await assertCardLinksInCompany(this.prisma, { ...dto, branchId: undefined }, user);
     const taskNumber = await this.nextNumber('TSK', 'plmTask', 'taskNumber');
     return this.prisma.plmTask.create({ data: { ...dto, taskNumber, branchId, createdBy } });
   }
 
-  async getTask(id: string) {
+  async getTask(id: string, user?: ScopeUser) {
     const r = await this.prisma.plmTask.findUnique({
       where: { id },
       include: {
@@ -175,11 +187,12 @@ export class PlmOperationsService {
       },
     });
     if (!r) throw new NotFoundException('PLM Task not found');
-    return r;
+    return user ? (await hideForeignCards(this.prisma, user.companyId, [r], 'styleCard'))[0] : r;
   }
 
-  async updateTask(id: string, dto: any) {
-    await this.getTask(id);
+  async updateTask(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getTask(id);
+    if (user) await assertCardLinksInCompany(this.prisma, dto, user, saved);
     return this.prisma.plmTask.update({ where: { id }, data: dto });
   }
 
@@ -258,9 +271,10 @@ export class PlmOperationsService {
     return { data, meta: { total, page: Number(page), pages: Math.ceil(total / Number(limit)) } };
   }
 
-  async getCriticalPath(styleCardId: string) {
-    const cp = await this.prisma.criticalPath.findUnique({
-      where: { styleCardId },
+  /** `companyId` (always passed by the controller): another company's Style Card's path answers 404. */
+  async getCriticalPath(styleCardId: string, companyId?: string) {
+    const cp = await this.prisma.criticalPath.findFirst({
+      where: { styleCardId, ...(await this.criticalPathScope(companyId)) },
       include: {
         tasks: {
           include: { processCard: { select: { id: true, name: true } } },
@@ -272,7 +286,8 @@ export class PlmOperationsService {
     return cp;
   }
 
-  async createCriticalPath(styleCardId: string, dto: any) {
+  async createCriticalPath(styleCardId: string, dto: any, user?: ScopeUser) {
+    if (user) await assertCardInCompany(this.prisma, 'styleCard', styleCardId, user);
     return this.prisma.criticalPath.create({
       data: {
         ...dto,
@@ -336,13 +351,24 @@ export class PlmOperationsService {
     });
   }
 
-  async updateCriticalPathTask(cpId: string, taskId: string, dto: any) {
-    return this.prisma.criticalPathTask.update({ where: { id: taskId }, data: dto });
+  /** The task, if it is on the given path and that path's Style Card is the company's — else 404. A task id is
+   *  never trusted on its own (it used to be updated / deleted whatever path the URL named). */
+  private async ownCriticalPathTask(cpId: string, taskId: string, companyId?: string) {
+    const task = await this.prisma.criticalPathTask.findFirst({
+      where: { id: String(taskId ?? ''), criticalPathId: String(cpId ?? ''), ...(companyId !== undefined ? { criticalPath: await this.criticalPathScope(companyId) } : {}) },
+    });
+    if (!task) throw new NotFoundException('CriticalPathTask not found');
+    return task;
   }
 
-  async updateCriticalPathTaskStatus(cpId: string, taskId: string, status: string) {
-    const task = await this.prisma.criticalPathTask.findUnique({ where: { id: taskId } });
-    if (!task) throw new NotFoundException('CriticalPathTask not found');
+  async updateCriticalPathTask(cpId: string, taskId: string, dto: any, companyId?: string) {
+    await this.ownCriticalPathTask(cpId, taskId, companyId);
+    const { id: _id, criticalPathId: _cp, ...data } = dto ?? {}; // a task never moves to another path
+    return this.prisma.criticalPathTask.update({ where: { id: taskId }, data });
+  }
+
+  async updateCriticalPathTaskStatus(cpId: string, taskId: string, status: string, companyId?: string) {
+    const task = await this.ownCriticalPathTask(cpId, taskId, companyId);
     const data: any = { status };
     if (status === 'in_progress' && !task.actualStart) data.actualStart = new Date();
     if (status === 'completed') data.actualEnd = new Date();
@@ -352,7 +378,8 @@ export class PlmOperationsService {
     return this.prisma.criticalPathTask.update({ where: { id: taskId }, data });
   }
 
-  async deleteCriticalPathTask(cpId: string, taskId: string) {
+  async deleteCriticalPathTask(cpId: string, taskId: string, companyId?: string) {
+    await this.ownCriticalPathTask(cpId, taskId, companyId);
     await this.prisma.criticalPathTask.delete({ where: { id: taskId } });
     return { message: 'Task deleted' };
   }
@@ -391,8 +418,9 @@ export class PlmOperationsService {
   }
 
   // ── Documents ─────────────────────────────────────────────────────────────────
-  async listDocuments(branchId: string, q?: Record<string, string>) {
-    const where: any = { branchId, isLatest: true };
+  async assertDocumentInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'plmDocument', id, user, 'Document not found'); }
+  async listDocuments(branchId: string, q?: Record<string, string>, user?: ScopeUser & { branchId?: string | null }) {
+    const where: any = { ...(user ? await listBranchWhere(this.prisma, user) : { branchId }), isLatest: true };
     if (q?.entityType) where.entityType = q.entityType;
     if (q?.entityId) where.entityId = q.entityId;
     if (q?.category) where.category = q.category;
@@ -400,7 +428,14 @@ export class PlmOperationsService {
     return this.prisma.plmDocument.findMany({ where, orderBy: { createdAt: 'desc' } });
   }
 
-  async createDocument(dto: any, branchId: string, uploadedBy: string) {
+  /** `user` (always passed by the controller): the document's branch and the card it is attached to must be the company's. */
+  async createDocument(dto: any, branchId: string, uploadedBy: string, user?: ScopeUser & { branchId?: string | null }) {
+    if (user) {
+      branchId = await branchForCreate(this.prisma, user, branchId);
+      await assertEntityInCompany(this.prisma, dto?.entityType, dto?.entityId, user);
+    }
+    const { id: _id, ...rest } = dto ?? {};
+    dto = rest;
     const documentNumber = await this.nextNumber('DOC', 'plmDocument', 'documentNumber');
     return this.prisma.plmDocument.create({
       data: { ...dto, documentNumber, branchId, uploadedBy, isLatest: true },
@@ -441,10 +476,10 @@ export class PlmOperationsService {
     });
   }
 
-  async getDocumentVersions(id: string) {
+  async getDocumentVersions(id: string, user?: ScopeUser) {
     const doc = await this.getDocument(id);
     return this.prisma.plmDocument.findMany({
-      where: { entityType: doc.entityType, entityId: doc.entityId, category: doc.category, title: doc.title },
+      where: { entityType: doc.entityType, entityId: doc.entityId, category: doc.category, title: doc.title, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -458,10 +493,12 @@ export class PlmOperationsService {
     templateCode?: string,
   ) {
     try {
+      // Only the card's company's own templates, or shared ones (never another company's).
       const template = await (this.prisma as any).docketTemplate.findFirst({
-        where: templateCode
-          ? { code: templateCode, isActive: true }
-          : { entityType, isDefault: true, isActive: true },
+        where: {
+          AND: [await docketTemplateScopeForBranch(this.prisma, branchId), templateCode ? { code: templateCode, isActive: true } : { entityType, isDefault: true, isActive: true }],
+        },
+        orderBy: DOCKET_TEMPLATE_OWN_FIRST,
         include: { items: { include: { documentTypeCard: true }, orderBy: { sequence: 'asc' } } },
       });
 

@@ -451,7 +451,8 @@ export class FabricYarnRequirementsService {
     // read-only preview; nothing is written — Transfer from Style Card is what copies it).
     if (await this.workOrderSvc.isBomInitialized(workOrderId, lineType)) return [];
     const wo = await this.workOrderSvc.get(workOrderId).catch(() => null);
-    const styleCardId = (wo as any)?.styleCardId;
+    // Only the company's own Style Card (an older link to another company's card reads as none).
+    const styleCardId = await this.workOrderSvc.ownStyleCard((wo as any)?.styleCardId);
     if (!styleCardId) return [];
     return this.getStyleCardBomLinesAsWorkOrderShape(workOrderId, styleCardId, lineType);
   }
@@ -489,7 +490,7 @@ export class FabricYarnRequirementsService {
       this.workOrderSvc.resolveEffectiveBom(workOrderId, lineType),
       this.workOrderSvc.get(workOrderId).catch(() => null),
     ]);
-    const styleCardId: string | null = (wo as any)?.styleCardId ?? null;
+    const styleCardId: string | null = await this.workOrderSvc.ownStyleCard((wo as any)?.styleCardId ?? null);
     const styleCard = styleCardId
       ? await this.prisma.styleCard.findUnique({ where: { id: styleCardId }, select: { styleNumber: true, updatedAt: true } })
       : null;
@@ -544,7 +545,7 @@ export class FabricYarnRequirementsService {
     await this.assertMutationAllowed(workOrderId, lineType, currentUserId);
     if (tab !== lineType) await this.assertMutationAllowed(workOrderId, tab, currentUserId);
     const wo = await this.workOrderSvc.get(workOrderId);
-    const styleCardId = (wo as any)?.styleCardId;
+    const styleCardId = await this.workOrderSvc.ownStyleCard((wo as any)?.styleCardId);
     if (!styleCardId) throw new NotFoundException('This Work Order has no linked Style Card to update from.');
     await this.workOrderSvc.transferBomFromStyleCardForType(workOrderId, styleCardId, lineType, userId);
     return this.getBomSource(workOrderId, tab);

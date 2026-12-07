@@ -1,6 +1,10 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MessagingService } from '../../messaging/messaging.service';
+import { assertBranchRowInCompany, assertEntityInCompany, assertRefsInCompany, branchForCreate, inCompanyBranches, listBranchWhere, OWNED_REFS, type ScopeUser } from '../plm/plm-card-scope';
+import { assertDocketDocumentInCompany, assertDocketItemInCompany } from './docket-scope';
+
+type DocketUser = ScopeUser & { branchId?: string | null };
 
 @Injectable()
 export class DocketsService {
@@ -53,10 +57,15 @@ export class DocketsService {
     });
   }
 
+  // ── Company ownership (docket-scope.ts) ───────────────────────────────────────
+  async assertDocketInCompany(id: string, user: ScopeUser) { await assertBranchRowInCompany(this.prisma, 'docket', id, user, 'Docket not found'); }
+  async assertItemInCompany(id: string, user: ScopeUser) { await assertDocketItemInCompany(this.prisma, id, user); }
+  async assertDocumentInCompany(id: string, user: ScopeUser) { await assertDocketDocumentInCompany(this.prisma, id, user); }
+
   // ── Dockets ───────────────────────────────────────────────────────────────────
 
-  async listDockets(branchId: string, q?: any) {
-    const where: any = { branchId };
+  async listDockets(branchId: string, q?: any, user?: DocketUser) {
+    const where: any = user ? await listBranchWhere(this.prisma, user) : { branchId };
     if (q?.entityType) where.entityType = q.entityType;
     if (q?.status) where.status = q.status;
     if (q?.search) where.title = { contains: q.search, mode: 'insensitive' };
@@ -96,8 +105,15 @@ export class DocketsService {
     return r;
   }
 
-  async createDocket(dto: any, branchId: string, createdBy: string) {
+  /** `user` (always passed by the controller): the docket's branch, the card it documents and its template must be
+   *  the company's (a shared template is allowed). */
+  async createDocket(dto: any, branchId: string, createdBy: string, user?: DocketUser) {
     const { entityType, entityId, templateId, title, ...rest } = dto;
+    if (user) {
+      branchId = await branchForCreate(this.prisma, user, branchId);
+      await assertEntityInCompany(this.prisma, entityType, entityId, user);
+      await assertRefsInCompany(this.prisma, { templateId }, user, { templateId: OWNED_REFS.docketTemplate });
+    }
     const docketNumber = await this.nextNumber('DCK', 'docket', 'docketNumber');
 
     let resolvedTemplateId: string | undefined = templateId;
@@ -174,9 +190,9 @@ export class DocketsService {
     return docket;
   }
 
-  async getDocketByEntity(entityType: string, entityId: string) {
+  async getDocketByEntity(entityType: string, entityId: string, user?: ScopeUser) {
     const r = await this.prisma.docket.findFirst({
-      where: { entityType, entityId },
+      where: { entityType, entityId, ...(user ? await inCompanyBranches(this.prisma, user.companyId) : {}) },
       include: {
         template: { select: { id: true, name: true, code: true } },
         items: {
@@ -282,8 +298,11 @@ export class DocketsService {
     }));
   }
 
-  async addDocketItem(docketId: string, dto: any) {
+  async addDocketItem(docketId: string, dto: any, user?: ScopeUser) {
     await this.getDocket(docketId);
+    const { id: _id, docketId: _d, ...clean } = dto ?? {};
+    dto = clean;
+    if (user) await assertRefsInCompany(this.prisma, dto, user, { documentTypeCardId: OWNED_REFS.documentType });
     const lastItem = await this.prisma.docketItem.findFirst({
       where: { docketId },
       orderBy: { sequence: 'desc' },
@@ -310,9 +329,12 @@ export class DocketsService {
     return r;
   }
 
-  async updateDocketItem(id: string, dto: any) {
-    await this.getDocketItem(id);
-    return this.prisma.docketItem.update({ where: { id }, data: dto });
+  /** An item never moves to another docket; its document type must be the company's (or shared). */
+  async updateDocketItem(id: string, dto: any, user?: ScopeUser) {
+    const saved = await this.getDocketItem(id);
+    const { id: _id, docketId: _d, documentTypeCard: _t, documents: _docs, approvalHistory: _h, ...data } = dto ?? {};
+    if (user) await assertRefsInCompany(this.prisma, data, user, { documentTypeCardId: OWNED_REFS.documentType }, saved);
+    return this.prisma.docketItem.update({ where: { id }, data });
   }
 
   async deleteDocketItem(id: string) {

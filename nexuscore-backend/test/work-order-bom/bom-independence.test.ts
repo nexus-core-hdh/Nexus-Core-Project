@@ -3,7 +3,7 @@
 // "Transfer from Style Card"; reads and normal Saves never merge, add or restore Style Card values.
 // Real HTTP routes + the real WorkOrderService on the throwaway test database (`npm run test:bom-transfer`).
 // Each test seeds its own Style Card and Work Orders; nothing outside them is touched.
-import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME } from '../packing-list/test-db';
+import { useTestDatabase, assertSafeTestDatabase, DEV_DATABASE_NAME, legacyCompanyOneBranchId } from '../packing-list/test-db';
 useTestDatabase();
 
 import 'reflect-metadata';
@@ -62,7 +62,7 @@ async function world() {
   const rib = await one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('RIB')}, 'Rib', 'FABRIC', 0) RETURNING "RecId" as id`);
   const cc: Record<string, string> = {};
   for (const n of ['DARK DENIM', 'JUNE BUG', 'MIXED GRAY', 'NAVY', 'BLACK']) cc[n] = (await prisma.colorCard.create({ data: { code: uniq(n), name: n, color: '#000', branchId: 'b1' } })).id;
-  const sc = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'JOGGERS PANT', branchId: 'b1', createdBy: 'u1' } });
+  const sc = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'JOGGERS PANT', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1' } });
   const styleLines: { id: string }[] = [];
   for (const [i, [v, inv, colour, qty]] of ([['F1', terry, 'DARK DENIM', 0.85], ['F1', terry, 'JUNE BUG', 0.85], ['F1', terry, 'MIXED GRAY', 0.85], ['F2', rib, 'DARK DENIM', 0.05]] as const).entries()) {
     styleLines.push(await prisma.styleBomLine.create({ data: { styleCardId: sc.id, lineType: 'fabric', sortOrder: i, fabricInventoryId: inv, variant: v, colorCardId: cc[colour], quantity: qty, unitPrice: 2, wastePct: 4 } as any }));

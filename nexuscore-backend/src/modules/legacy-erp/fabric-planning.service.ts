@@ -6,6 +6,7 @@ import { sanitizeRawRow } from './raw-row.util';
 import { WorkOrderService } from './work-order.service';
 import { FabricYarnRequirementsService } from './fabric-yarn-requirements.service';
 import { ItemAllocationService } from './item-allocation.service';
+import { cardOfLegacyCompanySql } from '../plm/plm-card-scope';
 
 /** Planning-row key of a receipt aggregate: Work Order, Item and Material Color (none = ''). */
 export const receiptRowKey = (workOrderId: unknown, inventoryId: unknown, colorCardId: unknown) =>
@@ -79,7 +80,7 @@ export class FabricPlanningService {
       filters.push(Prisma.sql`EXISTS (SELECT 1 FROM "FI_Account" acc WHERE acc."RecId" = wo."CurrentAccountId" AND (acc."CurrentAccountCode" ILIKE ${`%${search.customerQuery}%`} OR acc."CurrentAccountName" ILIKE ${`%${search.customerQuery}%`}))`);
     }
     if (search?.styleQuery) {
-      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM "StyleCard" sc WHERE sc.id = wo."StyleCardId" AND (sc."styleNumber" ILIKE ${`%${search.styleQuery}%`} OR sc."title" ILIKE ${`%${search.styleQuery}%`}))`);
+      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM "StyleCard" sc WHERE sc.id = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')} AND (sc."styleNumber" ILIKE ${`%${search.styleQuery}%`} OR sc."title" ILIKE ${`%${search.styleQuery}%`}))`);
     }
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT DISTINCT wo."RecId" as id
@@ -122,7 +123,7 @@ export class FabricPlanningService {
         sc."title" as "styleName"
       FROM "MA_WorkOrder" wo
       LEFT JOIN "FI_Account" acc ON acc."RecId" = wo."CurrentAccountId"
-      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId"
+      LEFT JOIN "StyleCard" sc ON sc.id = wo."StyleCardId" AND ${cardOfLegacyCompanySql('sc', 'wo."CompanyId"')}
       WHERE wo."RecId" IN (${Prisma.join(workOrderIds)}) AND wo."CompanyId" = ${(await currentLegacyCompany(this.prisma)).legacyCompanyId}
     `);
     return new Map(sanitizeRawRow(rows).map((r: any) => [r.id, r]));

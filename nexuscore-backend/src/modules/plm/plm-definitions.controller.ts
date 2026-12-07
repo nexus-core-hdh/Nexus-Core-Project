@@ -31,21 +31,25 @@ export class PlmDefinitionsController {
   @Put('measurement-definitions/:id') updateMeasurementDef(@Param('id') id: string, @Body() dto: any) { return this.svc.updateMeasurementDef(id, dto); }
   @Delete('measurement-definitions/:id') deleteMeasurementDef(@Param('id') id: string) { return this.svc.deleteMeasurementDef(id); }
 
+  // Branch-owned masters (Measurement Charts … Route Cards): every route checks the company first —
+  // plm-definitions.service.ts assertMasterInCompany / masterListScope / masterCreateData / masterUpdateData.
+  // Another company's record answers 404 like a missing one; a branch asked for must be the company's (403);
+  // a shared (unbranched) Measurement Chart is readable and linkable by every company, changeable by none.
   // Measurement Charts
-  @Get('measurement-charts') listMeasurementCharts(@CurrentUser() u: any, @Query('branchId') branchId?: string) { return this.svc.listMeasurementCharts(branchId || u.branchId); }
-  @Post('measurement-charts') createMeasurementChart(@Body() dto: any) { return this.svc.createMeasurementChart(dto); }
-  @Get('measurement-charts/:id') getMeasurementChart(@Param('id') id: string) { return this.svc.getMeasurementChart(id); }
-  @Put('measurement-charts/:id') updateMeasurementChart(@Param('id') id: string, @Body() dto: any) { return this.svc.updateMeasurementChart(id, dto); }
-  @Delete('measurement-charts/:id') deleteMeasurementChart(@Param('id') id: string) { return this.svc.deleteMeasurementChart(id); }
-  @Put('measurement-charts/:id/lines') upsertChartLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertChartLines(id, lines); }
+  @Get('measurement-charts') async listMeasurementCharts(@CurrentUser() u: any, @Query('branchId') branchId?: string) { return this.svc.listMeasurementCharts(branchId || u.branchId, await this.svc.masterListScope('measurementChart', u, branchId)); }
+  @Post('measurement-charts') async createMeasurementChart(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createMeasurementChart(await this.svc.masterCreateData('measurementChart', dto, u)); }
+  @Get('measurement-charts/:id') async getMeasurementChart(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('measurementChart', id, u, 'read'); return this.svc.getMeasurementChart(id); }
+  @Put('measurement-charts/:id') async updateMeasurementChart(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('measurementChart', id, u, 'write'); return this.svc.updateMeasurementChart(id, await this.svc.masterUpdateData('measurementChart', id, dto, u)); }
+  @Delete('measurement-charts/:id') async deleteMeasurementChart(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('measurementChart', id, u, 'write'); return this.svc.deleteMeasurementChart(id); }
+  @Put('measurement-charts/:id/lines') async upsertChartLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertMasterInCompany('measurementChart', id, u, 'write'); return this.svc.upsertChartLines(id, lines); }
 
   // Departments
-  @Get('department-cards') listDepartments(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listDepartments(b || u.branchId); }
-  @Post('department-cards') createDepartment(@Body() dto: any) { return this.svc.createDepartment(dto); }
-  @Get('department-cards/:id') getDepartment(@Param('id') id: string) { return this.svc.getDepartment(id); }
-  @Put('department-cards/:id') updateDepartment(@Param('id') id: string, @Body() dto: any) { return this.svc.updateDepartment(id, dto); }
-  @Delete('department-cards/:id') deleteDepartment(@Param('id') id: string) { return this.svc.deleteDepartment(id); }
-  @Get('department-cards/:id/employees') getDeptEmployees(@Param('id') id: string) { return this.svc.getDepartmentEmployees(id); }
+  @Get('department-cards') async listDepartments(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listDepartments(b || u.branchId, await this.svc.masterListScope('departmentCard', u, b)); }
+  @Post('department-cards') async createDepartment(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createDepartment(await this.svc.masterCreateData('departmentCard', dto, u)); }
+  @Get('department-cards/:id') async getDepartment(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('departmentCard', id, u, 'read'); return this.svc.getDepartment(id, u); }
+  @Put('department-cards/:id') async updateDepartment(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('departmentCard', id, u, 'write'); return this.svc.updateDepartment(id, await this.svc.masterUpdateData('departmentCard', id, dto, u)); }
+  @Delete('department-cards/:id') async deleteDepartment(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('departmentCard', id, u, 'write'); return this.svc.deleteDepartment(id); }
+  @Get('department-cards/:id/employees') async getDeptEmployees(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('departmentCard', id, u, 'read'); return this.svc.getDepartmentEmployees(id, u); }
 
   // Process Cards
   @Get('process-cards') listProcessCards(@Query('departmentId') d?: string) { return this.svc.listProcessCards(d); }
@@ -55,69 +59,69 @@ export class PlmDefinitionsController {
   @Delete('process-cards/:id') deleteProcessCard(@Param('id') id: string) { return this.svc.deleteProcessCard(id); }
 
   // Employee Cards
-  @Get('employee-cards') listEmployees(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('departmentId') d?: string) { return this.svc.listEmployees(b || u.branchId, d); }
-  @Post('employee-cards') createEmployee(@Body() dto: any) { return this.svc.createEmployee(dto); }
-  @Get('employee-cards/:id') getEmployee(@Param('id') id: string) { return this.svc.getEmployee(id); }
-  @Put('employee-cards/:id') updateEmployee(@Param('id') id: string, @Body() dto: any) { return this.svc.updateEmployee(id, dto); }
-  @Delete('employee-cards/:id') deleteEmployee(@Param('id') id: string) { return this.svc.deleteEmployee(id); }
+  @Get('employee-cards') async listEmployees(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('departmentId') d?: string) { return this.svc.listEmployees(b || u.branchId, d, await this.svc.masterListScope('employeeCard', u, b)); }
+  @Post('employee-cards') async createEmployee(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createEmployee(await this.svc.masterCreateData('employeeCard', dto, u)); }
+  @Get('employee-cards/:id') async getEmployee(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'read'); return this.svc.getEmployee(id); }
+  @Put('employee-cards/:id') async updateEmployee(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'write'); return this.svc.updateEmployee(id, await this.svc.masterUpdateData('employeeCard', id, dto, u)); }
+  @Delete('employee-cards/:id') async deleteEmployee(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'write'); return this.svc.deleteEmployee(id); }
 
   // Resource Cards
-  @Get('resource-cards') listResources(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('type') t?: string) { return this.svc.listResources(b || u.branchId, t); }
-  @Post('resource-cards') createResource(@Body() dto: any) { return this.svc.createResource(dto); }
-  @Get('resource-cards/:id') getResource(@Param('id') id: string) { return this.svc.getResource(id); }
-  @Put('resource-cards/:id') updateResource(@Param('id') id: string, @Body() dto: any) { return this.svc.updateResource(id, dto); }
-  @Delete('resource-cards/:id') deleteResource(@Param('id') id: string) { return this.svc.deleteResource(id); }
+  @Get('resource-cards') async listResources(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('type') t?: string) { return this.svc.listResources(b || u.branchId, t, await this.svc.masterListScope('resourceCard', u, b)); }
+  @Post('resource-cards') async createResource(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createResource(await this.svc.masterCreateData('resourceCard', dto, u)); }
+  @Get('resource-cards/:id') async getResource(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('resourceCard', id, u, 'read'); return this.svc.getResource(id); }
+  @Put('resource-cards/:id') async updateResource(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('resourceCard', id, u, 'write'); return this.svc.updateResource(id, await this.svc.masterUpdateData('resourceCard', id, dto, u)); }
+  @Delete('resource-cards/:id') async deleteResource(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('resourceCard', id, u, 'write'); return this.svc.deleteResource(id); }
 
   // Study Templates
-  @Get('study-templates') listStudyTemplates(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('styleCardId') s?: string, @Query('sampleCardId') sm?: string) { return this.svc.listStudyTemplates(b || u.branchId, s, sm); }
-  @Post('study-templates') @ApiOperation({ summary: 'Create study template' }) createStudyTemplate(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createStudyTemplate(dto, u.id); }
-  @Get('study-templates/:id') getStudyTemplate(@Param('id') id: string) { return this.svc.getStudyTemplate(id); }
-  @Put('study-templates/:id') updateStudyTemplate(@Param('id') id: string, @Body() dto: any) { return this.svc.updateStudyTemplate(id, dto); }
-  @Delete('study-templates/:id') deleteStudyTemplate(@Param('id') id: string) { return this.svc.deleteStudyTemplate(id); }
-  @Put('study-templates/:id/lines') upsertTemplateLines(@Param('id') id: string, @Body() lines: any[]) { return this.svc.upsertStudyTemplateLines(id, lines); }
-  @Delete('study-templates/:id/lines/:lineId') deleteTemplateLine(@Param('id') id: string, @Param('lineId') lineId: string) { return this.svc.deleteStudyTemplateLine(id, lineId); }
+  @Get('study-templates') listStudyTemplates(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('styleCardId') s?: string, @Query('sampleCardId') sm?: string) { return this.svc.listStudyTemplates(b || u.branchId, s, sm, u); }
+  @Post('study-templates') @ApiOperation({ summary: 'Create study template' }) createStudyTemplate(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createStudyTemplate(dto, u.id, u); }
+  @Get('study-templates/:id') async getStudyTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertStudyTemplateInCompany(id, u); return this.svc.getStudyTemplate(id); }
+  @Put('study-templates/:id') async updateStudyTemplate(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertStudyTemplateInCompany(id, u); return this.svc.updateStudyTemplate(id, dto, u); }
+  @Delete('study-templates/:id') async deleteStudyTemplate(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertStudyTemplateInCompany(id, u); return this.svc.deleteStudyTemplate(id); }
+  @Put('study-templates/:id/lines') async upsertTemplateLines(@Param('id') id: string, @Body() lines: any[], @CurrentUser() u: any) { await this.svc.assertStudyTemplateInCompany(id, u); return this.svc.upsertStudyTemplateLines(id, lines); }
+  @Delete('study-templates/:id/lines/:lineId') async deleteTemplateLine(@Param('id') id: string, @Param('lineId') lineId: string, @CurrentUser() u: any) { await this.svc.assertStudyTemplateInCompany(id, u); return this.svc.deleteStudyTemplateLine(id, lineId); }
 
   // Activity Type Cards
-  @Get('activity-type-cards') listActivityTypes(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listActivityTypes(b || u.branchId); }
-  @Post('activity-type-cards') createActivityType(@Body() dto: any) { return this.svc.createActivityType(dto); }
-  @Get('activity-type-cards/:id') getActivityType(@Param('id') id: string) { return this.svc.getActivityType(id); }
-  @Put('activity-type-cards/:id') updateActivityType(@Param('id') id: string, @Body() dto: any) { return this.svc.updateActivityType(id, dto); }
-  @Delete('activity-type-cards/:id') deleteActivityType(@Param('id') id: string) { return this.svc.deleteActivityType(id); }
+  @Get('activity-type-cards') async listActivityTypes(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listActivityTypes(b || u.branchId, await this.svc.masterListScope('activityTypeCard', u, b)); }
+  @Post('activity-type-cards') async createActivityType(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createActivityType(await this.svc.masterCreateData('activityTypeCard', dto, u)); }
+  @Get('activity-type-cards/:id') async getActivityType(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('activityTypeCard', id, u, 'read'); return this.svc.getActivityType(id); }
+  @Put('activity-type-cards/:id') async updateActivityType(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('activityTypeCard', id, u, 'write'); return this.svc.updateActivityType(id, await this.svc.masterUpdateData('activityTypeCard', id, dto, u)); }
+  @Delete('activity-type-cards/:id') async deleteActivityType(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('activityTypeCard', id, u, 'write'); return this.svc.deleteActivityType(id); }
 
   // Color Cards
-  @Get('color-cards') listColors(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listColors(b || u.branchId); }
-  @Post('color-cards') createColor(@Body() dto: any) { return this.svc.createColor(dto); }
-  @Get('color-cards/:id') getColor(@Param('id') id: string) { return this.svc.getColor(id); }
-  @Put('color-cards/:id') updateColor(@Param('id') id: string, @Body() dto: any) { return this.svc.updateColor(id, dto); }
-  @Delete('color-cards/:id') deleteColor(@Param('id') id: string) { return this.svc.deleteColor(id); }
+  @Get('color-cards') async listColors(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listColors(b || u.branchId, await this.svc.masterListScope('colorCard', u, b)); }
+  @Post('color-cards') async createColor(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createColor(await this.svc.masterCreateData('colorCard', dto, u)); }
+  @Get('color-cards/:id') async getColor(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('colorCard', id, u, 'read'); return this.svc.getColor(id); }
+  @Put('color-cards/:id') async updateColor(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('colorCard', id, u, 'write'); return this.svc.updateColor(id, await this.svc.masterUpdateData('colorCard', id, dto, u)); }
+  @Delete('color-cards/:id') async deleteColor(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('colorCard', id, u, 'write'); return this.svc.deleteColor(id); }
 
   // Brand Cards
-  @Get('brand-cards') listBrands(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listBrands(b || u.branchId, search); }
-  @Post('brand-cards') createBrand(@Body() dto: any) { return this.svc.createBrand(dto); }
-  @Get('brand-cards/:id') getBrand(@Param('id') id: string) { return this.svc.getBrand(id); }
-  @Put('brand-cards/:id') updateBrand(@Param('id') id: string, @Body() dto: any) { return this.svc.updateBrand(id, dto); }
-  @Delete('brand-cards/:id') deleteBrand(@Param('id') id: string) { return this.svc.deleteBrand(id); }
+  @Get('brand-cards') async listBrands(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listBrands(b || u.branchId, search, await this.svc.masterListScope('brandCard', u, b)); }
+  @Post('brand-cards') async createBrand(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createBrand(await this.svc.masterCreateData('brandCard', dto, u)); }
+  @Get('brand-cards/:id') async getBrand(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('brandCard', id, u, 'read'); return this.svc.getBrand(id); }
+  @Put('brand-cards/:id') async updateBrand(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('brandCard', id, u, 'write'); return this.svc.updateBrand(id, await this.svc.masterUpdateData('brandCard', id, dto, u)); }
+  @Delete('brand-cards/:id') async deleteBrand(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('brandCard', id, u, 'write'); return this.svc.deleteBrand(id); }
 
   // Season Cards
-  @Get('season-cards') listSeasons(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listSeasons(b || u.branchId, search); }
-  @Post('season-cards') createSeason(@Body() dto: any) { return this.svc.createSeason(dto); }
-  @Get('season-cards/:id') getSeason(@Param('id') id: string) { return this.svc.getSeason(id); }
-  @Put('season-cards/:id') updateSeason(@Param('id') id: string, @Body() dto: any) { return this.svc.updateSeason(id, dto); }
-  @Delete('season-cards/:id') deleteSeason(@Param('id') id: string) { return this.svc.deleteSeason(id); }
+  @Get('season-cards') async listSeasons(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listSeasons(b || u.branchId, search, await this.svc.masterListScope('seasonCard', u, b)); }
+  @Post('season-cards') async createSeason(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createSeason(await this.svc.masterCreateData('seasonCard', dto, u)); }
+  @Get('season-cards/:id') async getSeason(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('seasonCard', id, u, 'read'); return this.svc.getSeason(id); }
+  @Put('season-cards/:id') async updateSeason(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('seasonCard', id, u, 'write'); return this.svc.updateSeason(id, await this.svc.masterUpdateData('seasonCard', id, dto, u)); }
+  @Delete('season-cards/:id') async deleteSeason(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('seasonCard', id, u, 'write'); return this.svc.deleteSeason(id); }
 
   // Gender Cards
-  @Get('gender-cards') listGenders(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listGenders(b || u.branchId, search); }
-  @Post('gender-cards') createGender(@Body() dto: any) { return this.svc.createGender(dto); }
-  @Get('gender-cards/:id') getGender(@Param('id') id: string) { return this.svc.getGender(id); }
-  @Put('gender-cards/:id') updateGender(@Param('id') id: string, @Body() dto: any) { return this.svc.updateGender(id, dto); }
-  @Delete('gender-cards/:id') deleteGender(@Param('id') id: string) { return this.svc.deleteGender(id); }
+  @Get('gender-cards') async listGenders(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listGenders(b || u.branchId, search, await this.svc.masterListScope('genderCard', u, b)); }
+  @Post('gender-cards') async createGender(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createGender(await this.svc.masterCreateData('genderCard', dto, u)); }
+  @Get('gender-cards/:id') async getGender(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('genderCard', id, u, 'read'); return this.svc.getGender(id); }
+  @Put('gender-cards/:id') async updateGender(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('genderCard', id, u, 'write'); return this.svc.updateGender(id, await this.svc.masterUpdateData('genderCard', id, dto, u)); }
+  @Delete('gender-cards/:id') async deleteGender(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('genderCard', id, u, 'write'); return this.svc.deleteGender(id); }
 
   // Size Cards
-  @Get('size-cards') listSizes(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listSizes(b || u.branchId, search); }
-  @Post('size-cards') createSize(@Body() dto: any) { return this.svc.createSize(dto); }
-  @Get('size-cards/:id') getSize(@Param('id') id: string) { return this.svc.getSize(id); }
-  @Put('size-cards/:id') updateSize(@Param('id') id: string, @Body() dto: any) { return this.svc.updateSize(id, dto); }
-  @Delete('size-cards/:id') deleteSize(@Param('id') id: string) { return this.svc.deleteSize(id); }
+  @Get('size-cards') async listSizes(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('search') search?: string) { return this.svc.listSizes(b || u.branchId, search, await this.svc.masterListScope('sizeCard', u, b)); }
+  @Post('size-cards') async createSize(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createSize(await this.svc.masterCreateData('sizeCard', dto, u)); }
+  @Get('size-cards/:id') async getSize(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sizeCard', id, u, 'read'); return this.svc.getSize(id); }
+  @Put('size-cards/:id') async updateSize(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sizeCard', id, u, 'write'); return this.svc.updateSize(id, await this.svc.masterUpdateData('sizeCard', id, dto, u)); }
+  @Delete('size-cards/:id') async deleteSize(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sizeCard', id, u, 'write'); return this.svc.deleteSize(id); }
 
   // Company Cards
   @Get('company-cards') listCompanyCards() { return this.svc.listCompanyCards(); }
@@ -127,21 +131,21 @@ export class PlmDefinitionsController {
   @Delete('company-cards/:id') deleteCompanyCard(@Param('id') id: string) { return this.svc.deleteCompanyCard(id); }
 
   // Sample Task Types
-  @Get('sample-task-types') listSampleTaskTypes(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listSampleTaskTypes(b || u.branchId); }
-  @Post('sample-task-types') createSampleTaskType(@Body() dto: any) { return this.svc.createSampleTaskType(dto); }
-  @Get('sample-task-types/:id') getSampleTaskType(@Param('id') id: string) { return this.svc.getSampleTaskType(id); }
-  @Put('sample-task-types/:id') updateSampleTaskType(@Param('id') id: string, @Body() dto: any) { return this.svc.updateSampleTaskType(id, dto); }
-  @Delete('sample-task-types/:id') deleteSampleTaskType(@Param('id') id: string) { return this.svc.deleteSampleTaskType(id); }
+  @Get('sample-task-types') async listSampleTaskTypes(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listSampleTaskTypes(b || u.branchId, await this.svc.masterListScope('sampleTaskType', u, b)); }
+  @Post('sample-task-types') async createSampleTaskType(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createSampleTaskType(await this.svc.masterCreateData('sampleTaskType', dto, u)); }
+  @Get('sample-task-types/:id') async getSampleTaskType(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sampleTaskType', id, u, 'read'); return this.svc.getSampleTaskType(id); }
+  @Put('sample-task-types/:id') async updateSampleTaskType(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sampleTaskType', id, u, 'write'); return this.svc.updateSampleTaskType(id, await this.svc.masterUpdateData('sampleTaskType', id, dto, u)); }
+  @Delete('sample-task-types/:id') async deleteSampleTaskType(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('sampleTaskType', id, u, 'write'); return this.svc.deleteSampleTaskType(id); }
 
   // Route Cards
-  @Get('route-cards') listRouteCards(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listRouteCards(b || u.branchId); }
-  @Post('route-cards') createRouteCard(@Body() dto: any) { return this.svc.createRouteCard(dto); }
-  @Get('route-cards/:id') getRouteCard(@Param('id') id: string) { return this.svc.getRouteCard(id); }
-  @Put('route-cards/:id') updateRouteCard(@Param('id') id: string, @Body() dto: any) { return this.svc.updateRouteCard(id, dto); }
-  @Delete('route-cards/:id') deleteRouteCard(@Param('id') id: string) { return this.svc.deleteRouteCard(id); }
-  @Post('route-cards/:id/lines') addRouteCardLine(@Param('id') id: string, @Body() dto: any) { return this.svc.addRouteCardLine(id, dto); }
-  @Put('route-cards/:id/lines/:lineId') updateRouteCardLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: any) { return this.svc.updateRouteCardLine(lineId, dto); }
-  @Delete('route-cards/:id/lines/:lineId') deleteRouteCardLine(@Param('lineId') lineId: string) { return this.svc.deleteRouteCardLine(lineId); }
+  @Get('route-cards') async listRouteCards(@CurrentUser() u: any, @Query('branchId') b?: string) { return this.svc.listRouteCards(b || u.branchId, await this.svc.masterListScope('routeCard', u, b)); }
+  @Post('route-cards') async createRouteCard(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createRouteCard(await this.svc.masterCreateData('routeCard', dto, u)); }
+  @Get('route-cards/:id') async getRouteCard(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'read'); return this.svc.getRouteCard(id); }
+  @Put('route-cards/:id') async updateRouteCard(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'write'); return this.svc.updateRouteCard(id, await this.svc.masterUpdateData('routeCard', id, dto, u)); }
+  @Delete('route-cards/:id') async deleteRouteCard(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'write'); return this.svc.deleteRouteCard(id); }
+  @Post('route-cards/:id/lines') async addRouteCardLine(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'write'); return this.svc.addRouteCardLine(id, dto); }
+  @Put('route-cards/:id/lines/:lineId') async updateRouteCardLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'write'); return this.svc.updateRouteCardLine(lineId, dto, id); }
+  @Delete('route-cards/:id/lines/:lineId') async deleteRouteCardLine(@Param('id') id: string, @Param('lineId') lineId: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('routeCard', id, u, 'write'); return this.svc.deleteRouteCardLine(lineId, id); }
 
   // PLM Templates
   // PLM Templates are scoped to the signed-in user's company (PlmDefinitionsService.templateCompanyScope):
