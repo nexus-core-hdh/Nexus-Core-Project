@@ -1916,3 +1916,45 @@ export function reportBuilderApiFor(module: ReportModuleKey) {
   };
 }
 export type ReportBuilderApi = ReturnType<typeof reportBuilderApiFor>;
+
+// ── Production Tracking (top-level menu; backend: legacy-erp/production-tracking) ──
+/** Query string of the tracking filters (empty values left out). */
+export function trackingQuery(params: Record<string, string | number | null | undefined>) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && String(v).trim() !== '') q.set(k, String(v));
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
+/** Downloads a GET file response (Production Tracking's Excel / PDF export). */
+async function downloadGetFile(path: string, fallbackName: string) {
+  const token = typeof window !== 'undefined' ? localStorage.getItem('auth_token') : null;
+  const res = await fetch(`${BASE}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, cache: 'no-store' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ message: 'Export failed' }));
+    const error = new Error(err.message || 'Export failed');
+    (error as any).status = res.status;
+    throw error;
+  }
+  const plain = /filename="([^"]+)"/i.exec(res.headers.get('Content-Disposition') ?? '')?.[1];
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = plain || fallbackName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const PT = '/legacy-erp/production-tracking';
+export const productionTrackingApi = {
+  access: () => api.get<{ read: boolean; updatePlan: boolean }>(`${PT}/access`),
+  overview: (f: Record<string, any>) => api.get(`${PT}/overview${trackingQuery(f)}`),
+  orders: (f: Record<string, any>) => api.get(`${PT}/orders${trackingQuery(f)}`),
+  order: (id: number) => api.get(`${PT}/orders/${id}`),
+  stage: (id: number, key: string) => api.get(`${PT}/orders/${id}/stages/${encodeURIComponent(key)}`),
+  processes: () => api.get(`${PT}/processes`),
+  dispatch: (f: Record<string, any>) => api.get(`${PT}/dispatch${trackingQuery(f)}`),
+  plan: (id: number) => api.get(`${PT}/orders/${id}/plan`),
+  savePlan: (id: number, rows: unknown[]) => api.put(`${PT}/orders/${id}/plan`, { rows }),
+  exportFile: (f: Record<string, any>, format: 'xlsx' | 'pdf') => downloadGetFile(`${PT}/export${trackingQuery({ ...f, format })}`, `production-tracking.${format}`),
+};

@@ -112,7 +112,7 @@ export class DyeingFollowUpService {
         i."RecId" as "lineId", i."InventoryId" as "inventoryId", it."InventoryCode" as "inventoryCode", it."InventoryName" as "inventoryName",
         i."PartyNo" as "partyNo", i."Quantity" as "quantity", i."GrossQuantity" as "grossQuantity", i."UnitPrice" as "unitPrice",
         i."ItemTotal" as "itemTotal", u."UnitCode" as "unit", i."Explanation" as "explanation",
-        wo."WorkOrderNo" as "workOrderNo", i."ManufacturingOrderNo" as "manufacturingOrderNo"
+        wo."WorkOrderNo" as "workOrderNo", wo."RecId" as "workOrderId", i."ManufacturingOrderNo" as "manufacturingOrderNo"
       FROM "IM_ReceiptItem" i
       JOIN "IM_Receipt" r ON r."RecId" = i."InventoryReceiptId"
       LEFT JOIN "FI_Account" a ON a."RecId" = r."CurrentAccountId"
@@ -149,6 +149,7 @@ export class DyeingFollowUpService {
         inventoryName: text(r.inventoryName),
         process: text(r.process),
         unit: text(r.unit),
+        workOrderId: r.workOrderId == null ? null : Number(r.workOrderId),
         workOrderNo: text(r.workOrderNo) ?? text(r.manufacturingOrderNo),
         explanation: text(r.explanation),
         unitPrice: r.unitPrice == null ? null : num(r.unitPrice),

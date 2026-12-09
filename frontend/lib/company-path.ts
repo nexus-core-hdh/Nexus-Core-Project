@@ -42,6 +42,7 @@ export const APP_ROOT_SEGMENTS = new Set([
   "pages",
   "payment",
   "plm",
+  "production-tracking",
   "project-list",
   "project-management",
   "sales",

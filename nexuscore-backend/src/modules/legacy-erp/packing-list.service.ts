@@ -422,6 +422,39 @@ export class PackingListService {
     return { ...sizeSummary(sizes, { order, willBeCut, cut, packed: weights.bySize, shipped }), weights };
   }
 
+  /** READ ONLY (Production Tracking). Every Packing List of the Work Order with its packed pieces —
+   *  lineTotals (In-Box Qty × boxes), the same formula as shippedByColor — and whether it counts as
+   *  SHIPPED (isShippedPackingList), with the referenced Inventory Receipt as the dispatch reference.
+   *  Each list is counted once; partial and multiple dispatches stay separate rows. */
+  async packedByList(workOrderId: number) {
+    const headers = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT h."RecId" as id, h."PackagingNo" as "packagingNo", to_char(h."PackagingDate", 'YYYY-MM-DD') as "packagingDate",
+        to_char(h."ShipmentDate", 'YYYY-MM-DD') as "shipmentDate", h."DocumentNo" as "documentNo",
+        h."InventoryReceiptId" as "inventoryReceiptId", h."IsApproved" as "isApproved",
+        r."ReceiptNo" as "receiptNo", to_char(r."ReceiptDate", 'YYYY-MM-DD') as "receiptDate"
+      FROM "IM_PackagingList" h
+      JOIN "MA_WorkOrder" wo ON wo."RecId" = h."WorkOrderId" AND wo."CompanyId" = ${(await currentLegacyCompany(this.prisma)).legacyCompanyId}
+      LEFT JOIN "IM_Receipt" r ON r."RecId" = h."InventoryReceiptId"
+      WHERE h."WorkOrderId" = ${workOrderId} AND h."IsDeleted" = 0
+      ORDER BY h."PackagingDate" NULLS LAST, h."RecId"
+    `).then(sanitizeRawRow);
+    const out: { id: number; packagingNo: string | null; packagingDate: string | null; shipmentDate: string | null; documentNo: string | null;
+      shipped: boolean; receiptNo: string | null; receiptDate: string | null; packedQty: number }[] = [];
+    for (const h of headers as any[]) {
+      const { sizes, lines } = await this.getLines(Number(h.id));
+      let packedQty = 0;
+      for (const l of lines) {
+        packedQty += lineTotals({ startBox: l.startBox, endBox: l.endBox, styleWeight: l.styleWeight, packageWeight: l.packageWeight, sizes: l.quantities }, sizes).totalQuantity;
+      }
+      out.push({
+        id: Number(h.id), packagingNo: h.packagingNo ?? null, packagingDate: h.packagingDate ?? null, shipmentDate: h.shipmentDate ?? null,
+        documentNo: h.documentNo ?? null, shipped: isShippedPackingList(h), receiptNo: h.receiptNo ?? null, receiptDate: h.receiptDate ?? null,
+        packedQty: Math.round(packedQty * 10000) / 10000,
+      });
+    }
+    return out;
+  }
+
   /** READ ONLY. Shipped quantity per Production Color: the packed totals (lineTotals — In-Box Qty ×
    *  boxes) of every SHIPPED (isShippedPackingList) Packing List of the Work Order, by each line's
    *  color — the same packing lists and formula as shippedBySize, split by color instead of size.

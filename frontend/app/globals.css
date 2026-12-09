@@ -370,3 +370,17 @@
     contain: style;
   }
 }
+
+/* Production Tracking → Print: only the report being printed (marked data-pt-print-root while
+   printing) is shown — no sidebar, tab bar or toolbars — and its scroll areas print in full. */
+@media print {
+  body.pt-printing * { visibility: hidden !important; }
+  body.pt-printing [data-pt-print-root="1"], body.pt-printing [data-pt-print-root="1"] * { visibility: visible !important; }
+  body.pt-printing [data-pt-print-root="1"] { position: absolute !important; inset: 0 auto auto 0 !important; width: 100% !important; padding: 0 !important; }
+  body.pt-printing [data-pt-print-root="1"] .pt-scroll { overflow: visible !important; max-height: none !important; height: auto !important; }
+  body.pt-printing [data-pt-print-root="1"], body.pt-printing [data-pt-print-root="1"] [data-pt-grid] { overflow: visible !important; height: auto !important; min-height: 0 !important; }
+  body.pt-printing [data-pt-print-root="1"] .pt-no-print { display: none !important; }
+  body.pt-printing [data-pt-print-root="1"] table { font-size: 9px; }
+  body.pt-printing [data-pt-print-root="1"] tr { break-inside: avoid; }
+  @page { size: landscape; margin: 10mm; }
+}

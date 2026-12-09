@@ -87,6 +87,10 @@ import { CuttingCardController } from './cutting-card.controller';
 import { CuttingCardService } from './cutting-card.service';
 import { WorkOrderOrderFormService } from './work-order-order-form.service';
 import { WorkOrderSummaryService } from './work-order-summary.service';
+import { ProductionTrackingController } from './production-tracking.controller';
+import { ProductionTrackingService } from './production-tracking.service';
+import { ProductionTrackingExportService } from './production-tracking-export.service';
+import { ProductionPlanService } from './production-plan.service';
 import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
 import { PackingListReportService } from './packing-list-report.service';
@@ -173,6 +177,7 @@ import { AuditModule } from '../audit/audit.module';
     FabricYarnRequirementsController,
     // Same reasoning — '/:id/cutting-card' would otherwise be swallowed by the same catch-all.
     CuttingCardController,
+    ProductionTrackingController,
     OrderManufacturingController,
     WorkOrderController,
     FabricPlanningController,
@@ -232,6 +237,9 @@ import { AuditModule } from '../audit/audit.module';
     CuttingCardService,
     WorkOrderOrderFormService,
     WorkOrderSummaryService,
+    ProductionTrackingService,
+    ProductionTrackingExportService,
+    ProductionPlanService,
     WorkOrderHistoryService,
     InventoryReceiptGatePassService,
     PackingListReportService,

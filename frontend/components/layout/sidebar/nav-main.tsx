@@ -111,6 +111,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { ModuleLauncher } from "./module-launcher";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
+import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
 import { moveToAdministration } from "./administration-screens";
 
 export type NavItem = {
@@ -705,6 +706,9 @@ export function NavMain() {
   const [navItems, setNavItems] = React.useState<NavGroup[]>(defaultNavItems);
   const [selectedSidebarItems, setSelectedSidebarItems] = React.useState<string[] | null>(null);
   const [launcherGroupTitle, setLauncherGroupTitle] = React.useState<string | null>(null);
+  // Production Tracking menu: only for users with production-tracking:read (asked once per page load).
+  const [ptRead, setPtRead] = React.useState(false);
+  React.useEffect(() => { let live = true; void loadProductionTrackingAccess().then((a) => { if (live) setPtRead(a.read); }); return () => { live = false; }; }, []);
 
   // Load menu items from API
   React.useEffect(() => {
@@ -835,8 +839,10 @@ export function NavMain() {
     // in after filtering so its items are never subject to HIDDEN_ITEM_HREFS/TITLES (that list
     // predates this module and targets unrelated template screens, not Finance's own routes).
     const withFinanceErp = mergeFinanceErpModule(filtered);
-    return filterNavByUserSelection(withFinanceErp, selectedSidebarItems);
-  }, [navItems, customEntityPages, selectedSidebarItems]);
+    // Production Tracking is merged after the user's sidebar selection (which predates it), so a user
+    // allowed to read it always sees it — see lib/production-tracking/nav.ts.
+    return mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead);
+  }, [navItems, customEntityPages, selectedSidebarItems, ptRead]);
 
   // Whether `pathname` falls anywhere inside a group's item tree — used only to give the
   // module trigger button (which opens the ModuleLauncher dialog, it never navigates directly)
@@ -924,6 +930,7 @@ export function NavMain() {
     Finance: ACCENT_EMERALD,
     Sales: ACCENT_ORANGE,
     Production: ACCENT_ORANGE,
+    "Production Tracking": ACCENT_ORANGE,
     "Legacy ERP": ACCENT_SKY,
     Inventory: ACCENT_SKY,
     Logistics: ACCENT_SKY,

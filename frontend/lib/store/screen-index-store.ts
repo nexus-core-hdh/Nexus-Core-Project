@@ -5,6 +5,7 @@ import { MENU_CHANGED_EVENT } from "@/lib/workspace/menu-events";
 import { getCurrentUser } from "@/lib/auth";
 import { transformMenuItem, mergeAdministrationExtras, type NavGroup, type NavItem } from "@/components/layout/sidebar/nav-main";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
+import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
 import { flattenMenuTree, type ScreenEntry } from "@/lib/search/screen-index";
 
 // Matches the normalization `usePermissionCheck`/`usePermission` apply before
@@ -151,7 +152,9 @@ export const useScreenIndexStore = create<ScreenIndexState>((set, get) => ({
       // Finance ERP in particular has no backend menu-items rows of its own yet (frontend-only
       // phase), so without this merge the Module Launcher's "Finance" section only ever showed
       // whatever the backend happens to seed under that title (currently just one legacy item).
-      const groups = mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus));
+      // Production Tracking is also client-merged (no menu-items rows), shown only with production-tracking:read.
+      const { read: canReadTracking } = await loadProductionTrackingAccess();
+      const groups = mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking);
 
       set({ rawEntries: flattenMenuTree(groups), rawGroups: groups, rawLoaded: true });
     } catch (error) {
