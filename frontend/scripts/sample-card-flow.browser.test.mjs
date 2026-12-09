@@ -339,7 +339,7 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     await deliveryIs("16.12.2026", "recalculated after clearing");
     assert.deepEqual(await starts(), { 1: "2026-12-01", 2: "2026-12-01", 3: "07.12.2026", 7: "07.12.2026", 5: "13.12.2026" });
     assert.equal((await gridRows(page)).find((r) => r.item === 2).resName, "Ans Munir", "the resource is kept");
-    assert.equal(await page.evaluate(`document.querySelector('button[aria-label="Delete item 2"]').disabled`), true, "3 and 7 still follow it");
+    assert.equal(await page.evaluate(`document.querySelector('button[aria-label="Delete item 2"]').disabled`), false, "a followed row can be removed (its followers are shifted)");
 
     // 2) Item 3 now follows Item 7 instead: only that branch (3 → 5) moves.
     await setInput(page, prevInput(3), "7");
@@ -370,6 +370,51 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     assert.equal(saved.deliveryDate, "2026-12-20");
     assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, [t.previousOrderNo, t.plannedStart]])),
       { 1: [null, "2026-12-01"], 2: [null, "2026-12-01"], 7: ["2", "2026-12-07"], 3: ["7", "2026-12-11"], 5: ["3", "2026-12-17"] });
+  });
+
+  it("Delete auto-shifts dependencies: followers of a removed task follow its own Previous Order No (through chains of removed tasks); un-ticking restores them; OK sends and saves the shifted values", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
+    const prevs = () => page.evaluate(`Object.fromEntries([2, 3, 5, 7].map((i) => [i, document.querySelector('input[aria-label="Previous Order No of item ' + i + '"]').value]))`);
+    const shiftedRows = () => page.evaluate(`[...document.querySelectorAll('[data-shifted-from]')].map((td) => Number(td.closest('tr').dataset.taskItem)).sort((a, b) => a - b)`);
+    const note = () => page.evaluate(`document.querySelector('[data-dependency-shifts]')?.textContent.trim() ?? null`);
+    const toggle = (item) => page.click(`document.querySelector('button[aria-label="Delete item ${item}"]')`);
+    assert.deepEqual(await prevs(), { 2: "1", 3: "2", 5: "3", 7: "2" }, "template: 1 → 2 → {3 → 5, 7}");
+
+    // Remove Item 2 (P = 1): BOTH its followers (3 and 7) now follow Item 1 — no "not part of this flow" error.
+    await toggle(2);
+    await page.waitFor(`!!document.querySelector('[data-dependency-shifts]')`, { label: "shift note" });
+    assert.deepEqual(await prevs(), { 2: "1", 3: "1", 5: "3", 7: "1" });
+    assert.deepEqual(await shiftedRows(), [3, 7]);
+    assert.equal(await note(), "2 dependencies were updated automatically because of removed tasks: Item 3 now follows Item 1 (was 2); Item 7 now follows Item 1 (was 2).");
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-request-tasks] [data-row-error]:not(:empty)').length`), 0, "no row errors");
+    assert.notEqual(await delivery(page), "—", "still schedulable");
+
+    // Also remove Item 3 (consecutive removed tasks): Item 5 follows 3 → 2 → 1.
+    await toggle(3);
+    await page.waitFor(`document.querySelector('input[aria-label="Previous Order No of item 5"]').value === "1"`, { label: "chain shift" });
+    assert.deepEqual(await shiftedRows(), [5, 7]);
+
+    // Un-tick Item 2: the rows get their own values back (5 now follows Item 3's own P = 2; 7 follows 2 again).
+    await toggle(2);
+    await page.waitFor(`document.querySelector('input[aria-label="Previous Order No of item 7"]').value === "2"`, { label: "restored" });
+    assert.deepEqual(await prevs(), { 2: "1", 3: "2", 5: "2", 7: "2" });
+    assert.deepEqual(await shiftedRows(), [5]);
+    assert.equal(await note(), "1 dependency was updated automatically because of removed tasks: Item 5 now follows Item 2 (was 3).");
+
+    // Re-tick Item 2 (order of ticking doesn't matter) and save: the shifted values are sent and saved.
+    await toggle(2);
+    await page.waitFor(`document.querySelector('input[aria-label="Previous Order No of item 5"]').value === "1"`, { label: "shifted again" });
+    const d = await delivery(page);
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { label: "create sent" });
+    const sent = (await calls(page, "create"))[0][2].tasks;
+    assert.deepEqual(Object.fromEntries(sent.map((t) => [t.key, [t.previousOrderNo, !!t.deleted]])),
+      { L1: [null, false], L2: ["1", true], L3: ["2", true], L5: ["1", false], L7: ["1", false] });
+    const saved = await page.evaluate(`window.__db.flows[window.__db.flows.length - 1]`);
+    assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, t.previousOrderNo])), { 1: null, 5: "1", 7: "1" }, "saved without the removed tasks, with the shifted P");
+    assert.equal(saved.deliveryDate.split("-").reverse().join("."), d, "the Delivery Date shown is the one saved");
   });
 
   it("a generated 22-row template with three Sample Types: the selected rows (+ untyped) once each, in the template's order, dated by the rule; editing P re-dates without moving rows; OK saves the same dates", async () => {
@@ -480,7 +525,7 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     await page.waitFor(`!!document.querySelector('[data-flow-step="template"] tr[data-template-id="tpl-main"]')`, { timeout: 10000, label: "templates after retry" });
   });
 
-  it("Assign / Clear Resource change only the selected task; Mandatory and predecessor rows can't be deleted; an emptied Duration blocks OK", async () => {
+  it("Assign / Clear Resource change only the selected task; only Mandatory rows can't be deleted; an emptied Duration blocks OK", async () => {
     const page = await open(freshDb());
     await toTasks(page);
     await page.click(`document.querySelector('[data-task-item="3"] td')`);
@@ -495,11 +540,11 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     assert.deepEqual([rows[1].resName, rows[2].resName, rows[3].resName], ["Asim Ali", "", "Asim Ali"], "item 1 untouched");
     const disabled = (item) => page.evaluate(`document.querySelector('[data-task-item="${item}"] button[aria-label="Delete item ${item}"]').disabled`);
     assert.equal(await disabled(1), true, "mandatory");
-    assert.equal(await disabled(2), true, "items 3 and 7 follow it");
+    assert.equal(await disabled(2), false, "items 3 and 7 follow it, but they are shifted when it is removed");
     assert.equal(await disabled(5), false);
     await page.click(`document.querySelector('button[aria-label="Delete item 5"]')`);
     assert.equal((await gridRows(page)).find((r) => r.item === 5).deleted, true);
-    assert.equal(await disabled(3), false, "nothing follows item 3 once item 5 is removed");
+    assert.equal(await disabled(3), false);
     await setInput(page, `document.querySelector('input[aria-label="Duration of item 7"]')`, "");
     await page.waitFor(`/Enter a Duration/.test(document.querySelector('[data-task-item="7"] [data-row-error]').textContent)`, { label: "row error" });
     assert.equal(await delivery(page), "—");

@@ -221,3 +221,61 @@ export function orderSavedTasks<T extends { itemNo: number; previousItemNo: numb
   // Anything left (a saved cycle) keeps its Item No order at the end — never dropped.
   return [...out, ...tasks.filter((t) => !seen.has(t.itemNo)).sort((a, b) => a.itemNo - b.itemNo)];
 }
+
+export interface FlowRowForShift {
+  key: string;
+  itemNo: number;
+  previousOrderNo?: string | null;
+  /** Ticked Delete in Request Tasks: the task is left out of this flow. */
+  removed: boolean;
+}
+
+export interface DependencyShift {
+  key: string;
+  itemNo: number;
+  /** The removed Item No the task named. */
+  from: number;
+  /** The Item No it now follows; null = it became a root task (starts on its own / the flow's Start Date). */
+  to: number | null;
+}
+
+/**
+ * Auto-shift past removed tasks (user request 2026-12-09): a kept task whose Previous Order No names a removed
+ * task inherits that task's own Previous Order No — through any chain of removed tasks — so removing a task never
+ * leaves a task following something that is not in the flow. A removed task with no Previous Order No makes its
+ * followers root tasks. Computed from the final set of removed rows only, so the order Delete was ticked in does
+ * not matter, and un-ticking Delete gives back the rows' own values (they are never overwritten).
+ * Ambiguous chains are NOT guessed: when the chain ends in an invalid / missing Item No, loops among removed tasks,
+ * or would lead back to the task itself, the task keeps its value and computeSchedule reports the problem.
+ * Returns the Previous Order No to use for every KEPT task (by key) and the shifts made.
+ */
+export function shiftPastRemoved(rows: FlowRowForShift[]): { previousOrderNo: Map<string, string | null>; shifts: DependencyShift[] } {
+  const byItem = new Map<number, FlowRowForShift>();
+  for (const r of rows) if (!byItem.has(r.itemNo)) byItem.set(r.itemNo, r);
+  const previousOrderNo = new Map<string, string | null>();
+  const shifts: DependencyShift[] = [];
+  for (const r of rows) {
+    if (r.removed) continue;
+    const own = String(r.previousOrderNo ?? "").trim() || null;
+    previousOrderNo.set(r.key, own);
+    const p = parsePreviousOrderNo(own);
+    if (p == null || Number.isNaN(p) || !byItem.get(p)?.removed) continue;
+    const seen = new Set<number>();
+    let cur = p;
+    let to: number | null | undefined; // undefined = ambiguous: leave the task as it is
+    for (;;) {
+      if (seen.has(cur)) break; // removed tasks follow each other in a loop
+      seen.add(cur);
+      const next = parsePreviousOrderNo(byItem.get(cur)!.previousOrderNo);
+      if (next == null) { to = null; break; }
+      if (Number.isNaN(next) || next === r.itemNo || !byItem.has(next)) break;
+      if (!byItem.get(next)!.removed) { to = next; break; }
+      cur = next;
+    }
+    if (to === undefined) continue;
+    previousOrderNo.set(r.key, to == null ? null : String(to));
+    shifts.push({ key: r.key, itemNo: r.itemNo, from: p, to });
+  }
+  shifts.sort((a, b) => a.itemNo - b.itemNo);
+  return { previousOrderNo, shifts };
+}

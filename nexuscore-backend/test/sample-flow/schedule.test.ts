@@ -93,6 +93,42 @@ describe('Sampling Flow schedule', () => {
     assert.equal(dates(r4)[3], null, 'its follower waits instead of getting a date');
   });
 
+  test('auto-shift past removed tasks: followers inherit the removed task\'s Previous Order No (chains, several followers, roots, any tick order)', () => {
+    const { shiftPastRemoved } = backend;
+    const r = (itemNo: number, prev: string | null, removed = false) => ({ key: `k${itemNo}`, itemNo, previousOrderNo: prev, removed });
+    const run = (rows: ReturnType<typeof r>[]) => { const x = shiftPastRemoved(rows); return { prev: Object.fromEntries(x.previousOrderNo), shifts: x.shifts.map((s) => [s.itemNo, s.from, s.to]) }; };
+    // The screenshot: 1 ← 2 ← 3, 4 (P3, removed), 5 (P3), 6 (P5, removed), 7 (P6) → 7 follows 5.
+    const shot = [r(1, null), r(2, '1'), r(3, '2'), r(4, '3', true), r(5, '3'), r(6, '5', true), r(7, '6')];
+    assert.deepEqual(run(shot), { prev: { k1: null, k2: '1', k3: '2', k5: '3', k7: '5' }, shifts: [[7, 6, 5]] });
+    // Nothing follows the removed task: nothing changes.
+    assert.deepEqual(run([r(1, null), r(2, '1'), r(3, '1', true)]).shifts, []);
+    // Several followers of one removed task.
+    assert.deepEqual(run([r(1, null), r(4, '1', true), r(5, '4'), r(6, '4'), r(7, '4')]).shifts, [[5, 4, 1], [6, 4, 1], [7, 4, 1]]);
+    // The first task (no P) removed: its followers become roots.
+    assert.deepEqual(run([r(1, null, true), r(2, '1'), r(3, '2')]), { prev: { k2: null, k3: '2' }, shifts: [[2, 1, null]] });
+    // Consecutive removed tasks: 4 follows 3 → 2 → 1; the result doesn't depend on row order.
+    const chain = [r(1, null), r(2, '1', true), r(3, '2', true), r(4, '3')];
+    assert.deepEqual(run(chain).prev, { k1: null, k4: '1' });
+    assert.deepEqual(run([...chain].reverse()).prev, { k1: null, k4: '1' });
+    // Un-ticked (nothing removed): every row keeps its own value.
+    assert.deepEqual(run([r(1, null), r(2, '1'), r(3, '2')]), { prev: { k1: null, k2: '1', k3: '2' }, shifts: [] });
+    // Ambiguous — left alone for computeSchedule to report: a loop among removed tasks, a chain back to the task
+    // itself, and a removed task whose own P is not in the flow / not a number.
+    assert.deepEqual(run([r(1, null), r(2, '3', true), r(3, '2', true), r(4, '2')]).prev.k4, '2');
+    assert.deepEqual(run([r(1, null), r(2, '3', true), r(3, '2')]).prev.k3, '2');
+    assert.deepEqual(run([r(1, null), r(2, '9', true), r(3, '2')]).prev.k3, '2');
+    assert.deepEqual(run([r(1, null), r(2, 'x', true), r(3, '2')]).prev.k3, '2');
+    const bad = computeSchedule([t(1, null, 1), t(3, '2', 1)], '2026-12-01');
+    assert.match(bad.errors.join(' '), /Item 3: Follows Item 2, which is not part of this flow/);
+    // The shifted values schedule cleanly (no reference to a removed task).
+    const shifted = run(shot).prev;
+    const s = computeSchedule(shot.filter((x) => !x.removed).map((x) => t(x.itemNo, shifted[x.key], 1)), '2026-12-01');
+    assert.deepEqual(s.errors, []);
+    assert.equal(s.tasks.find((x) => x.itemNo === 7)!.predecessorItemNo, 5);
+    // Parity with the frontend copy.
+    assert.deepEqual(JSON.stringify([...frontend.shiftPastRemoved(shot).previousOrderNo]), JSON.stringify([...backend.shiftPastRemoved(shot).previousOrderNo]));
+  });
+
   test('the frontend copy is the same file and gives identical results', () => {
     const a = readFileSync(path.join(__dirname, '../../src/modules/plm/sample-flow-schedule.ts'), 'utf8').replace(/\r\n/g, '\n');
     const b = readFileSync(path.join(__dirname, '../../../frontend/lib/plm/sample-flow-schedule.ts'), 'utf8').replace(/\r\n/g, '\n');

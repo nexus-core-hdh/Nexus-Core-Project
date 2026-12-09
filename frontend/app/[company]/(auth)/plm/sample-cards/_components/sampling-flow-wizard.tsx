@@ -18,7 +18,7 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
 import { plmApi, legacyErpApi } from "@/lib/nexuscore-api";
-import { computeSchedule } from "@/lib/plm/sample-flow-schedule";
+import { computeSchedule, shiftPastRemoved } from "@/lib/plm/sample-flow-schedule";
 import { describeWorkingDays, workingDaysOrDefault } from "@/lib/plm/working-days";
 import { isSessionExpiredError } from "@/lib/session-expiry";
 import { cn } from "@/lib/utils";
@@ -48,7 +48,6 @@ interface TemplateDetail {
 }
 /** `prev` = this flow's Previous Order No (starts as the template line's; editable here, the template is never changed). */
 interface Row { line: Line; prev: string; start: string; duration: string; resource: Resource; deleted: boolean }
-const isRoot = (r: Row) => !r.prev.trim();
 
 /** Today in the user's own calendar (never shifted by UTC). */
 export const localToday = () => {
@@ -205,35 +204,32 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
     setStep("tasks");
   };
 
+  // Auto-shift past removed rows (the same shiftPastRemoved the server applies on OK): a kept row whose P names a
+  // removed row follows that row's own P instead. Rows keep their own P (un-ticking Delete restores it); the
+  // shifted value is what is shown, scheduled and sent.
+  const shift = useMemo(() => shiftPastRemoved(rows.map((r) => ({ key: r.line.key, itemNo: r.line.itemNo, previousOrderNo: r.prev, removed: r.deleted }))), [rows]);
+  const shiftOf = useMemo(() => new Map(shift.shifts.map((x) => [x.key, x])), [shift]);
+  const prevOf = (r: Row) => (r.deleted ? r.prev : shift.previousOrderNo.get(r.line.key) ?? "");
+  const isRoot = (r: Row) => !prevOf(r).trim();
   // The first root task (lowest Item No without a Previous Order No) carries the flow's Start Date; other
   // root tasks start on it too unless given their own start.
   const firstRootKey = useMemo(() => rows.filter((r) => !r.deleted && isRoot(r))
-    .sort((a, b) => a.line.itemNo - b.line.itemNo)[0]?.line.key ?? null, [rows]);
+    .sort((a, b) => a.line.itemNo - b.line.itemNo)[0]?.line.key ?? null, [rows, shift]); // eslint-disable-line react-hooks/exhaustive-deps
   // The company's working-day calendar, as the server sent it (the default when an older server sends none).
   const workingDays = useMemo(() => workingDaysOrDefault(detail?.workingDays), [detail]);
   // Live schedule of the rows kept (removed rows take no part), on the company's working days.
   const schedule = useMemo(() => computeSchedule(
     rows.filter((r) => !r.deleted).map((r) => ({
-      key: r.line.key, itemNo: r.line.itemNo, previousOrderNo: r.prev,
+      key: r.line.key, itemNo: r.line.itemNo, previousOrderNo: prevOf(r),
       duration: r.duration.trim() === "" ? null : Number(r.duration), start: r.line.key === firstRootKey ? null : r.start || null,
     })),
     startDate,
     workingDays,
-  ), [rows, startDate, firstRootKey, workingDays]);
+  ), [rows, shift, startDate, firstRootKey, workingDays]); // eslint-disable-line react-hooks/exhaustive-deps
   const planned = useMemo(() => new Map(schedule.tasks.map((t) => [t.key, t])), [schedule]);
   // Display order = the template's own Detail order (Item No). The schedule (dependency order) only gives the
   // dates — changing a Previous Order No, Duration or Start Date never moves a row.
   const ordered = useMemo(() => [...rows].sort((a, b) => a.line.itemNo - b.line.itemNo), [rows]);
-  // A row another kept row follows can't be removed; neither can a mandatory one.
-  const followedBy = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const r of rows) {
-      if (r.deleted) continue;
-      const p = Number(r.prev.trim());
-      if (r.prev.trim() && Number.isInteger(p) && p !== r.line.itemNo) m.set(p, r.line.itemNo);
-    }
-    return m;
-  }, [rows]);
   const update = (key: string, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.line.key === key ? { ...r, ...patch } : r)));
   const selected = rows.find((r) => r.line.key === selectedKey) || null;
 
@@ -259,7 +255,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
           key: r.line.key,
           deleted: r.deleted || undefined,
           start: r.line.key !== firstRootKey && isRoot(r) && r.start ? r.start : undefined,
-          previousOrderNo: r.prev.trim() || null,
+          previousOrderNo: (r.deleted ? r.prev : prevOf(r)).trim() || null,
           duration: r.duration.trim() === "" ? null : Number(r.duration),
           resourceId: r.resource?.kind === "resource" ? r.resource.id : null,
           resourceEmployeeId: r.resource?.kind === "employee" ? r.resource.id : null,
@@ -461,8 +457,9 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                     {ordered.map((r) => {
                       const s = planned.get(r.line.key);
                       const root = isRoot(r);
-                      const lockedBy = followedBy.get(r.line.itemNo);
-                      const cannotDelete = r.line.mandatory || (!!lockedBy && !r.deleted);
+                      const moved = shiftOf.get(r.line.key);
+                      // Only a mandatory row can't be removed; the rows following a removed row are shifted.
+                      const cannotDelete = r.line.mandatory;
                       return (
                         <tr key={r.line.key} data-task-item={r.line.itemNo} onClick={() => setSelectedKey(r.line.key)}
                           className={cn("cursor-pointer", selectedKey === r.line.key ? "bg-primary/10" : "hover:bg-accent/50", r.deleted && "text-muted-foreground line-through")}>
@@ -485,14 +482,15 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                               value={r.duration} onChange={(e) => update(r.line.key, { duration: e.target.value })} />
                           </td>
                           <td className={cn(CELL, "text-center")}><Checkbox checked={r.line.mandatory} disabled aria-label="Mandatory" /></td>
-                          <td className={cn(CELL, "text-center")} title={r.line.mandatory ? "Mandatory — can't be removed" : lockedBy ? `Item ${lockedBy} follows it` : "Remove from this flow"}>
+                          <td className={cn(CELL, "text-center")} title={r.line.mandatory ? "Mandatory — can't be removed" : "Remove from this flow"}>
                             <Checkbox aria-label={`Delete item ${r.line.itemNo}`} checked={r.deleted} disabled={cannotDelete}
                               onCheckedChange={(v) => update(r.line.key, { deleted: !!v })} />
                           </td>
                           <td className={cn(CELL, "text-right tabular-nums")}>{r.line.itemNo}</td>
-                          <td className={cn(CELL, "text-right")} data-prev>
-                            <Input inputMode="numeric" aria-label={`Previous Order No of item ${r.line.itemNo}`} className="h-7 w-14 text-right text-[12px] tabular-nums" disabled={r.deleted}
-                              value={r.prev} placeholder=""
+                          <td className={cn(CELL, "text-right")} data-prev data-shifted-from={moved ? moved.from : undefined}
+                            title={moved ? `Was ${moved.from}: Item ${moved.from} is removed, so this task ${moved.to == null ? "now starts on its own" : `now follows Item ${moved.to}`}.` : undefined}>
+                            <Input inputMode="numeric" aria-label={`Previous Order No of item ${r.line.itemNo}`} className={cn("h-7 w-14 text-right text-[12px] tabular-nums", moved && "border-amber-400 bg-amber-50 dark:bg-amber-950/40")} disabled={r.deleted}
+                              value={r.deleted ? r.prev : prevOf(r)} placeholder=""
                               onClick={(e) => e.stopPropagation()} onChange={(e) => update(r.line.key, { prev: e.target.value.replace(/[^0-9]/g, "").slice(0, 6) })} />
                           </td>
                           <td className={CELL}>{r.line.sampleType?.name || "All"}</td>
@@ -513,6 +511,12 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                 <span className="ml-auto text-xs text-muted-foreground">Sample Quantity</span>
                 <Input type="number" min={1} aria-label="Sample Quantity" className="h-8 w-20 text-right" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
               </div>
+              {shift.shifts.length > 0 && (
+                <p className="rounded-md border border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200" role="status" data-dependency-shifts>
+                  {shift.shifts.length === 1 ? "1 dependency was" : `${shift.shifts.length} dependencies were`} updated automatically because of removed tasks:{" "}
+                  {shift.shifts.map((x) => `Item ${x.itemNo} ${x.to == null ? "now starts on its own" : `now follows Item ${x.to}`} (was ${x.from})`).join("; ")}.
+                </p>
+              )}
               {schedule.errors.length > 0 && <ErrorLine text={schedule.errors.join(" ")} />}
             </>
           )}

@@ -189,18 +189,72 @@ describe('Sampling Flow — Sample Types and Request Tasks from the saved templa
   });
 });
 
+describe('Sampling Flow — removing a task auto-shifts its followers (user request 2026-12-09)', () => {
+  // Proto selection: 1 (root, mandatory) → 2 → 3 → 5.
+  const saved = async (f: any) => Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, [t.previousOrderNo, t.previousItemNo]]));
+  test('a removed middle task: its follower now follows the removed task\'s own predecessor; saved and read back the same', async () => {
+    const c = await card(A, deptA);
+    const f = await confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }] });
+    assert.deepEqual(await saved(f), { 1: [null, null], 3: ['1', 1], 5: ['3', 3] }, 'Item 3 follows Item 1 now; Item 5 unchanged');
+    const again = (await ctrl.getCardFlow(c, A) as any).flows.find((x: any) => x.id === f.id);
+    assert.deepEqual(await saved(again), await saved(f), 'reopened: the same dependencies');
+    const rows = await flowRows(c);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].tasks.map((t) => [t.itemNo, t.previousOrderNo]).sort((a, b) => (a[0] as number) - (b[0] as number)), [[1, null], [3, '1'], [5, '3']]);
+    // Dates are the scheduler's for the shifted chain 1 → 3 → 5.
+    const by = Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, t]));
+    assert.ok(by[3].plannedStart > by[1].plannedStart && by[5].plannedStart > by[3].plannedStart);
+  });
+
+  test('consecutive removed tasks (2 and 3, ticked in any order): Item 5 follows 3 → 2 → 1', async () => {
+    for (const order of [['2', '3'], ['3', '2']]) {
+      const f = await confirm(await card(A, deptA), { tasks: order.map((n) => ({ key: mainLines[n], deleted: true })) });
+      assert.deepEqual(await saved(f), { 1: [null, null], 5: ['1', 1] });
+    }
+  });
+
+  test('several followers of one removed task are all shifted; a removed task without a predecessor makes its followers roots', async () => {
+    // 3 and 5 both follow 2; then 2 is removed → both follow 1.
+    const f = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['5'], previousOrderNo: '2' }, { key: mainLines['2'], deleted: true }] });
+    assert.deepEqual(await saved(f), { 1: [null, null], 3: ['1', 1], 5: ['1', 1] });
+    // 2 made a root, then removed → 3 becomes a root (starts on the Start Date).
+    const g = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['2'], previousOrderNo: null, deleted: true }] });
+    assert.deepEqual(await saved(g), { 1: [null, null], 3: [null, null], 5: ['3', 3] });
+    assert.equal(g.tasks.find((t: any) => t.itemNo === 3).plannedStart, '2026-12-01');
+  });
+
+  test('removing the last task or a task nothing follows changes no other task', async () => {
+    const f = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['5'], deleted: true }] });
+    assert.deepEqual(await saved(f), { 1: [null, null], 2: ['1', 1], 3: ['2', 2] });
+  });
+
+  test('ambiguous chains are not guessed: a removed task that leads back to its follower is refused, nothing saved', async () => {
+    const c = await card(A, deptA);
+    // Item 2 (removed) follows Item 3, Item 3 follows Item 2 → shifting would make 3 follow itself.
+    await assert.rejects(confirm(c, { tasks: [{ key: mainLines['2'], previousOrderNo: '3', deleted: true }] }), /Item 3: Follows Item 2, which is not part of this flow/);
+    assert.equal((await flowRows(c)).length, 0);
+  });
+
+  test('a failure after the shift (a foreign resource) writes nothing; the template is never changed', async () => {
+    const tplBefore = JSON.stringify(await prisma.plmTemplateLine.findMany({ where: { templateId: tpl.main }, orderBy: { sequence: 'asc' } }));
+    const c = await card(A, deptA);
+    await assert.rejects(confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }, { key: mainLines['3'], resourceEmployeeId: emp.b1 }] }), /not one of this company's employees/);
+    assert.equal((await flowRows(c)).length, 0);
+    assert.equal(JSON.stringify(await prisma.plmTemplateLine.findMany({ where: { templateId: tpl.main }, orderBy: { sequence: 'asc' } })), tplBefore);
+  });
+});
+
 describe('Sampling Flow — validation and failures write nothing', () => {
   const refused = async (cardId: string, extra: any, re: RegExp, u: U = A) => {
     await assert.rejects(confirm(cardId, extra, u), re);
     assert.equal((await flowRows(cardId)).length, 0, 'nothing saved');
   };
-  test('no / duplicate / foreign Sample Types, removing a mandatory task or a predecessor, a bad quantity, start or resource', async () => {
+  test('no / duplicate / foreign Sample Types, removing a mandatory task, a bad quantity, start or resource', async () => {
     const c = await card(A, deptA);
     await refused(c, { sampleTypeIds: [] }, /Select at least one Sample Type/);
     await refused(c, { sampleTypeIds: [ST.proto, ST.proto] }, /selected twice/);
     await refused(c, { sampleTypeIds: [ST.fit, 'nope'] }, /not on this template/);
     await refused(c, { tasks: [{ key: mainLines['1'], deleted: true }] }, /Item 1 is mandatory/);
-    await refused(c, { tasks: [{ key: mainLines['2'], deleted: true }] }, /Item 2 can't be removed: Item 3 follows it/);
     await refused(c, { sampleQuantity: 0 }, /Sample Quantity/);
     await refused(c, { startDate: '2026-13-01' }, /valid Start Date/);
     await refused(c, { tasks: [{ key: mainLines['2'], resourceEmployeeId: emp.b1 }] }, /not one of this company's employees/);

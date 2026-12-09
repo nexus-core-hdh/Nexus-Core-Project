@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlmDefinitionsService } from './plm-definitions.service';
 import { PlmOperationsService } from './plm-operations.service';
-import { computeSchedule, orderSavedTasks, toDayNumber, type ScheduleTaskInput } from './sample-flow-schedule';
+import { computeSchedule, orderSavedTasks, shiftPastRemoved, toDayNumber, type ScheduleTaskInput } from './sample-flow-schedule';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { assertAssignableResources, assertPlmResourceLink, readResourceLinks, writeResourceLinks, type ResourceRef } from './plm-resource-link';
 import {
@@ -225,7 +225,7 @@ export class SampleFlowService {
     }
     // Previous Order No: the user's for this flow when sent, else the template line's. The scheduler validates it
     // (not an Item No / not in the flow / itself / circular) exactly as the Request Tasks grid does.
-    const prevOf = (l: (typeof included)[number]): string | null => {
+    const givenPrevOf = (l: (typeof included)[number]): string | null => {
       const c = choices.get(l.key);
       if (!c || c.previousOrderNo === undefined) return l.previousOrderNo;
       const v = c.previousOrderNo == null ? "" : String(c.previousOrderNo).trim();
@@ -238,12 +238,11 @@ export class SampleFlowService {
       if (l.mandatory) throw new BadRequestException(`Item ${l.itemNo} is mandatory and can't be removed.`);
     }
     const kept = included.filter((l) => !deleted.has(l.key));
-    for (const l of kept) {
-      const p = Number(String(prevOf(l) ?? '').trim());
-      const before = included.find((x) => x.itemNo === p);
-      if (before && deleted.has(before.key)) throw new BadRequestException(`Item ${before.itemNo} can't be removed: Item ${l.itemNo} follows it.`);
-    }
     if (!kept.length) throw new BadRequestException('The flow has no tasks.');
+    // Auto-shift (the same function the Request Tasks grid shows live): a kept task following a removed one
+    // follows that task's own predecessor instead; what is saved is the shifted value.
+    const shifted = shiftPastRemoved(included.map((l) => ({ key: l.key, itemNo: l.itemNo, previousOrderNo: givenPrevOf(l), removed: deleted.has(l.key) }))).previousOrderNo;
+    const prevOf = (l: (typeof included)[number]): string | null => (shifted.has(l.key) ? shifted.get(l.key)! : givenPrevOf(l));
 
     const quantity = Number(dto.sampleQuantity);
     if (!Number.isInteger(quantity) || quantity < 1) throw new BadRequestException('Sample Quantity must be a whole number of 1 or more.');
