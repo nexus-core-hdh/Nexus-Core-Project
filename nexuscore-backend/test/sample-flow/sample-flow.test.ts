@@ -244,6 +244,79 @@ describe('Sampling Flow — removing a task auto-shifts its followers (user requ
   });
 });
 
+describe('Sampling Flow — auto-shift: a failure inside the save transaction rolls everything back', () => {
+  // The real service on a Prisma client whose interactive transaction fails right AFTER the flow and its tasks
+  // (with the shifted Previous Order Nos) were written inside it — so the rollback, not an early check, is tested.
+  const failingService = (seen: { tasks: any[] }) => {
+    const wrapTx = (tx: any) => new Proxy(tx, {
+      get(target, prop) {
+        if (prop === 'sampleFlow') {
+          return new Proxy(target.sampleFlow, {
+            get(model, k) {
+              if (k === 'create') {
+                return async (args: any) => {
+                  const flow = await model.create(args);
+                  seen.tasks = await target.sampleFlowTask.findMany({ where: { flowId: flow.id }, orderBy: { itemNo: 'asc' } });
+                  throw new Error('injected failure after the flow and its tasks were written');
+                };
+              }
+              const v = model[k]; return typeof v === 'function' ? v.bind(model) : v;
+            },
+          });
+        }
+        const v = target[prop]; return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const db = new Proxy(prisma, {
+      get(target, prop, recv) {
+        if (prop === '$transaction') return (fn: any, opts?: any) => target.$transaction((tx: any) => fn(wrapTx(tx)), opts);
+        const v = Reflect.get(target, prop, recv); return typeof v === 'function' ? v.bind(target) : v;
+      },
+    }) as PrismaService;
+    const ops = new PlmOperationsService(db, { publish: async () => {} } as any, { log: async () => {} } as any);
+    return new SampleFlowService(db, new PlmDefinitionsService(db), ops, new CompanyCalendarService(db));
+  };
+  const dto = (extra: any = {}) => ({ requestKey: key(), templateId: tpl.main, sampleTypeIds: [ST.proto], startDate: '2026-12-01', sampleQuantity: 1, colorwayId: 'CW-1', ...extra });
+
+  test('a new flow: the shifted tasks were written inside the transaction, then the failure leaves no flow and no task rows', async () => {
+    const c = await card(A, deptA);
+    const seen = { tasks: [] as any[] };
+    const d = dto({ tasks: [{ key: mainLines['2'], deleted: true }, { key: mainLines['3'], deleted: true }] });
+    const tasksBefore = await prisma.sampleFlowTask.count();
+    await assert.rejects(failingService(seen).createFlow(c, d as any, A as any), /injected failure/);
+    assert.deepEqual(seen.tasks.map((t) => [t.itemNo, t.previousOrderNo, t.previousItemNo]), [[1, null, null], [5, '1', 1]],
+      'inside the transaction: Item 5 was written following Item 1 (shifted past removed 3 → 2)');
+    assert.equal((await flowRows(c)).length, 0, 'no SampleFlow for the card');
+    assert.equal(await prisma.sampleFlow.count({ where: { requestKey: d.requestKey } }), 0, 'no flow with the request key');
+    assert.equal(await prisma.sampleFlowTask.count({ where: { id: { in: seen.tasks.map((t) => t.id) } } }), 0, 'none of the written task rows survived');
+    assert.equal(await prisma.sampleFlowTask.count(), tasksBefore, 'no task rows added anywhere');
+    // The same card can still be confirmed normally afterwards (no half-written state blocks it).
+    const ok = await confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }, { key: mainLines['3'], deleted: true }] });
+    assert.deepEqual(ok.tasks.map((t: any) => [t.itemNo, t.previousOrderNo]), [[1, null], [5, '1']]);
+  });
+
+  test('a revision: the failure also undoes the old flow\'s "revised" status; the active flow and its tasks are exactly as before', async () => {
+    const c = await card(A, deptA);
+    const v1 = await confirm(c);
+    const snapshot = async () => JSON.stringify((await flowRows(c)).map((f) => ({ ...f, tasks: [...f.tasks].sort((a, b) => a.itemNo - b.itemNo) })));
+    const before = await snapshot();
+    const seen = { tasks: [] as any[] };
+    await assert.rejects(failingService(seen).createFlow(c, dto({ previousFlowId: v1.id, colorwayId: undefined, tasks: [{ key: mainLines['2'], deleted: true }] }) as any, A as any), /injected failure/);
+    assert.deepEqual(seen.tasks.map((t) => [t.itemNo, t.previousOrderNo]), [[1, null], [3, '1'], [5, '3']], 'the shifted version 2 was written inside the transaction');
+    assert.equal(await snapshot(), before, 'version 1 still active and unchanged; no version 2');
+    assert.equal((await prisma.sampleFlow.findUnique({ where: { id: v1.id } }))!.status, 'active');
+  });
+
+  test('company isolation: another company\'s user can\'t save a flow with removed tasks on this company\'s card; nothing written', async () => {
+    const c = await card(A, deptA);
+    await assert.rejects(confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }] }, B));
+    assert.equal((await flowRows(c)).length, 0);
+    // …and this company's own user can.
+    const f = await confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }] }, A);
+    assert.deepEqual(f.tasks.map((t: any) => [t.itemNo, t.previousOrderNo]), [[1, null], [3, '1'], [5, '3']]);
+  });
+});
+
 describe('Sampling Flow — validation and failures write nothing', () => {
   const refused = async (cardId: string, extra: any, re: RegExp, u: U = A) => {
     await assert.rejects(confirm(cardId, extra, u), re);
