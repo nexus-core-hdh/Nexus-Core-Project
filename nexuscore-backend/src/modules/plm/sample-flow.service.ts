@@ -240,7 +240,7 @@ export class SampleFlowService {
     const kept = included.filter((l) => !deleted.has(l.key));
     if (!kept.length) throw new BadRequestException('The flow has no tasks.');
     // Auto-shift (the same function the Request Tasks grid shows live): a kept task following a removed one
-    // follows that task's own predecessor instead; what is saved is the shifted value.
+    // follows the nearest earlier kept row (by Item No) instead; what is saved is the shifted value.
     const shifted = shiftPastRemoved(included.map((l) => ({ key: l.key, itemNo: l.itemNo, previousOrderNo: givenPrevOf(l), removed: deleted.has(l.key) }))).previousOrderNo;
     const prevOf = (l: (typeof included)[number]): string | null => (shifted.has(l.key) ? shifted.get(l.key)! : givenPrevOf(l));
 

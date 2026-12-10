@@ -93,7 +93,7 @@ describe('Sampling Flow schedule', () => {
     assert.equal(dates(r4)[3], null, 'its follower waits instead of getting a date');
   });
 
-  test('auto-shift past removed tasks: followers inherit the removed task\'s Previous Order No (chains, several followers, roots, any tick order)', () => {
+  test('auto-shift past removed tasks: followers move to the nearest earlier kept row by Item No (chains, several followers, roots, any tick order)', () => {
     const { shiftPastRemoved } = backend;
     const r = (itemNo: number, prev: string | null, removed = false) => ({ key: `k${itemNo}`, itemNo, previousOrderNo: prev, removed });
     const run = (rows: ReturnType<typeof r>[]) => { const x = shiftPastRemoved(rows); return { prev: Object.fromEntries(x.previousOrderNo), shifts: x.shifts.map((s) => [s.itemNo, s.from, s.to]) }; };
@@ -112,12 +112,19 @@ describe('Sampling Flow schedule', () => {
     assert.deepEqual(run([...chain].reverse()).prev, { k1: null, k4: '1' });
     // Un-ticked (nothing removed): every row keeps its own value.
     assert.deepEqual(run([r(1, null), r(2, '1'), r(3, '2')]), { prev: { k1: null, k2: '1', k3: '2' }, shifts: [] });
-    // Ambiguous — left alone for computeSchedule to report: a loop among removed tasks, a chain back to the task
-    // itself, and a removed task whose own P is not in the flow / not a number.
-    assert.deepEqual(run([r(1, null), r(2, '3', true), r(3, '2', true), r(4, '2')]).prev.k4, '2');
-    assert.deepEqual(run([r(1, null), r(2, '3', true), r(3, '2')]).prev.k3, '2');
-    assert.deepEqual(run([r(1, null), r(2, '9', true), r(3, '2')]).prev.k3, '2');
-    assert.deepEqual(run([r(1, null), r(2, 'x', true), r(3, '2')]).prev.k3, '2');
+    // The user's case (2026-12-10): 4 Printing (P 3), 5 Finishing (P 3, removed), 6 Packing (P 5) → Packing follows 4,
+    // the nearest earlier kept row — not Finishing's own P (3) — whatever the Sample Types.
+    const user = [r(1, null), r(2, '1'), r(3, '2'), r(4, '3'), r(5, '3', true), r(6, '5'), r(7, '6')];
+    assert.deepEqual(run(user), { prev: { k1: null, k2: '1', k3: '2', k4: '3', k6: '4', k7: '6' }, shifts: [[6, 5, 4]] });
+    // 4 removed too → 3; the removed rows' own P never matters (a loop / unknown / bad value among them included).
+    assert.deepEqual(run([r(1, null), r(2, '1'), r(3, '2'), r(4, '3', true), r(5, '3', true), r(6, '5')]).prev.k6, '3');
+    assert.deepEqual(run([r(1, null), r(2, '3', true), r(3, '2', true), r(4, '2')]).prev.k4, '1');
+    assert.deepEqual(run([r(1, null), r(2, '9', true), r(3, '2')]).prev.k3, '1');
+    assert.deepEqual(run([r(1, null), r(2, 'x', true), r(3, '2')]).prev.k3, '1');
+    // Never the task itself: 2 follows removed 3 and is itself the nearest row before 3 → it follows 1.
+    assert.deepEqual(run([r(1, null), r(2, '3'), r(3, null, true)]).prev.k2, '1');
+    // A missing Item No that is not a removed row is not touched (computeSchedule reports it).
+    assert.deepEqual(run([r(1, null), r(3, '2')]), { prev: { k1: null, k3: '2' }, shifts: [] });
     const bad = computeSchedule([t(1, null, 1), t(3, '2', 1)], '2026-12-01');
     assert.match(bad.errors.join(' '), /Item 3: Follows Item 2, which is not part of this flow/);
     // The shifted values schedule cleanly (no reference to a removed task).

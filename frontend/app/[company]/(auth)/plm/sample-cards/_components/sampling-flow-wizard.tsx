@@ -205,7 +205,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
   };
 
   // Auto-shift past removed rows (the same shiftPastRemoved the server applies on OK): a kept row whose P names a
-  // removed row follows that row's own P instead. Rows keep their own P (un-ticking Delete restores it); the
+  // removed row follows the nearest earlier kept row (by O) instead. Rows keep their own P (un-ticking Delete restores it); the
   // shifted value is what is shown, scheduled and sent.
   const shift = useMemo(() => shiftPastRemoved(rows.map((r) => ({ key: r.line.key, itemNo: r.line.itemNo, previousOrderNo: r.prev, removed: r.deleted }))), [rows]);
   const shiftOf = useMemo(() => new Map(shift.shifts.map((x) => [x.key, x])), [shift]);

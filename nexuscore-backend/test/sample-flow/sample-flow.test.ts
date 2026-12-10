@@ -192,7 +192,7 @@ describe('Sampling Flow — Sample Types and Request Tasks from the saved templa
 describe('Sampling Flow — removing a task auto-shifts its followers (user request 2026-12-09)', () => {
   // Proto selection: 1 (root, mandatory) → 2 → 3 → 5.
   const saved = async (f: any) => Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, [t.previousOrderNo, t.previousItemNo]]));
-  test('a removed middle task: its follower now follows the removed task\'s own predecessor; saved and read back the same', async () => {
+  test('a removed middle task: its follower now follows the nearest earlier kept row; saved and read back the same', async () => {
     const c = await card(A, deptA);
     const f = await confirm(c, { tasks: [{ key: mainLines['2'], deleted: true }] });
     assert.deepEqual(await saved(f), { 1: [null, null], 3: ['1', 1], 5: ['3', 3] }, 'Item 3 follows Item 1 now; Item 5 unchanged');
@@ -213,14 +213,13 @@ describe('Sampling Flow — removing a task auto-shifts its followers (user requ
     }
   });
 
-  test('several followers of one removed task are all shifted; a removed task without a predecessor makes its followers roots', async () => {
+  test('several followers of one removed task are all shifted; the nearest earlier kept row wins over the removed task\'s own P', async () => {
     // 3 and 5 both follow 2; then 2 is removed → both follow 1.
     const f = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['5'], previousOrderNo: '2' }, { key: mainLines['2'], deleted: true }] });
     assert.deepEqual(await saved(f), { 1: [null, null], 3: ['1', 1], 5: ['1', 1] });
-    // 2 made a root, then removed → 3 becomes a root (starts on the Start Date).
-    const g = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['2'], previousOrderNo: null, deleted: true }] });
-    assert.deepEqual(await saved(g), { 1: [null, null], 3: [null, null], 5: ['3', 3] });
-    assert.equal(g.tasks.find((t: any) => t.itemNo === 3).plannedStart, '2026-12-01');
+    // 3 follows 1 and is removed; 5 followed 3 → it follows 2 (the nearest earlier kept row), not 3's own P (1).
+    const g = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['3'], previousOrderNo: '1', deleted: true }] });
+    assert.deepEqual(await saved(g), { 1: [null, null], 2: ['1', 1], 5: ['2', 2] });
   });
 
   test('removing the last task or a task nothing follows changes no other task', async () => {
@@ -228,11 +227,9 @@ describe('Sampling Flow — removing a task auto-shifts its followers (user requ
     assert.deepEqual(await saved(f), { 1: [null, null], 2: ['1', 1], 3: ['2', 2] });
   });
 
-  test('ambiguous chains are not guessed: a removed task that leads back to its follower is refused, nothing saved', async () => {
-    const c = await card(A, deptA);
-    // Item 2 (removed) follows Item 3, Item 3 follows Item 2 → shifting would make 3 follow itself.
-    await assert.rejects(confirm(c, { tasks: [{ key: mainLines['2'], previousOrderNo: '3', deleted: true }] }), /Item 3: Follows Item 2, which is not part of this flow/);
-    assert.equal((await flowRows(c)).length, 0);
+  test('never the task itself: 2 follows removed 3 → 2 follows 1 (the removed rows\' own P doesn\'t matter)', async () => {
+    const f = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['2'], previousOrderNo: '3' }, { key: mainLines['3'], previousOrderNo: '2', deleted: true }] });
+    assert.deepEqual(await saved(f), { 1: [null, null], 2: ['1', 1], 5: ['2', 2] });
   });
 
   test('a failure after the shift (a foreign resource) writes nothing; the template is never changed', async () => {

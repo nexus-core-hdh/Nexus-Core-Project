@@ -372,7 +372,7 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
       { 1: [null, "2026-12-01"], 2: [null, "2026-12-01"], 7: ["2", "2026-12-07"], 3: ["7", "2026-12-11"], 5: ["3", "2026-12-17"] });
   });
 
-  it("Delete auto-shifts dependencies: followers of a removed task follow its own Previous Order No (through chains of removed tasks); un-ticking restores them; OK sends and saves the shifted values", async () => {
+  it("Delete auto-shifts dependencies: followers of a removed task follow the nearest earlier kept row (O); un-ticking restores them; OK sends and saves the shifted values", async () => {
     const page = await open(freshDb());
     await toTasks(page);
     await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2026-12-01");
@@ -396,7 +396,7 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     await page.waitFor(`document.querySelector('input[aria-label="Previous Order No of item 5"]').value === "1"`, { label: "chain shift" });
     assert.deepEqual(await shiftedRows(), [5, 7]);
 
-    // Un-tick Item 2: the rows get their own values back (5 now follows Item 3's own P = 2; 7 follows 2 again).
+    // Un-tick Item 2: the rows get their own values back (5 now follows 2, the nearest kept row before 3; 7 follows 2 again).
     await toggle(2);
     await page.waitFor(`document.querySelector('input[aria-label="Previous Order No of item 7"]').value === "2"`, { label: "restored" });
     assert.deepEqual(await prevs(), { 2: "1", 3: "2", 5: "2", 7: "2" });
