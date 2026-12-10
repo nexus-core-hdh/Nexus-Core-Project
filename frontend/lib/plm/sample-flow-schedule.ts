@@ -16,6 +16,10 @@
 // after its predecessor's end; Delivery Date = the first working day after the last end. With every weekday
 // working (ALL_DAYS, the default when no calendar is given) this is exactly the calendar-day rule above.
 // Weekly off-days only — public / company holidays are a separate, later feature.
+// Manual start of a dependent task (user decision 2026-12-10): a task that follows another may be given its own
+// start date. It must not be before the earliest start the rule gives (the first working day after its
+// predecessor's end) — an earlier date is an error, never silently moved. An off-day moves to the next working day.
+// Its successors are dated from it as usual.
 // Dates are "YYYY-MM-DD" calendar days computed in UTC, so no time zone can shift the chosen day.
 // A task whose predecessor is missing, has no date, or sits in a cycle gets NO date and an error —
 // never an invented one; a schedule with any error has no Delivery Date and cannot be confirmed.
@@ -27,7 +31,8 @@ export interface ScheduleTaskInput {
   previousOrderNo?: string | null;
   /** Days; null/undefined = not set yet (an error). */
   duration?: number | null;
-  /** Root tasks only: its own start date ("YYYY-MM-DD"); defaults to the flow's start date. */
+  /** Its own start date ("YYYY-MM-DD"). Root task: defaults to the flow's start date. Dependent task: a manual start,
+   *  on or after the earliest the rule gives; omitted = that earliest start. */
   start?: string | null;
 }
 
@@ -147,7 +152,16 @@ export function computeSchedule(input: ScheduleTaskInput[], flowStart: string, w
     } else {
       const before = resolve(byItem.get(p)!);
       if (before.end == null) r.error = `Waiting for Item ${p}, which has no date.`;
-      else start = addWorkingDays(toDayNumber(before.end)!, 1, cal);
+      else {
+        const earliest = addWorkingDays(toDayNumber(before.end)!, 1, cal);
+        if (!t.start) start = earliest;
+        else {
+          const own = toDayNumber(t.start);
+          if (own == null) r.error = `Start date "${t.start}" is not a valid date.`;
+          else if (nextWorkingDay(own, cal) < earliest) r.error = `Start date ${t.start} is before Item ${p} ends (${before.end}); the earliest start is ${fromDayNumber(earliest)}.`;
+          else start = nextWorkingDay(own, cal);
+        }
+      }
     }
     if (start != null) {
       r.start = fromDayNumber(start);
@@ -220,6 +234,13 @@ export function orderSavedTasks<T extends { itemNo: number; previousItemNo: numb
   }
   // Anything left (a saved cycle) keeps its Item No order at the end — never dropped.
   return [...out, ...tasks.filter((t) => !seen.has(t.itemNo)).sort((a, b) => a.itemNo - b.itemNo)];
+}
+
+/** The earliest start of a task that follows a task ending on `predecessorEnd` (the first working day after it). */
+export function earliestStartAfter(predecessorEnd: string, workingDays: readonly number[] = ALL_DAYS): string | null {
+  const end = toDayNumber(predecessorEnd);
+  const cal = parseWorkingDays(workingDays as number[]);
+  return end == null || !cal ? null : fromDayNumber(addWorkingDays(end, 1, cal));
 }
 
 export interface FlowRowForShift {

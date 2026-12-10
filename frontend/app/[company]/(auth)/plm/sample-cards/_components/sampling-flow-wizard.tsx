@@ -18,7 +18,7 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
 import { plmApi, legacyErpApi } from "@/lib/nexuscore-api";
-import { computeSchedule, shiftPastRemoved } from "@/lib/plm/sample-flow-schedule";
+import { computeSchedule, earliestStartAfter, shiftPastRemoved } from "@/lib/plm/sample-flow-schedule";
 import { describeWorkingDays, workingDaysOrDefault } from "@/lib/plm/working-days";
 import { isSessionExpiredError } from "@/lib/session-expiry";
 import { cn } from "@/lib/utils";
@@ -141,6 +141,14 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
         const d: TemplateDetail = await plmApi.sampleFlows.template(sampleCardId, revise.template.id) as any;
         const types = (revise.sampleTypes || []).map((t: any) => t.id);
         const inFlow = new Map<string, any>((revise.tasks || []).map((t: any) => [t.templateLineId, t]));
+        // A saved dependent task whose start is later than its predecessor allowed was given a manual start: keep it.
+        const savedByItem = new Map<number, any>((revise.tasks || []).map((t: any) => [t.itemNo, t]));
+        const wd = workingDaysOrDefault(d.workingDays);
+        const manualStartOf = (t: any): string => {
+          const p = t.previousItemNo != null ? savedByItem.get(t.previousItemNo) : null;
+          const earliest = p?.plannedEnd ? earliestStartAfter(p.plannedEnd, wd) : null;
+          return earliest && t.plannedStart && t.plannedStart > earliest ? t.plannedStart : "";
+        };
         setDetail(d);
         setSelectedTypes(types);
         setStartDate(revise.startDate || localToday());
@@ -148,7 +156,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
         setRows(d.lines.filter((l) => l.sampleTypeId == null || types.includes(l.sampleTypeId)).map((l) => {
           const t = inFlow.get(l.key);
           const prev = String((t ? t.previousOrderNo : l.previousOrderNo) ?? "");
-          return { line: l, prev, start: t && !prev.trim() ? t.plannedStart : "", duration: String(t ? t.duration : l.duration ?? ""), resource: t ? t.resource : l.resource, deleted: !t };
+          return { line: l, prev, start: !t ? "" : !prev.trim() ? t.plannedStart : manualStartOf(t), duration: String(t ? t.duration : l.duration ?? ""), resource: t ? t.resource : l.resource, deleted: !t };
         }));
       } catch (e: any) {
         setError(e?.message || "Couldn't load the flow's template");
@@ -254,7 +262,8 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
         tasks: rows.map((r) => ({
           key: r.line.key,
           deleted: r.deleted || undefined,
-          start: r.line.key !== firstRootKey && isRoot(r) && r.start ? r.start : undefined,
+          // A root's own start, or a dependent task's manual start (the server refuses one before its predecessor ends).
+          start: r.line.key !== firstRootKey && r.start ? r.start : undefined,
           previousOrderNo: (r.deleted ? r.prev : prevOf(r)).trim() || null,
           duration: r.duration.trim() === "" ? null : Number(r.duration),
           resourceId: r.resource?.kind === "resource" ? r.resource.id : null,
@@ -471,9 +480,23 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                               <Input type="date" aria-label={`Start of item ${r.line.itemNo}`} className="h-7 w-36 text-[12px]"
                                 value={r.line.key === firstRootKey ? startDate : r.start || startDate}
                                 onChange={(e) => { const v = e.target.value; if (r.line.key === firstRootKey) setStartDate(v); else update(r.line.key, { start: v }); }} />
+                            ) : !r.deleted && (r.start || s?.start) ? (
+                              // A dependent task: its automatic date (after its predecessor ends), or a manual one the user
+                              // chose — not before that earliest date (the row shows an error otherwise).
+                              <span className="inline-flex items-center gap-1">
+                                <Input type="date" aria-label={`Start of item ${r.line.itemNo}`} data-dependent-start data-manual-start={r.start ? "1" : undefined}
+                                  className={cn("h-7 w-36 text-[12px]", r.start && "border-amber-400 bg-amber-50 dark:bg-amber-950/40")}
+                                  title={r.start ? "Manual start date" : "Automatic: the first working day after the previous task ends. Change it to set your own date."}
+                                  value={r.start || s?.start || ""} onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => update(r.line.key, { start: e.target.value })} />
+                                {r.start ? (
+                                  <Button type="button" variant="ghost" size="sm" className="h-6 px-1.5 text-[11px]" aria-label={`Automatic start of item ${r.line.itemNo}`}
+                                    title="Back to the automatic date" onClick={(e) => { e.stopPropagation(); update(r.line.key, { start: "" }); }}>Auto</Button>
+                                ) : null}
+                              </span>
                             ) : <span className={cn(!s?.start && "text-muted-foreground")}>{r.deleted ? "" : shortDate(s?.start) || "—"}</span>}
                             {/* A chosen start on a weekly off-day: the task starts on the next working day. */}
-                            {root && !r.deleted && s?.start && s.start !== (r.line.key === firstRootKey ? startDate : r.start || startDate) ? (
+                            {!r.deleted && s?.start && (root || r.start) && s.start !== (root ? (r.line.key === firstRootKey ? startDate : r.start || startDate) : r.start) ? (
                               <span className="ml-1 whitespace-nowrap text-[11px] text-muted-foreground" data-moved-start title="Not a working day: the task starts on the next working day.">→ {shortDate(s.start)}</span>
                             ) : null}
                           </td>
@@ -491,7 +514,11 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                             title={moved ? `Was ${moved.from}: Item ${moved.from} is removed, so this task ${moved.to == null ? "now starts on its own" : `now follows Item ${moved.to}`}.` : undefined}>
                             <Input inputMode="numeric" aria-label={`Previous Order No of item ${r.line.itemNo}`} className={cn("h-7 w-14 text-right text-[12px] tabular-nums", moved && "border-amber-400 bg-amber-50 dark:bg-amber-950/40")} disabled={r.deleted}
                               value={r.deleted ? r.prev : prevOf(r)} placeholder=""
-                              onClick={(e) => e.stopPropagation()} onChange={(e) => update(r.line.key, { prev: e.target.value.replace(/[^0-9]/g, "").slice(0, 6) })} />
+                              onClick={(e) => e.stopPropagation()} onChange={(e) => {
+                                const prev = e.target.value.replace(/[^0-9]/g, "").slice(0, 6);
+                                // Becoming a root / a dependent changes what the row's own start means: start it fresh.
+                                update(r.line.key, isRoot(r) !== !prev.trim() ? { prev, start: "" } : { prev });
+                              }} />
                           </td>
                           <td className={CELL}>{r.line.sampleType?.name || "All"}</td>
                           <td className={cn(CELL, "max-w-64 truncate")} title={r.line.explanation || ""}>{r.line.explanation || ""}</td>

@@ -40,7 +40,7 @@ function buildFlow(cardId, d, prev) {
     sampleTypes: det.sampleTypes.filter((t) => d.sampleTypeIds.includes(t.id)),
     startDate: d.startDate, deliveryDate: s.deliveryDate, sampleQuantity: d.sampleQuantity, currentTaskId: null,
     tasks: s.tasks.map((x) => { const l = byKey.get(x.key); const c = choice.get(l.key); const p = prevTasks.get(l.key);
-      return { id: "t-" + l.key + "-" + (prev ? prev.version + 1 : 1), itemNo: l.itemNo, previousOrderNo: prevOf(l), templateLineId: l.key, sampleType: l.sampleType, process: l.process,
+      return { id: "t-" + l.key + "-" + (prev ? prev.version + 1 : 1), itemNo: l.itemNo, previousOrderNo: prevOf(l), previousItemNo: x.predecessorItemNo, templateLineId: l.key, sampleType: l.sampleType, process: l.process,
         explanation: l.explanation, resource: resourceFor(l, c),
         mandatory: l.mandatory, duration: dur(l), plannedStart: x.start, plannedEnd: x.end, status: p ? p.status : "planned", plmTask: null }; }),
   };
@@ -199,7 +199,7 @@ const writes = async (page) => (await calls(page)).filter((c) => ["create", "nex
 const btn = (label, root = "document") => `[...${root}.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
 const step = (name) => `document.querySelector('[data-flow-step="${name}"]')`;
 const setInput = (page, selector, value) => page.evaluate(`(() => { const el = ${selector}; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-const gridRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => ({ item: Number(tr.dataset.taskItem), process: tr.children[0].textContent.trim(), resCode: tr.children[1].textContent.trim(), resName: tr.children[2].textContent.trim(), start: tr.children[3].querySelector('input')?.value || tr.children[3].textContent.trim(), duration: tr.children[4].querySelector('input').value, deleted: tr.children[6].querySelector('button')?.getAttribute('aria-checked') === 'true', note: tr.children[11].textContent.trim() }))`);
+const gridRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => ({ item: Number(tr.dataset.taskItem), process: tr.children[0].textContent.trim(), resCode: tr.children[1].textContent.trim(), resName: tr.children[2].textContent.trim(), start: ((i) => (i && i.hasAttribute('data-dependent-start') ? i.value.split('-').reverse().join('.') : i?.value))(tr.children[3].querySelector('input')) || tr.children[3].textContent.trim(), duration: tr.children[4].querySelector('input').value, deleted: tr.children[6].querySelector('button')?.getAttribute('aria-checked') === 'true', note: tr.children[11].textContent.trim() }))`);
 const delivery = (page) => page.evaluate(`document.querySelector('[data-delivery-date]').textContent.trim()`);
 
 /** Start Sampling Flow → Yes → pick template → tick types → OK: lands on the Request Tasks grid. */
@@ -314,12 +314,12 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     assert.deepEqual([by()[1].start, by()[2].start, by()[3].start, by()[7].start, by()[5].start], ["2026-12-01", "07.12.2026", "13.12.2026", "13.12.2026", "19.12.2026"], "items 3 and 7 both follow item 2");
     // A Duration change moves everything after it.
     await setInput(page, `document.querySelector('input[aria-label="Duration of item 2"]')`, "8");
-    await page.waitFor(`[...document.querySelectorAll('[data-task-item="3"] td')][3].textContent.trim() === "16.12.2026"`, { label: "duration recalculated" });
+    await page.waitFor(`document.querySelector('input[aria-label="Start of item 3"]').value === "2026-12-16"`, { label: "duration recalculated" });
     rows = await gridRows(page);
     assert.deepEqual([by()[7].start, by()[5].start, await delivery(page)], ["16.12.2026", "22.12.2026", "25.12.2026"]);
     // The Start Date moves the whole chain.
     await setInput(page, `document.querySelector('input[aria-label="Start of item 1"]')`, "2027-01-04");
-    await page.waitFor(`[...document.querySelectorAll('[data-task-item="2"] td')][3].textContent.trim() === "10.01.2027"`, { label: "start recalculated" });
+    await page.waitFor(`document.querySelector('input[aria-label="Start of item 2"]').value === "2027-01-10"`, { label: "start recalculated" });
     assert.equal(await delivery(page), "28.01.2027");
     assert.deepEqual(await writes(page), []);
   });
@@ -417,6 +417,56 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     assert.equal(saved.deliveryDate.split("-").reverse().join("."), d, "the Delivery Date shown is the one saved");
   });
 
+  it("a following task's Start can be set by hand: later tasks move with it; a date before its predecessor ends is refused; Auto restores the automatic date; OK saves it and Revise keeps it", async () => {
+    const page = await open(freshDb());
+    await toTasks(page);
+    const startOf = (item) => `document.querySelector('input[aria-label="Start of item ${item}"]')`;
+    const deliveryIs = (text, label) => page.waitFor(`document.querySelector('[data-delivery-date]').textContent.trim() === ${JSON.stringify(text)}`, { label });
+    await setInput(page, startOf(1), "2026-12-01");
+    await deliveryIs("22.12.2026", "baseline");
+    assert.equal(await page.evaluate(`${startOf(3)}.value`), "2026-12-13", "automatic: the day after Item 2 ends");
+    assert.equal(await page.evaluate(`${startOf(3)}.hasAttribute('data-manual-start')`), false);
+
+    // A later date by hand: Item 3 and the task after it (5) move; the other branch (7) stays.
+    await setInput(page, startOf(3), "2026-12-15");
+    await deliveryIs("24.12.2026", "re-dated from the manual start");
+    let rows = Object.fromEntries((await gridRows(page)).map((r) => [r.item, r.start]));
+    assert.deepEqual([rows[3], rows[5], rows[7]], ["15.12.2026", "21.12.2026", "13.12.2026"]);
+    assert.equal(await page.evaluate(`${startOf(3)}.dataset.manualStart`), "1");
+
+    // Before Item 2 ends: an error on the row, no Delivery Date, OK refused.
+    await setInput(page, startOf(3), "2026-12-10");
+    await page.waitFor(`document.querySelector('[data-task-item="3"] [data-row-error]').textContent.includes("Start date 2026-12-10 is before Item 2 ends (2026-12-12); the earliest start is 2026-12-13.")`, { label: "too early" });
+    assert.equal(await delivery(page), "—");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`!!document.querySelector('[data-flow-step="tasks"] [data-flow-error]')`, { label: "refused" });
+    assert.deepEqual(await writes(page), []);
+
+    // Auto: back to the automatic date.
+    await page.click(`document.querySelector('button[aria-label="Automatic start of item 3"]')`);
+    await deliveryIs("22.12.2026", "automatic again");
+    assert.equal(await page.evaluate(`${startOf(3)}.value`), "2026-12-13");
+
+    // Set it again and save: the manual start is sent and saved; the dates are the server's (same scheduler).
+    await setInput(page, startOf(3), "2026-12-15");
+    await deliveryIs("24.12.2026", "manual again");
+    await page.click(btn("OK", step("tasks")));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "create")`, { label: "saved" });
+    const sent = Object.fromEntries((await calls(page, "create"))[0][2].tasks.map((t) => [t.key, t.start]));
+    assert.deepEqual([sent.L3, sent.L5, sent.L7], ["2026-12-15", undefined, undefined], "only Item 3 carries a start");
+    const saved = await page.evaluate(`window.__db.flows[window.__db.flows.length - 1]`);
+    assert.deepEqual(Object.fromEntries(saved.tasks.map((t) => [t.itemNo, t.plannedStart])), { 1: "2026-12-01", 2: "2026-12-07", 3: "2026-12-15", 7: "2026-12-13", 5: "2026-12-21" });
+
+    // Revise: the saved manual start comes back as manual (later than Item 2 allowed); the others stay automatic.
+    await page.waitFor(`!![...document.querySelectorAll('button')].find((b) => b.textContent.trim() === "Revise")`, { timeout: 10000, label: "sidebar" });
+    await page.click(btn("Revise"));
+    await page.waitFor(`!!document.querySelector('[data-request-tasks]') && !!document.querySelector('input[aria-label="Start of item 3"]')`, { timeout: 10000, label: "revise grid" });
+    assert.equal(await page.evaluate(`${startOf(3)}.value`), "2026-12-15");
+    assert.equal(await page.evaluate(`${startOf(3)}.dataset.manualStart`), "1");
+    assert.equal(await page.evaluate(`${startOf(5)}.hasAttribute('data-manual-start')`), false, "Item 5's later date came from Item 3, not by hand");
+    assert.equal(await delivery(page), "24.12.2026");
+  });
+
   it("a generated 22-row template with three Sample Types: the selected rows (+ untyped) once each, in the template's order, dated by the rule; editing P re-dates without moving rows; OK saves the same dates", async () => {
     // Generated, not SFTEST: rows cycle untyped / Initial Sample / Lab Dips / Strike-Off; the Initial + Lab + untyped rows
     // form 3 branches built in a shuffled order (many rows follow a LATER row); Strike-Off rows are independent roots.
@@ -498,7 +548,7 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     // Item 7 now follows Item 3: only it moves, on the calendar.
     await setInput(page, `document.querySelector('input[aria-label="Previous Order No of item 7"]')`, "3");
     o = oracle({ 2: 1, 3: 2, 5: 3, 7: 3 }, "2026-12-06");
-    await page.waitFor(`[...document.querySelectorAll('[data-task-item="7"] td')][3].textContent.trim() === ${JSON.stringify(dmy(o.s[7]))}`, { label: "re-dated" });
+    await page.waitFor(`document.querySelector('input[aria-label="Start of item 7"]').value === ${JSON.stringify(o.s[7])}`, { label: "re-dated" });
     assert.equal(await delivery(page), dmy(o.delivery));
 
     await page.click(btn("OK", step("tasks")));

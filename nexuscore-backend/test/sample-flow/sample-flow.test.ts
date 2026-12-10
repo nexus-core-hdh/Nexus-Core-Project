@@ -241,6 +241,18 @@ describe('Sampling Flow — removing a task auto-shifts its followers (user requ
   });
 });
 
+describe('Sampling Flow — manual start of a following task (user decision 2026-12-10)', () => {
+  test('a later start by hand is saved and its successors are dated from it; one before the predecessor ends is refused, nothing saved', async () => {
+    // Proto: 1 (5 d) → 2 (5 d: 12-07, ends 12-12) → 3 (3 d) → 5 (1 d); every day is a working day.
+    const f = await confirm(await card(A, deptA), { tasks: [{ key: mainLines['3'], start: '2026-12-16' }] });
+    const by = Object.fromEntries(f.tasks.map((t: any) => [t.itemNo, t.plannedStart]));
+    assert.deepEqual(by, { 1: '2026-12-01', 2: '2026-12-07', 3: '2026-12-16', 5: '2026-12-20' });
+    const c = await card(A, deptA);
+    await assert.rejects(confirm(c, { tasks: [{ key: mainLines['3'], start: '2026-12-12' }] }), /Item 3: Start date 2026-12-12 is before Item 2 ends \(2026-12-12\); the earliest start is 2026-12-13/);
+    assert.equal((await flowRows(c)).length, 0);
+  });
+});
+
 describe('Sampling Flow — auto-shift: a failure inside the save transaction rolls everything back', () => {
   // The real service on a Prisma client whose interactive transaction fails right AFTER the flow and its tasks
   // (with the shifted Previous Order Nos) were written inside it — so the rollback, not an early check, is tested.

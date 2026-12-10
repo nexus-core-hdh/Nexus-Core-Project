@@ -93,6 +93,31 @@ describe('Sampling Flow schedule', () => {
     assert.equal(dates(r4)[3], null, 'its follower waits instead of getting a date');
   });
 
+  test('a manual start on a following task (user decision 2026-12-10): on/after the earliest start it is used and its successors follow; before it is an error', () => {
+    // 1 (5 d) → 2 (2 d) → 3 (1 d); 2's earliest start is 12-07.
+    const auto = computeSchedule([t(1, null, 5), t(2, '1', 2), t(3, '2', 1)], '2026-12-01');
+    assert.deepEqual(dates(auto), { 1: '2026-12-01', 2: '2026-12-07', 3: '2026-12-10' });
+    const later = computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-09'), t(3, '2', 1)], '2026-12-01');
+    assert.deepEqual(later.errors, []);
+    assert.deepEqual(dates(later), { 1: '2026-12-01', 2: '2026-12-09', 3: '2026-12-12' }, 'Item 3 follows the manual start');
+    assert.equal(later.deliveryDate, '2026-12-14');
+    const same = computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-07'), t(3, '2', 1)], '2026-12-01');
+    assert.deepEqual(dates(same), dates(auto), 'the earliest day itself is allowed');
+    const early = computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-06'), t(3, '2', 1)], '2026-12-01');
+    assert.equal(early.deliveryDate, null);
+    assert.match(early.errors.join(' '), /Item 2: Start date 2026-12-06 is before Item 1 ends \(2026-12-06\); the earliest start is 2026-12-07\./);
+    assert.match(early.tasks.find((x) => x.itemNo === 3)!.error!, /Waiting for Item 2/);
+    assert.match(computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-02-30')], '2026-12-01').errors.join(' '), /Start date "2026-02-30" is not a valid date/);
+    // Mon–Sat: a manual start on a Sunday (12-13) moves to Monday (12-14), as a root's does.
+    const wd = [1, 2, 3, 4, 5, 6];
+    const sun = computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-13')], '2026-12-01', wd);
+    assert.equal(sun.tasks.find((x) => x.itemNo === 2)!.start, '2026-12-14');
+    assert.equal(backend.earliestStartAfter('2026-12-12', wd), '2026-12-14', 'Saturday end → Monday');
+    assert.equal(backend.earliestStartAfter('bad', wd), null);
+    // Parity with the frontend copy.
+    assert.deepEqual(frontend.computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-09'), t(3, '2', 1)], '2026-12-01', wd), backend.computeSchedule([t(1, null, 5), t(2, '1', 2, '2026-12-09'), t(3, '2', 1)], '2026-12-01', wd));
+  });
+
   test('auto-shift past removed tasks: followers move to the nearest earlier kept row by Item No (chains, several followers, roots, any tick order)', () => {
     const { shiftPastRemoved } = backend;
     const r = (itemNo: number, prev: string | null, removed = false) => ({ key: `k${itemNo}`, itemNo, previousOrderNo: prev, removed });
