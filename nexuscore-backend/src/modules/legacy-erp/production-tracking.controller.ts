@@ -53,8 +53,8 @@ export class ProductionTrackingController {
     if (report === 'departments') return this.reports.departments(f, s('department'));
     if (report === 'materials') {
       const kind = s('material') ?? 'all';
-      if (!['yarn', 'fabric', 'all'].includes(kind)) throw new BadRequestException('Material must be yarn, fabric or all');
-      return this.reports.materials(f, kind as 'yarn' | 'fabric' | 'all');
+      if (!['yarn', 'fabric', 'trim', 'all'].includes(kind)) throw new BadRequestException('Material must be yarn, fabric, trim or all');
+      return this.reports.materials(f, kind as 'yarn' | 'fabric' | 'trim' | 'all');
     }
     if (report === 'daily') {
       const processId = s('processId') ? Number(s('processId')) : undefined;

@@ -148,14 +148,14 @@ const DEPTS_DATA = {
       workers: [{ name: "Line A", orders: 3, sent: 1200, received: 700, returned: 20, completed: 680 }, { name: "Line B", orders: 1, sent: 200, received: 100, returned: 0, completed: 100 }] },
   },
 };
-const mline = (workOrderNo, material, code, unit, required, ordered, received, availability) => ({ workOrderId: 101, workOrderNo, customer: "Customer", style: "ST", deliveryDate: "2026-12-20", material, code, name: code + " name", unit, colors: "NAVY", source: "saved",
-  required, ordered, received, toReceive: Math.max(0, required - received), notOrdered: Math.max(0, required - ordered), onOrder: Math.max(0, ordered - received), availability });
+const mline = (workOrderNo, material, code, unit, required, ordered, received, availability, stock = null, stockUnit = stock == null ? null : unit) => ({ workOrderId: 101, workOrderNo, customer: "Customer", style: "ST", deliveryDate: "2026-12-20", material, code, name: code + " name", unit, colors: "NAVY", source: "saved",
+  required, ordered, received, toReceive: Math.max(0, required - received), notOrdered: Math.max(0, required - ordered), onOrder: Math.max(0, ordered - received), availability, stock, stockUnit });
 const MATERIALS_DATA = {
   today: "2026-12-09", truncated: false, warnings: [],
   summary: { orders: 2, lines: 3, available: 1, onOrder: 1, short: 1,
-    yarn: [{ unit: "BAG", required: 10, received: 4, ordered: 4, notOrdered: 6 }, { unit: "KG", required: 105, received: 46, ordered: 105, notOrdered: 0 }], fabric: [] },
-  items: [{ material: "yarn", code: "YB", name: "YB name", unit: "BAG", orders: 1, required: 10, ordered: 4, received: 4, toReceive: 6, notOrdered: 6, short: 1 }],
-  lines: [mline("W/O-0001", "yarn", "YB", "BAG", 10, 4, 4, "short"), mline("W/O-0001", "yarn", "YA", "KG", 100, 100, 40, "on-order"), mline("W/O-0002", "yarn", "YC", "KG", 5, 5, 6, "available")],
+    yarn: [{ unit: "BAG", required: 10, received: 4, ordered: 4, notOrdered: 6 }, { unit: "KG", required: 105, received: 46, ordered: 105, notOrdered: 0 }], fabric: [], trim: [{ unit: "CONE", required: 8, received: 2, ordered: 8, notOrdered: 0 }] },
+  items: [{ material: "yarn", code: "YB", name: "YB name", unit: "BAG", orders: 1, required: 10, ordered: 4, received: 4, toReceive: 6, notOrdered: 6, short: 1, stock: 3, stockUnit: "BAG" }],
+  lines: [mline("W/O-0001", "yarn", "YB", "BAG", 10, 4, 4, "short", 3), mline("W/O-0001", "yarn", "YA", "KG", 100, 100, 40, "on-order", 12, "BAG"), mline("W/O-0002", "yarn", "YC", "KG", 5, 5, 6, "available")],
 };
 const pt = (date, completed, due, cumCompleted, cumDue) => ({ date, sent: 0, received: completed, repairSent: 0, completed, due, cumCompleted, cumDue });
 const DAILY_DATA = {
@@ -346,16 +346,25 @@ describe("Production Tracking pages, real pages in real workspace tabs with the 
     await page.waitFor(`!!document.querySelector('[data-pt-material-lines]')`, { timeout: 20000, label: "materials" });
     assert.equal(await page.evaluate(`document.querySelectorAll('[data-material-line]').length`), 3);
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-material-line] [data-availability]')].map((b) => b.dataset.availability)`), ["short", "on-order", "available"]);
+    // Available Stock column: the line's unit, the item's Base Unit named when it isn't converted, — for none.
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-pt-material-lines] thead th')].map((h) => h.textContent).slice(10, 13)`), ["To Receive", "Available Stock", "Not Ordered"]);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-material-line] [data-stock]')].map((c) => c.textContent)`), ["3", "12BAG", "—"]);
     assert.match(await text('[data-kpi="yarn-totals"]'), /4 \/ 10 BAG ?· 6 not ordered.*46 \/ 105 KG/);
     assert.match(await text('[data-kpi="fabric-totals"]'), /No requirement/);
+    assert.match(await text('[data-kpi="trim-totals"]'), /Trim — received \/ required\s*2 \/ 8 CONE/);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-material]')].map((b) => b.textContent.trim())`), ["All", "Yarn", "Fabric", "Trim"]);
     await page.click(`document.querySelector('[data-kpi="short"]')`);
     await page.waitFor(`document.querySelectorAll('[data-material-line]').length === 1`, { label: "short only" });
-    assert.match(await text('[data-material-line]'), /W\/O-0001.*YB — YB name.*BAG 10 4 4 6 6 Short/);
+    assert.match(await text('[data-material-line]'), /W\/O-0001.*YB — YB name.*BAG 10 4 4 6 3 6 Short/);
     await page.click(`document.querySelector('[data-material="yarn"]')`);
     await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "materials").at(-1)[1][0].material === "yarn"`, { label: "yarn requested" });
+    await page.click(`document.querySelector('[data-material="trim"]')`);
+    await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "materials").at(-1)[1][0].material === "trim"`, { label: "trim requested" });
+    await page.click(`document.querySelector('[data-material="yarn"]')`);
+    await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "materials").at(-1)[1][0].material === "yarn"`, { label: "yarn again" });
     await page.click(`document.querySelector('[data-view="items"]')`);
     await page.waitFor(`!!document.querySelector('[data-material-item="YB"]')`, { label: "by material" });
-    assert.match(await text('[data-material-item="YB"]'), /Yarn YB — YB name BAG 1 10 4 4 6 6 1/);
+    assert.match(await text('[data-material-item="YB"]'), /Yarn YB — YB name BAG 1 10 4 4 6 3 6 1/);
   });
 
   it("10. Daily Plan vs Actual: range sent to the server; chart of the chosen process; cumulative due vs completed; plans listed", async () => {

@@ -240,7 +240,8 @@ describe('Production Tracking Phase 2 reports (test database)', () => {
       { inventoryId: 1, code: 'YA', name: 'Yarn A', unit: 'KG', requirement: 40, purchaseOrdered: null, received: null, materialColor: 'RED' },
       { inventoryId: 2, code: 'YB', name: 'Yarn B', unit: 'BAG', requirement: 10, purchaseOrdered: 4, received: 4 },
       { inventoryId: 3, code: 'YC', name: 'Yarn C', unit: 'KG', requirement: 5, purchaseOrdered: 5, received: 6 },
-    ] : id === o2.id && material === 'fabric' ? [{ inventoryId: 9, code: 'FB', name: 'Fleece', unit: 'YARD', requirement: 30, purchaseOrdered: null, received: null }] : []);
+    ] : id === o2.id && material === 'fabric' ? [{ inventoryId: 9, code: 'FB', name: 'Fleece', unit: 'YARD', requirement: 30, purchaseOrdered: null, received: null }]
+      : id === o2.id && material === 'trim' ? [{ inventoryId: 12, code: 'TH', name: 'Thread', unit: 'CONE', requirement: 8, purchaseOrdered: 8, received: 8 }] : []);
     const fake = { build: async (sel: { workOrderIds: number[] }, material: string) => ({ workOrders: sel.workOrderIds.map((id) => ({ workOrderId: id, source: 'saved', rows: rows(id, material) })) }) };
     const svc = new ProductionTrackingReportsService(prisma, tracking, deps.pf, fake as any, deps.dy);
     const r: any = await asA(() => svc.materials(MINE));
@@ -249,16 +250,57 @@ describe('Production Tracking Phase 2 reports (test database)', () => {
     assert.deepEqual(['required', 'ordered', 'received', 'toReceive', 'notOrdered', 'availability'].map((k) => line('YB')[k]), [10, 4, 4, 6, 6, 'short']);
     assert.deepEqual(['toReceive', 'availability'].map((k) => line('YC')[k]), [0, 'available']);
     assert.deepEqual(['ordered', 'received', 'notOrdered', 'availability', 'workOrderId'].map((k) => line('FB')[k]), [0, 0, 30, 'short', o2.id]);
-    assert.deepEqual(r.lines.map((l: any) => l.availability), ['short', 'short', 'on-order', 'available'], 'shortages first');
+    assert.deepEqual(['material', 'required', 'received', 'availability', 'workOrderId'].map((k) => line('TH')[k]), ['trim', 8, 8, 'available', o2.id], 'Trim is part of Material Planning');
+    assert.deepEqual(r.lines.map((l: any) => l.availability), ['short', 'short', 'on-order', 'available', 'available'], 'shortages first');
     assert.deepEqual(r.summary.yarn, [{ unit: "BAG", required: 10, received: 4, ordered: 4, notOrdered: 6 }, { unit: "KG", required: 105, received: 46, ordered: 105, notOrdered: 0 }]);
     assert.deepEqual(r.summary.fabric, [{ unit: 'YARD', required: 30, received: 0, ordered: 0, notOrdered: 30 }]);
-    assert.deepEqual([r.summary.orders, r.summary.lines, r.summary.available, r.summary.onOrder, r.summary.short], [2, 4, 1, 1, 2]);
+    assert.deepEqual(r.summary.trim, [{ unit: 'CONE', required: 8, received: 8, ordered: 8, notOrdered: 0 }]);
+    assert.deepEqual([r.summary.orders, r.summary.lines, r.summary.available, r.summary.onOrder, r.summary.short], [2, 5, 2, 1, 2]);
+    assert.deepEqual((await asA(() => svc.materials(MINE, 'trim')) as any).lines.map((l: any) => l.code), ['TH']);
     assert.ok(!r.lines.some((l: any) => l.material === 'yarn' && l.unit === 'YARD'));
     const fabricOnly: any = await asA(() => svc.materials(MINE, 'fabric'));
     assert.deepEqual(fabricOnly.lines.map((l: any) => l.code), ['FB']);
     // The real requirement report on orders with no BOM: nothing invented.
     const real: any = await asA(() => reports.materials(MINE));
-    assert.deepEqual([real.lines.length, real.summary.yarn, real.summary.fabric], [0, [], []]);
+    assert.deepEqual([real.lines.length, real.summary.yarn, real.summary.fabric, real.summary.trim], [0, [], [], []]);
+  });
+
+  test('Material Planning: Available Stock = the item\'s Stock on Hand (Inventory Card), in the line\'s unit when the item converts it', async () => {
+    const unit = (name: string) => one(Prisma.sql`INSERT INTO "MD_UnitSetItem" ("UnitCode","UnitName","IsDeleted") VALUES (${`${name}-${RUN}`.slice(0, 20)}, ${name}, 0) RETURNING "RecId" AS id`);
+    const kg = await unit('KG'), bag = await unit('BAG');
+    const item = (code: string) => one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId","InventoryCode","InventoryName","AccessCode","IsDeleted") VALUES (1, ${`${code}-${RUN}`}, ${code}, 'YARN', 0) RETURNING "RecId" AS id`);
+    const stocked = await item('STK'), empty = await item('EMP');
+    for (const id of [stocked, empty]) {
+      await prisma.$executeRaw`INSERT INTO "IM_ItemUnitItemSize" ("InventoryId","UnitItemId","UnitFactor","UnitDivisor","IsMainUnit","IsDeleted") VALUES (${id}, ${kg}, 1, 1, 1, 0), (${id}, ${bag}, 1, 50, 0, 0)`;
+    }
+    // 500 KG received (Purchase Receipt), 100 KG returned (Purchase Return) → 400 KG on hand.
+    const rec = (type: number) => one(Prisma.sql`INSERT INTO "IM_Receipt" ("ReceiptType","ReceiptNo","ReceiptDate","CompanyId","WorkplaceId","IsDeleted") VALUES (${type}, ${`R-${RUN}-${type}`}, '2026-12-01'::date, 1, 1, 0) RETURNING "RecId" AS id`);
+    for (const [type, qty] of [[2, 500], [122, 100]] as const) {
+      await prisma.$executeRaw`INSERT INTO "IM_ReceiptItem" ("InventoryReceiptId","ReceiptType","InventoryId","UnitId","Quantity","IsDeleted") VALUES (${await rec(type)}, ${type}, ${stocked}, ${kg}, ${qty}, 0)`;
+    }
+    const rows = (id: number) => (id === o1.id ? [
+      { inventoryId: stocked, code: 'S-KG', name: 'Stocked', unit: 'KG', requirement: 600, purchaseOrdered: 0, received: 0 },
+      { inventoryId: stocked, code: 'S-BAG', name: 'Stocked', unit: 'BAG', requirement: 20, purchaseOrdered: 0, received: 0 },
+      { inventoryId: stocked, code: 'S-CONE', name: 'Stocked', unit: 'CONE', requirement: 3, purchaseOrdered: 0, received: 0 },
+      { inventoryId: empty, code: 'E-KG', name: 'Empty', unit: 'KG', requirement: 5, purchaseOrdered: 0, received: 0 },
+      { inventoryId: null, code: 'N', name: 'No item', unit: 'KG', requirement: 5, purchaseOrdered: 0, received: 0 },
+    ] : id === o2.id ? [{ inventoryId: stocked, code: 'S-KG', name: 'Stocked', unit: 'KG', requirement: 50, purchaseOrdered: 0, received: 0 }] : []);
+    const fake = { build: async (sel: { workOrderIds: number[] }) => ({ workOrders: sel.workOrderIds.map((id) => ({ workOrderId: id, source: 'saved', rows: rows(id) })) }) };
+    const svc = new ProductionTrackingReportsService(prisma, tracking, deps.pf, fake as any, deps.dy);
+    const r: any = await asA(() => svc.materials(MINE, 'yarn'));
+    const stockOf = (code: string, wo = o1.id) => { const l = r.lines.find((x: any) => x.code === code && x.workOrderId === wo); return [l.stock, l.stockUnit]; };
+    assert.deepEqual(stockOf('S-KG'), [400, 'KG'], 'Stock on Hand in the Base Unit');
+    assert.deepEqual(stockOf('S-BAG'), [8, 'BAG'], '400 KG ÷ 50 = 8 BAG, through the unit tab');
+    assert.deepEqual(stockOf('S-CONE'), [400, 'KG'], 'no conversion to CONE: the Base Unit figure, with its unit named');
+    assert.deepEqual(stockOf('E-KG'), [0, 'KG']);
+    assert.deepEqual(stockOf('N'), [null, null], 'no item id: no stock');
+    assert.deepEqual(stockOf('S-KG', o2.id), [400, 'KG'], 'warehouse stock, the same figure on every order');
+    const item1 = r.items.find((t: any) => t.code === 'S-KG');
+    assert.deepEqual([item1.orders, item1.required, item1.stock, item1.stockUnit], [2, 650, 400, 'KG'], 'By Material: stock once, not added per order');
+    // Company isolation: the stock is company A's receipts only — company B has none of it.
+    const lineB = { inventoryId: stocked, unit: 'KG' } as any;
+    await runAsLegacyCompany(B, () => (svc as any).attachStock([lineB]));
+    assert.deepEqual([lineB.stock, lineB.stockUnit], [0, 'KG'], 'B has no stock of A\'s receipts');
   });
 
   test('process sequence: the linked PLM Process Card code (numbers as numbers), then processes without a card by their own code', async () => {

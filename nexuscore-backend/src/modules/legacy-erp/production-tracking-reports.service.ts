@@ -6,8 +6,12 @@ import { ProcessFollowUpService, PRODUCTION_TYPE_MANUFACTURING } from './process
 import { YarnRequirementReportService, RequirementMaterial } from './yarn-requirement-report.service';
 import { DyeingFollowUpService } from './dyeing-follow-up.service';
 import { materialRowsWithBalances } from './work-order-summary.service';
+import { loadStockValuations } from './inventory-card.service';
+import { applyUnitFactor } from './unit-conversion.util';
 import { CHUNK, localToday, OrderSnapshot, ProductionTrackingService, TrackingFilters } from './production-tracking.service';
 import { daysBetween, r4, Stage, totalsByUnit } from './production-tracking.calc';
+
+const MATERIAL_LABEL: Record<RequirementMaterial, string> = { yarn: 'Yarn', fabric: 'Fabric', trim: 'Trim' };
 
 // Production Tracking — Phase 2 reports (2026-12-09). READ ONLY; like Phase 1 they calculate no
 // quantity of their own: every figure is an order snapshot's (ProductionTrackingService) or comes
@@ -17,7 +21,7 @@ import { daysBetween, r4, Stage, totalsByUnit } from './production-tracking.calc
 //                     processes, Packing List, Dispatch) summed per unit across the orders, with the
 //                     orders of one department and — for a Process — its factories (Order Manufacturing
 //                     Entry lines, ProcessFollowUpService) / for an outside process its subcontractors.
-//   Materials         Yarn / Fabric requirement per order × material (YarnRequirementReportService, as the
+//   Materials         Yarn / Fabric / Trim requirement per order × material (YarnRequirementReportService, as the
 //                     Order Summary): Required, Purchase Ordered, Received; To Receive = Required − Received,
 //                     Not Ordered = Required − Ordered (never below 0). Availability: Received ≥ Required →
 //                     Available; Ordered ≥ Required → On Order; else Short.
@@ -126,7 +130,7 @@ export class ProductionTrackingReportsService {
         orders: r.rows.map((o: any) => ({ id: Number(o.id), workOrderNo: text(o.workOrderNo), customer: text(o.customerName), style: text(o.styleCode) ?? text(o.styleName), orderDate: o.orderDate ?? null, deliveryDate: o.deliveryDate ?? null })),
       }));
     const byId = new Map(orders.map((o: any) => [o.id, o]));
-    const kinds: RequirementMaterial[] = kind === 'all' ? ['yarn', 'fabric'] : [kind];
+    const kinds: RequirementMaterial[] = kind === 'all' ? ['yarn', 'fabric', 'trim'] : [kind];
     const lines: any[] = [];
     const warnings: string[] = [];
     const ids = orders.map((o: any) => o.id as number);
@@ -134,29 +138,30 @@ export class ProductionTrackingReportsService {
       for (let i = 0; i < ids.length; i += CHUNK) {
         let report: any;
         try { report = await this.materialReport.build({ workOrderIds: ids.slice(i, i + CHUNK) }, material, { calculateFromBom: true }); }
-        catch (e) { warnings.push(`${material === 'yarn' ? 'Yarn' : 'Fabric'} requirement: ${(e as Error).message}`); continue; }
+        catch (e) { warnings.push(`${MATERIAL_LABEL[material]} requirement: ${(e as Error).message}`); continue; }
         for (const wo of report.workOrders as any[]) {
           const o = byId.get(wo.workOrderId);
           if (!o) continue;
           // One line per material item and unit of the order (its colour rows added up; procurement is on the item's first row).
           const items = new Map<string, any>();
-          for (const r of materialRowsWithBalances(wo.rows ?? [])) {
+          const rawRows: any[] = wo.rows ?? [];
+          materialRowsWithBalances(rawRows).forEach((r, idx) => {
             const k = JSON.stringify([r.code ?? r.name ?? '', r.unit ?? '']);
-            const t = items.get(k) ?? { code: r.code, name: r.name, unit: r.unit, colors: new Set<string>(), required: 0, ordered: 0, received: 0, hasProcurement: false };
+            const t = items.get(k) ?? { inventoryId: rawRows[idx]?.inventoryId ?? null, code: r.code, name: r.name, unit: r.unit, colors: new Set<string>(), required: 0, ordered: 0, received: 0, hasProcurement: false };
             t.required += r.required;
             if (r.ordered != null) { t.ordered += r.ordered; t.hasProcurement = true; }
             if (r.received != null) { t.received += r.received; t.hasProcurement = true; }
             const color = r.materialColor ?? r.productionColor;
             if (color) t.colors.add(String(color));
             items.set(k, t);
-          }
+          });
           for (const t of items.values()) {
             const required = r4(t.required), ordered = r4(t.ordered), received = r4(t.received);
             if (required <= 0 && ordered <= 0 && received <= 0) continue;
             const availability: MaterialAvailability = received >= required ? 'available' : ordered >= required ? 'on-order' : 'short';
             lines.push({
               workOrderId: o.id, workOrderNo: o.workOrderNo, customer: o.customer, style: o.style, deliveryDate: o.deliveryDate,
-              material, code: t.code, name: t.name, unit: t.unit, colors: [...t.colors].join(', ') || null, source: wo.source ?? null,
+              material, inventoryId: t.inventoryId != null ? Number(t.inventoryId) : null, code: t.code, name: t.name, unit: t.unit, colors: [...t.colors].join(', ') || null, source: wo.source ?? null,
               required, ordered, received, toReceive: pos(required - received), notOrdered: pos(required - ordered), onOrder: pos(ordered - received),
               availability,
             });
@@ -164,11 +169,12 @@ export class ProductionTrackingReportsService {
         }
       }
     }
+    await this.attachStock(lines);
     // Per material item across the orders (same item and unit only).
     const byItem = new Map<string, any>();
     for (const l of lines) {
       const k = JSON.stringify([l.material, l.code ?? l.name ?? '', l.unit ?? '']);
-      const t = byItem.get(k) ?? { material: l.material, code: l.code, name: l.name, unit: l.unit, orders: 0, required: 0, ordered: 0, received: 0, toReceive: 0, notOrdered: 0, short: 0 };
+      const t = byItem.get(k) ?? { material: l.material, code: l.code, name: l.name, unit: l.unit, stock: l.stock, stockUnit: l.stockUnit, orders: 0, required: 0, ordered: 0, received: 0, toReceive: 0, notOrdered: 0, short: 0 };
       t.orders += 1; t.required += l.required; t.ordered += l.ordered; t.received += l.received; t.toReceive += l.toReceive; t.notOrdered += l.notOrdered;
       if (l.availability === 'short') t.short += 1;
       byItem.set(k, t);
@@ -186,9 +192,43 @@ export class ProductionTrackingReportsService {
       || String(a.deliveryDate ?? '9999').localeCompare(String(b.deliveryDate ?? '9999')) || String(a.workOrderNo).localeCompare(String(b.workOrderNo)));
     return {
       generatedAt: new Date().toISOString(), today, truncated, warnings,
-      summary: { orders: new Set(lines.map((l) => l.workOrderId)).size, lines: lines.length, available: count('available'), onOrder: count('on-order'), short: count('short'), yarn: totals('yarn'), fabric: totals('fabric') },
+      summary: { orders: new Set(lines.map((l) => l.workOrderId)).size, lines: lines.length, available: count('available'), onOrder: count('on-order'), short: count('short'), yarn: totals('yarn'), fabric: totals('fabric'), trim: totals('trim') },
       items, lines,
     };
+  }
+
+  /**
+   * Available Stock per line: the item's Stock on Hand — the Inventory Card's own figure
+   * (loadStockValuations: approved receipts of the current company, IN minus OUT, in the Base Unit),
+   * i.e. the whole warehouse stock of the item, not reserved for the order. Shown in the line's own
+   * unit through the item's unit tab (UnitFactor / UnitDivisor); a unit the item has no conversion
+   * for keeps the Base Unit figure, with stockUnit naming it. No item id → null.
+   */
+  private async attachStock(lines: any[]) {
+    const ids = [...new Set(lines.map((l) => l.inventoryId).filter((v): v is number => Number.isInteger(v) && v > 0))];
+    const stock = ids.length ? await loadStockValuations(this.prisma, ids) : new Map<number, any>();
+    const conv = new Map<string, { factor: number; divisor: number }>();
+    if (ids.length) {
+      const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT iuis."InventoryId" AS "id", usi."UnitName" AS "unit", iuis."UnitFactor" AS "factor", iuis."UnitDivisor" AS "divisor"
+        FROM "IM_ItemUnitItemSize" iuis
+        JOIN "MD_UnitSetItem" usi ON usi."RecId" = iuis."UnitItemId"
+        WHERE iuis."IsDeleted" = 0 AND iuis."InventoryId" IN (${Prisma.join(ids)})`);
+      for (const r of rows) {
+        const key = `${Number(r.id)}:${String(r.unit ?? '').trim().toLowerCase()}`;
+        if (!conv.has(key) && Number(r.factor) && Number(r.divisor)) conv.set(key, { factor: Number(r.factor), divisor: Number(r.divisor) });
+      }
+    }
+    for (const l of lines) {
+      const s = l.inventoryId != null ? stock.get(l.inventoryId) : undefined;
+      if (!s) { l.stock = null; l.stockUnit = null; continue; }
+      const lineUnit = String(l.unit ?? '').trim().toLowerCase();
+      const baseUnit = String(s.stockUnit ?? '').trim().toLowerCase();
+      const c = conv.get(`${l.inventoryId}:${lineUnit}`);
+      if (lineUnit && lineUnit === baseUnit) { l.stock = r4(s.stockOnHand); l.stockUnit = l.unit; }
+      else if (lineUnit && c) { l.stock = r4(applyUnitFactor(s.stockOnHand, c.factor, c.divisor)); l.stockUnit = l.unit; }
+      else { l.stock = r4(s.stockOnHand); l.stockUnit = s.stockUnit ?? null; }
+    }
   }
 
   // ───────────────────────────── Daily Plan vs Actual ─────────────────────────────

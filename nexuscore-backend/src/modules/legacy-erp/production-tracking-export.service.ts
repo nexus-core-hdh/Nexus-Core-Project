@@ -50,6 +50,7 @@ const stageCell = (st: Stage | undefined) => {
 };
 
 // ── Phase 2 reports: one generic table export (each report says what its sheets hold) ──
+const MATERIAL_NAME: Record<string, string> = { yarn: 'Yarn', fabric: 'Fabric', trim: 'Trim' };
 export type TrackingReport = 'departments' | 'materials' | 'daily' | 'delayed';
 type ColType = 'text' | 'num' | 'date';
 interface Sheet { name: string; columns: { label: string; type?: ColType }[]; rows: unknown[][] }
@@ -85,10 +86,10 @@ function reportSheets(report: TrackingReport, data: any): { title: string; sheet
     return {
       title: 'Material Planning & Availability',
       sheets: [
-        { name: 'By Order', columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Dispatch Target', type: d }, { label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Colours' }, { label: 'Unit' }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Not Ordered', type: n }, { label: 'Availability' }],
-          rows: data.lines.map((l: any) => [l.workOrderNo, l.customer, l.deliveryDate, l.material === 'yarn' ? 'Yarn' : 'Fabric', l.code, l.name, l.colors, l.unit, l.required, l.ordered, l.received, l.toReceive, l.notOrdered, AVAIL_LABEL[l.availability]]) },
-        { name: 'By Material', columns: [{ label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Unit' }, { label: 'Orders', type: n }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Not Ordered', type: n }, { label: 'Orders Short', type: n }],
-          rows: data.items.map((t: any) => [t.material === 'yarn' ? 'Yarn' : 'Fabric', t.code, t.name, t.unit, t.orders, t.required, t.ordered, t.received, t.toReceive, t.notOrdered, t.short]) },
+        { name: 'By Order', columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Dispatch Target', type: d }, { label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Colours' }, { label: 'Unit' }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Available Stock', type: n }, { label: 'Stock Unit' }, { label: 'Not Ordered', type: n }, { label: 'Availability' }],
+          rows: data.lines.map((l: any) => [l.workOrderNo, l.customer, l.deliveryDate, MATERIAL_NAME[l.material] ?? l.material, l.code, l.name, l.colors, l.unit, l.required, l.ordered, l.received, l.toReceive, l.stock ?? null, l.stock != null ? l.stockUnit : null, l.notOrdered, AVAIL_LABEL[l.availability]]) },
+        { name: 'By Material', columns: [{ label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Unit' }, { label: 'Orders', type: n }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Available Stock', type: n }, { label: 'Stock Unit' }, { label: 'Not Ordered', type: n }, { label: 'Orders Short', type: n }],
+          rows: data.items.map((t: any) => [MATERIAL_NAME[t.material] ?? t.material, t.code, t.name, t.unit, t.orders, t.required, t.ordered, t.received, t.toReceive, t.stock ?? null, t.stock != null ? t.stockUnit : null, t.notOrdered, t.short]) },
       ],
     };
   }
