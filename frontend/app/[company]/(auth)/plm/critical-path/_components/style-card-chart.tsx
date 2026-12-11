@@ -31,7 +31,7 @@ import {
 } from "@/lib/plm/critical-path-chart";
 import { toast } from "sonner";
 import {
-  AlertTriangle, CheckCircle2, Circle, CircleDot, Flame, ImageOff, Loader2, Play, RefreshCw, Rows3, Search, Ticket, XCircle,
+  AlertTriangle, CheckCircle2, Circle, CircleDot, FileSpreadsheet, FileText, Flame, ImageOff, Loader2, Play, RefreshCw, Rows3, Search, Ticket, XCircle,
 } from "lucide-react";
 
 export const CRITICAL_PATH_PATH = "/plm/critical-path";
@@ -328,6 +328,7 @@ export function StyleCardChart() {
   const [today, setToday] = useState(localToday);
   const loadSeq = useRef(0);
   const [resetToken, setResetToken] = useState(0);
+  const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
@@ -427,6 +428,25 @@ export function StyleCardChart() {
   const closeSelf = () => closeTab(tabCtx?.tabKey ?? CRITICAL_PATH_PATH);
   const resetView = () => { setSearch(""); setDepartment("all"); setProcess("all"); setStatus("all"); setSort("start"); setDensity("comfortable"); setResetToken((n) => n + 1); };
   const filtered = search.trim() !== "" || department !== "all" || process !== "all" || status !== "all";
+  // Export = what the screen shows: the filtered rows in its sort order, and its process columns.
+  const exportChart = async (format: "xlsx" | "pdf") => {
+    if (exporting) return;
+    setExporting(format);
+    try {
+      const filters = [
+        search.trim() && `Search "${search.trim()}"`,
+        department !== "all" && `Department ${departments.find(([c]) => c === department)?.[1] ?? department}`,
+        process !== "all" && `Process ${processes.find((p) => p.key === process)?.name ?? process}`,
+        status !== "all" && `Status ${STATUS_FILTERS.find((x) => x.value === status)?.label ?? status}`,
+        `Sorted by ${SORTS.find((x) => x.value === sort)?.label ?? sort}`,
+      ].filter((x): x is string => !!x);
+      await plmApi.criticalPath.exportChart({ format, flowIds: rows.map((r) => r.flowId), processKeys: columns.map((c) => c.key), today, filters });
+    } catch (e: any) {
+      toast.error(e?.message || "Export failed");
+    } finally {
+      setExporting(null);
+    }
+  };
 
   const chartState = state.status === "error" && !data ? "error" : !data ? "loading" : !data.available ? "unavailable" : allRows.length === 0 ? "empty" : rows.length === 0 ? "no-match" : "ready";
 
@@ -464,7 +484,13 @@ export function StyleCardChart() {
           <Rows3 className="mr-1 h-3.5 w-3.5" />{density === "compact" ? "Comfortable" : "Compact"}
         </Button>
         <Button size="sm" variant="ghost" className="h-8 text-xs" onClick={resetView} disabled={!filtered && sort === "start" && density === "comfortable"}>Reset view</Button>
-        <Button size="sm" variant="outline" className="ml-auto h-8 text-xs" onClick={() => void load()} disabled={state.status === "loading"} data-chart-refresh>
+        <Button size="sm" variant="outline" className="ml-auto h-8 border-emerald-300 text-xs text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300" onClick={() => void exportChart("xlsx")} disabled={chartState !== "ready" || !!exporting} data-chart-export="xlsx" title="Excel of the styles and processes shown: chart, by process, styles and every task">
+          {exporting === "xlsx" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="mr-1 h-3.5 w-3.5" />}Export Excel
+        </Button>
+        <Button size="sm" variant="outline" className="h-8 border-red-300 text-xs text-red-700 hover:bg-red-50 dark:border-red-800 dark:text-red-300" onClick={() => void exportChart("pdf")} disabled={chartState !== "ready" || !!exporting} data-chart-export="pdf" title="PDF of the styles and processes shown">
+          {exporting === "pdf" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FileText className="mr-1 h-3.5 w-3.5" />}Export PDF
+        </Button>
+        <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => void load()} disabled={state.status === "loading"} data-chart-refresh>
           {state.status === "loading" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />}Refresh
         </Button>
       </div>

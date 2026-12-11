@@ -19,10 +19,13 @@ import { CompanyCalendarService } from '../../src/modules/company/company-calend
 import { ALL_DAYS } from '../../src/modules/plm/working-days';
 import { CriticalPathChartService, criticalItemNos } from '../../src/modules/plm/critical-path-chart.service';
 import { CriticalPathChartController } from '../../src/modules/plm/critical-path-chart.controller';
+import { CriticalPathChartExportService, taskTiming } from '../../src/modules/plm/critical-path-chart-export.service';
+import * as ExcelJS from 'exceljs';
 import { PlmOperationsController } from '../../src/modules/plm/plm-operations.controller';
 
 let prisma: PrismaService;
 let chart: CriticalPathChartController;
+let exporter: CriticalPathChartExportService;
 let ops: PlmOperationsController;
 const RUN = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`;
 let seq = 0;
@@ -42,7 +45,9 @@ before(async () => {
   assert.notEqual(db, DEV_DATABASE_NAME);
   const defs = new PlmDefinitionsService(prisma);
   const opsSvc = new PlmOperationsService(prisma, { publish: async () => {} } as any, { log: async () => {} } as any);
-  chart = new CriticalPathChartController(new CriticalPathChartService(prisma, new SampleFlowService(prisma, defs, opsSvc, new CompanyCalendarService(prisma))));
+  const chartSvc = new CriticalPathChartService(prisma, new SampleFlowService(prisma, defs, opsSvc, new CompanyCalendarService(prisma)));
+  exporter = new CriticalPathChartExportService(prisma, chartSvc);
+  chart = new CriticalPathChartController(chartSvc, exporter);
   ops = new PlmOperationsController(opsSvc, {} as any);
 
   const company = async () => (await prisma.company.create({ data: { name: uniq('Co') } })).id;
@@ -162,6 +167,78 @@ describe('Style Card Chart (GET plm/critical-path-chart)', () => {
     await chart.chart(A); await chart.chart(A);
     assert.equal(await snap(), before);
     assert.equal(await prisma.plmTask.count(), plmTasks);
+  });
+});
+
+describe('Style Card Chart export (POST plm/critical-path-chart/export)', () => {
+  const sheetRows = async (buffer: Buffer, name: string) => {
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer as any);
+    const ws = wb.getWorksheet(name)!;
+    const out: any[][] = [];
+    ws.eachRow((row, i) => { if (i >= 6) out.push(Array.from((row.values as any[]).slice(1), (v) => (v instanceof Date ? v.toISOString().slice(0, 10) : v ?? null))); });
+    return { wb, rows: out };
+  };
+
+  test('the variance is the screen\'s rule: finished = Actual End − Planned End; unfinished is overdue only after the Planned End', () => {
+    assert.deepEqual(taskTiming({ status: 'completed', plannedEnd: '2026-12-03', actualEnd: '2026-12-05' }, '2026-12-09'), { kind: 'late', days: 2, label: '+2 d late', detail: 'Finished 2 days after the planned end' });
+    assert.equal(taskTiming({ status: 'completed', plannedEnd: '2026-12-05', actualEnd: '2026-12-04' }, '2026-12-09')!.kind, 'early');
+    assert.equal(taskTiming({ status: 'started', plannedEnd: '2026-12-07', actualEnd: null }, '2026-12-09')!.label, '+2 d overdue');
+    assert.equal(taskTiming({ status: 'planned', plannedEnd: '2026-12-09', actualEnd: null }, '2026-12-09'), null, 'due today is not overdue');
+  });
+
+  test('Excel: exactly the screen\'s rows (its order) and process columns; summary, chart, by-process, styles and every task', async () => {
+    const { buffer, fileName, contentType } = await exporter.export(A, {
+      format: 'xlsx', flowIds: [flowNoStyle, flowMain, 'not-a-flow'], processKeys: [`p:${P.knit}`, `p:${P.yarn}`], today: '2026-12-09', filters: ['Process Knitting'],
+    });
+    assert.equal(fileName, 'critical-path-chart-2026-12-09.xlsx');
+    assert.match(contentType, /spreadsheetml/);
+    const { wb, rows: chartRows } = await sheetRows(buffer, 'Chart');
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['Summary', 'Chart', 'By Process', 'Styles', 'Task Details']);
+    // Header: identification, then the processes in the chart's own column order (Yarn before Knitting), only the two sent.
+    assert.deepEqual(chartRows[0], ['Style Code', 'Colorway', 'Style Name', 'Department', 'Start Date', 'Delivery Date', 'YARN (IN HOUSE)', 'Knitting']);
+    assert.equal(chartRows.length, 3, 'header + the 2 rows; an unknown id is ignored');
+    assert.equal(chartRows[1][2], 'Sample', 'the screen\'s order: the card without a Style Card first');
+    assert.deepEqual(chartRows[2].slice(2, 6), ['SWEAT ML ACLUB', 'Merchandising', '2026-12-01', '2026-12-12']);
+    assert.match(chartRows[2][6], /^Completed · Critical\nPlan 01 Dec 2026 → 03 Dec 2026\nAct 01 Dec 2026 → 05 Dec 2026\n\+2 d late$/);
+    assert.match(chartRows[2][7], /^Started · Critical\nPlan 04 Dec 2026 → 07 Dec 2026\nAct 06 Dec 2026 → —\n\+2 d overdue$/);
+    assert.equal(chartRows[1][6] ?? null, null, 'no Yarn task on that row');
+    assert.match(chartRows[1][7], /^Planned · Critical\nPlan 20 Nov 2026 → 21 Nov 2026\n\+18 d overdue$/);
+
+    const details = (await sheetRows(buffer, 'Task Details')).rows;
+    assert.deepEqual(details.slice(1).map((r) => [r[3], r[4], r[8], r[9], r[12], r[13], r[14], r[15]]), [
+      ['Knitting', 1, '2026-11-20', '2026-11-21', 'Planned', '+18 d overdue', 18, 'Yes'],
+      ['YARN (IN HOUSE)', 1, '2026-12-01', '2026-12-03', 'Completed', '+2 d late', 2, 'Yes'],
+      ['Knitting', 2, '2026-12-04', '2026-12-07', 'Started', '+2 d overdue', 2, 'Yes'],
+    ], 'Washing / Packing / Courier are not on the screen, so not exported');
+
+    const summary = Object.fromEntries((await sheetRows(buffer, 'Summary')).rows.slice(1).map((r) => [r[0], r[1]]));
+    assert.deepEqual([summary['Styles (sampling flows)'], summary['Processes'], summary['Tasks'], summary['Completed'], summary['Started'], summary['Planned'], summary['Overdue'], summary['Finished late'], summary['On the critical path']], [2, 2, 3, 1, 1, 1, 2, 1, 3]);
+
+    const byProcess = (await sheetRows(buffer, 'By Process')).rows;
+    assert.deepEqual(byProcess.slice(1).map((r) => [r[0], r[2], r[3], r[7], r[12], r[13]]), [['YARN (IN HOUSE)', 1, 1, 0, '2026-12-01', '2026-12-03'], ['Knitting', 2, 2, 2, '2026-11-20', '2026-12-07']]);
+    const styles = (await sheetRows(buffer, 'Styles')).rows;
+    assert.deepEqual(styles[2].slice(1, 3).concat(styles[2].slice(13, 20)), [styles[2][1], 'SWEAT ML ACLUB', 2, 1, 50, 1, 1, 'Knitting', 'YARN (IN HOUSE) → Knitting']);
+  });
+
+  test('no ids = the whole chart; another company\'s ids export nothing; PDF; bad input is refused; nothing is written', async () => {
+    const before = await prisma.sampleFlowTask.count();
+    const all = await sheetRows((await exporter.export(A, { format: 'xlsx', today: '2026-12-09' })).buffer, 'Chart');
+    assert.equal(all.rows.length, 3);
+    assert.equal(all.rows[0].length, 6 + (await chart.chart(A) as any).processes.length);
+    const other = await sheetRows((await exporter.export(B, { format: 'xlsx', flowIds: [flowMain, flowNoStyle] })).buffer, 'Chart');
+    assert.deepEqual(other.rows.slice(1).map((r) => r[0]), ['Nothing to show for these filters.'], 'company B gets none of company A\'s rows');
+    const pdf = await exporter.export(A, { format: 'pdf', today: '2026-12-09' });
+    assert.equal(pdf.buffer.subarray(0, 5).toString(), '%PDF-');
+    assert.equal(pdf.fileName, 'critical-path-chart-2026-12-09.pdf');
+    await assert.rejects(exporter.export(A, { format: 'csv' }), /format must be xlsx or pdf/);
+    await assert.rejects(exporter.export(A, { format: 'xlsx', flowIds: 'abc' }), /flowIds must be a list/);
+    // Through the controller: the file goes out as an attachment.
+    const sent: any = {};
+    await chart.export({ format: 'pdf' }, A, { set: (h: any) => Object.assign(sent, h), send: (b: Buffer) => { sent.body = b; } });
+    assert.match(sent['Content-Disposition'], /attachment; filename="critical-path-chart-\d{4}-\d{2}-\d{2}\.pdf"/);
+    assert.equal(sent['Content-Type'], 'application/pdf');
+    assert.equal(await prisma.sampleFlowTask.count(), before);
   });
 });
 

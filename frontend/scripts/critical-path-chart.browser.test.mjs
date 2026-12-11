@@ -29,6 +29,7 @@ const known = {
     t.plmTask = { id: "pt-" + taskId, taskNumber: "PT-1001", status: "pending" };
     return out({ created: true, plmTask: t.plmTask });
   },
+  "plmApi.criticalPath.exportChart": (body) => { (window.__exports = window.__exports || []).push(JSON.parse(JSON.stringify(body))); return out(undefined, 30); },
   "plmApi.criticalPath.list": () => out({ data: db().paths || [] }),
   "plmApi.criticalPath.gantt": (id) => out({ criticalPath: { id }, gantt: (db().gantt || {})[id] || [] }),
   "plmApi.styleCards.list": () => out({ data: [] }),
@@ -283,6 +284,31 @@ describe("PLM → Critical Path Chart (Style Card Chart), real page in real work
     await page.waitFor(`window.__chartCalls === ${calls + 1} && ${chartEl}.dataset.loading === "0"`, { label: "refreshed" });
     await page.waitFor(`${chip("a3")}?.dataset.status === "started"`, { label: "new data shown" });
     assert.deepEqual(await writes(), [], "filters, sorting and refresh never write");
+  });
+
+  it("15. Export Excel / Export PDF send exactly what the screen shows: its filtered rows in its order, its process columns, today and the filters", async () => {
+    await boot();
+    const btn = (f) => `${chartEl}.querySelector('[data-chart-export="${f}"]')`;
+    assert.deepEqual(await page.evaluate(`[${btn("xlsx")}.textContent, ${btn("pdf")}.textContent]`), ["Export Excel", "Export PDF"]);
+    await page.click(btn("xlsx"));
+    await page.waitFor(`(window.__exports || []).length === 1`, { label: "excel export sent" });
+    const all = await page.evaluate(`window.__exports[0]`);
+    assert.equal(all.format, "xlsx");
+    assert.deepEqual(all.flowIds, ["flow-b", "flow-c", "flow-a"], "every row, in the screen's order");
+    assert.deepEqual(all.processKeys, await page.evaluate(`[...${chartEl}.querySelectorAll('th[data-process]')].map((t) => t.dataset.process)`));
+    assert.match(all.today, /^\d{4}-\d{2}-\d{2}$/);
+    assert.deepEqual(all.filters, ["Sorted by Start Date"]);
+    await choose("status", "Completed");
+    await rowsAre(["flow-b", "flow-a"], "completed");
+    await page.waitFor(`!${btn("pdf")}.disabled`, { label: "pdf enabled" });
+    await page.click(btn("pdf"));
+    await page.waitFor(`(window.__exports || []).length === 2`, { label: "pdf export sent" });
+    const some = await page.evaluate(`window.__exports[1]`);
+    assert.equal(some.format, "pdf");
+    assert.deepEqual(some.flowIds, ["flow-b", "flow-a"], "only the filtered rows");
+    assert.deepEqual(some.processKeys, all.processKeys);
+    assert.deepEqual(some.filters, ["Status Completed", "Sorted by Start Date"]);
+    assert.deepEqual(await writes(), [], "exporting writes nothing");
   });
 
   it("8. critical / overdue / finished-late come from the data; the legend explains every marker", async () => {

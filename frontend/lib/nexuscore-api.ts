@@ -355,6 +355,9 @@ export const plmApi = {
     list: (q?: any) => api.get(plm('/critical-path', q)),
     /** Style Card Chart: the company's active Sampling Flows, Style Cards × processes (read-only). */
     chart: () => api.get(plm('/critical-path-chart')),
+    /** Excel / PDF of the chart as shown: the filtered rows (in the screen's order) and its process columns. */
+    exportChart: (body: { format: 'xlsx' | 'pdf'; flowIds: string[]; processKeys: string[]; today: string; filters: string[] }) =>
+      downloadFile(plm('/critical-path-chart/export'), body, `critical-path-chart.${body.format}`),
     create: (d: any) => api.post(plm('/critical-path'), d),
     get: (id: string) => api.get(plm(`/critical-path/${id}`)),
     gantt: (cpId: string) => api.get(plm(`/critical-path/${cpId}/gantt`)),
