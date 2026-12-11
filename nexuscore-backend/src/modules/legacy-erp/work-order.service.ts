@@ -630,8 +630,21 @@ export class WorkOrderService {
   //  - header, no lines    → intentionally EMPTY (still authoritative — never refilled from the Style Card);
   //  - no header           → UNINITIALIZED: only reads may show the Style Card BOM as a preview;
   //                          nothing writes it unless the user runs Transfer from Style Card.
+  //
+  // TRIM only (2026-12-11, user-confirmed): a Trim header that has NEVER held a line (no MA_RecipeItem
+  // row at all, not even a removed one) counts as UNINITIALIZED. Such headers were created empty by an
+  // older save (before upsertBom's guard below) and would otherwise hide the Style Card's Trim BOM for
+  // good. A Trim BOM whose lines the user removed (removed rows exist) stays intentionally empty.
+  // Fabric / Ornament / Process are unchanged.
   async isBomInitialized(workOrderId: number, lineType: BomLineType): Promise<boolean> {
-    return (await this.findRecipeHeader(workOrderId, lineType)) != null;
+    const recipeId = await this.findRecipeHeader(workOrderId, lineType);
+    if (recipeId == null) return false;
+    return lineType === 'trim' ? this.recipeEverHadLines(recipeId) : true;
+  }
+
+  private async recipeEverHadLines(recipeId: number): Promise<boolean> {
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT 1 FROM "MA_RecipeItem" WHERE "RecipeId" = ${recipeId} LIMIT 1`);
+    return rows.length > 0;
   }
 
   // READ ONLY — per BOM type: initialized? and how many saved lines (see isBomInitialized).
@@ -643,7 +656,7 @@ export class WorkOrderService {
       const n = recipeId
         ? Number((await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int AS n FROM "MA_RecipeItem" WHERE "RecipeId" = ${recipeId} AND "IsDeleted" = 0`))[0]?.n ?? 0)
         : 0;
-      out[lt] = { initialized: recipeId != null, lines: n };
+      out[lt] = { initialized: recipeId != null && (lt !== 'trim' || n > 0 || (await this.recipeEverHadLines(recipeId))), lines: n };
     }
     return out;
   }

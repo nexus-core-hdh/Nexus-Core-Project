@@ -250,3 +250,51 @@ describe('Initialized, intentionally empty and uninitialized BOM types (real rou
     assert.deepEqual(await storedView(w, w.woA), INITIAL, 'Fabric unchanged');
   });
 });
+
+describe('Trim Requirements — follow the Fabric BOM rules except the Variant / Production Color dependence (user-confirmed 2026-12-11)', () => {
+  /** Manufacturing Quantities on the Work Order's primary Style Info line: colour‖size → qty. */
+  async function quantities(wo: number, cells: [string, number][]) {
+    const itemId = await one(Prisma.sql`INSERT INTO "MA_WorkOrderItem" ("WorkOrderId", "ItemOrderNo", "IsDeleted") VALUES (${wo}, 1, 0) RETURNING "RecId" as id`);
+    for (const [i, [cell, qty]] of cells.entries()) {
+      await prisma.$executeRaw`INSERT INTO "MA_WorkOrderItemVariant" ("WorkOrderItemId", "SubNo", "Explanation", "Quantity", "IsDeleted") VALUES (${itemId}, ${i + 1}, ${cell}, ${qty}, 0)`;
+    }
+  }
+  const emptyTrimHeader = (wo: number) => prisma.$executeRaw`INSERT INTO "MA_Recipe" ("WorkOrderId", "RecipeType", "IsDeleted") VALUES (${wo}, 2, 0)`;
+
+  test('a Trim BOM header that never held a line (an older empty save) reads the Style Card Trim BOM; Fabric\'s empty header still does not', async () => {
+    const w = await world();
+    await prisma.styleBomLine.create({ data: { styleCardId: w.sc.id, lineType: 'trim', sortOrder: 0, fabricInventoryId: w.rib, variant: '', quantity: 10 } as any });
+    await emptyTrimHeader(w.woA);
+    await prisma.$executeRaw`INSERT INTO "MA_Recipe" ("WorkOrderId", "RecipeType", "IsDeleted") VALUES (${w.woA}, 1, 0)`; // Fabric: same old empty header
+    const status = await http('GET', `/${w.woA}/bom-status`);
+    assert.deepEqual([status.trim, status.fabric], [{ initialized: false, lines: 0 }, { initialized: true, lines: 0 }]);
+    assert.equal((await requirements.resolveBomLines(w.woA, 'trim')).length, 1, 'Trim: the Style Card line comes through');
+    assert.equal((await requirements.getBomSource(w.woA, 'trim')).source, 'style-card');
+    assert.deepEqual(await requirements.resolveBomLines(w.woA, 'fabric'), [], 'Fabric unchanged: an initialized empty type stays empty');
+    // A Trim BOM the user emptied (it held lines) stays empty.
+    await http('PUT', `/${w.woB}/bom/trim`, (await http('GET', `/${w.woB}/bom/style-card-transfer?styleCardId=${w.sc.id}&lineType=trim`)).lines.trim);
+    await http('PUT', `/${w.woB}/bom/trim`, []);
+    assert.deepEqual((await http('GET', `/${w.woB}/bom-status`)).trim, { initialized: true, lines: 0 });
+    assert.deepEqual(await requirements.resolveBomLines(w.woB, 'trim'), []);
+  });
+
+  test('every Trim line is ONE row against the whole Will-Be-Cut total — whatever its Variant-2 or Material Color; Fabric stays colour-wise', async () => {
+    const w = await world();
+    for (const [i, [cc, v2]] of ([[null, null], [w.cc['NAVY'], null], [w.cc['NAVY'], 'DARK DENIM'], [null, 'NO SUCH COLOUR']] as const).entries()) {
+      await prisma.styleBomLine.create({ data: { styleCardId: w.sc.id, lineType: 'trim', sortOrder: i, fabricInventoryId: w.rib, variant: `T${i}`, colorCardId: cc, quantity: 2 } as any });
+    }
+    await quantities(w.woA, [['DARK DENIM‖S', 100], ['DARK DENIM‖M', 50], ['JUNE BUG‖S', 30]]);
+    // Own Trim lines (with the Variant-2 mappings) via an explicit transfer.
+    const lines = (await http('GET', `/${w.woA}/bom/style-card-transfer?styleCardId=${w.sc.id}&lineType=trim`)).lines.trim;
+    await http('PUT', `/${w.woA}/bom/trim`, lines.map((l: any, i: number) => ({ ...l, variant2: [null, null, 'DARK DENIM', 'NO SUCH COLOUR'][i] })));
+    const trim = await requirements.getMaterialRequirements(w.woA, 'trim', { requirements: true });
+    assert.deepEqual(trim.map((r: any) => [r.variant1, r.applicableQuantity, r.matchedColor]), [['T0', 180, null], ['T1', 180, null], ['T2', 180, null], ['T3', 180, null]]);
+    assert.deepEqual((await requirements.getMappingWarnings(w.woA, 'trim')).filter((m) => /Production Color/.test(m)), [], 'no colour-mapping warnings for Trim');
+    // Fabric unchanged: a coloured line without a mapping still gets no requirement, a mapped one only its colour.
+    await transfer(w, w.woA);
+    await http('PUT', `/${w.woA}/bom/fabric`, (await http('GET', `/${w.woA}/bom/fabric`)).map((l: any, i: number) => ({ ...l, variant2: i === 0 ? 'DARK DENIM' : null })));
+    const fabric = await requirements.getMaterialRequirements(w.woA, 'fabric', { requirements: true });
+    assert.deepEqual(fabric.map((r: any) => [r.variant1, r.applicableQuantity, r.matchedColor]), [['F1', 150, 'DARK DENIM']]);
+    assert.ok((await requirements.getMappingWarnings(w.woA, 'fabric')).some((m) => /not mapped to a Production Color/.test(m)));
+  });
+});

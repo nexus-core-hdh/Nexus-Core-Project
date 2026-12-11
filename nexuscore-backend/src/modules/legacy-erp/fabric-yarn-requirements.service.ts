@@ -630,7 +630,10 @@ export class FabricYarnRequirementsService {
       const color = l.colorCardId ? colors.get(String(l.colorCardId)) : null;
       // Explicit Production Color mapping only (Variant-2) — a coloured line with no valid mapping
       // yields no scope at all; see resolveApplicableQuantityScopes.
-      const scopes = this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
+      // TRIM (2026-12-11, user-confirmed): no Variant / Production Color dependence — every Trim line is
+      // ONE row against the Work Order's whole Will-Be-Cut total, whatever its Variant-2 or Material
+      // Color. Fabric (and Yarn, exploded from Fabric) keep the colour-wise scopes.
+      const scopes = lineType === 'trim' ? [{ quantity: mfgQty.total, matchedColor: null as string | null }] : this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
       const requirementUnit = l.inventoryId != null ? requirementUnits.get(Number(l.inventoryId)) ?? null : null;
       return scopes.map((scope) => ({
         // A common line expanded into N rows must still edit back to the SAME one real BOM line —
@@ -883,7 +886,8 @@ export class FabricYarnRequirementsService {
       return [...colorWarnings, ...recipeWarnings, ...unitWarnings];
     }
     const lines = await this.resolveRequirementBomLines(workOrderId, tab);
-    const colorWarnings = await this.buildMappingWarnings(lines, mfgQty);
+    // Trim has no Production Color mapping (one row per line against the whole order), so no colour warnings.
+    const colorWarnings = tab === 'trim' ? [] : await this.buildMappingWarnings(lines, mfgQty);
     const { unresolvedIds, ambiguousIds } = await this.resolveRequirementUnits(lines.map((l: any) => l.inventoryId));
     const unitWarnings = this.buildUnitWarnings(lines.map((l: any) => ({ inventoryId: l.inventoryId, inventoryCode: null })), unresolvedIds, ambiguousIds);
     return [...colorWarnings, ...unitWarnings];
