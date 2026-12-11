@@ -6,6 +6,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { transformMenuItem, mergeAdministrationExtras, type NavGroup, type NavItem } from "@/components/layout/sidebar/nav-main";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
 import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
+import { loadSampleProductionAccess, mergeSampleProductionModule } from "@/lib/sample-production/nav";
 import { flattenMenuTree, type ScreenEntry } from "@/lib/search/screen-index";
 
 // Matches the normalization `usePermissionCheck`/`usePermission` apply before
@@ -154,7 +155,8 @@ export const useScreenIndexStore = create<ScreenIndexState>((set, get) => ({
       // whatever the backend happens to seed under that title (currently just one legacy item).
       // Production Tracking is also client-merged (no menu-items rows), shown only with production-tracking:read.
       const { read: canReadTracking } = await loadProductionTrackingAccess();
-      const groups = mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking);
+      const { read: canReadSamples } = await loadSampleProductionAccess();
+      const groups = mergeSampleProductionModule(mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking), canReadSamples);
 
       set({ rawEntries: flattenMenuTree(groups), rawGroups: groups, rawLoaded: true });
     } catch (error) {

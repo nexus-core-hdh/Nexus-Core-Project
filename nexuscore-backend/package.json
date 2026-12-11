@@ -26,6 +26,7 @@
     "test:production-tracking": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/production-tracking/*.test.ts\"",
     "test:order-summary": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/work-order-summary/*.test.ts\"",
     "test:resource-cards": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/resource-cards/*.test.ts\"",
+    "test:sample-production": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/sample-production/*.test.ts\"",
     "test:sample-flow": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/sample-flow/*.test.ts\"",
     "test:critical-path": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/critical-path/*.test.ts\"",
     "test:plm-cards": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/plm-cards/*.test.ts\"",

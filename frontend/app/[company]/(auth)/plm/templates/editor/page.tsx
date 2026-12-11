@@ -40,6 +40,8 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { Plus, Trash2, Save, FilePlus2, Copy, Search, AlertTriangle, ListOrdered } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CopyLineButton, insertCopyAfter } from "@/components/shared/copy-line-button";
+import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomplete-field";
+import { sampleProductionApi } from "@/lib/sample-production/api";
 import { afterInsert, afterRemove, compactPreviousOrderNos, followersOf, remapPreviousOrderNos } from "@/lib/plm/template-item-numbers";
 import { applyAutoDependencies, defaultNote, dependencyWarnings, fillBlankDependencies, type DepRow } from "@/lib/plm/template-default-dependencies";
 import { processLabel, processOptions, type ProcessCardOption } from "../_lib/process-options";
@@ -64,6 +66,11 @@ interface LineRow {
   resourceId: number | null;
   resourceCard: { code: string; name: string } | null;
   quantity: string;
+  /** Sample Production: the process's Unit (legacy MD_UnitSetItem RecId) and code, and whether a passing
+   *  inspection is required (migration 20261210000000_sample_production — columns shown once applied). */
+  unitId: number | null;
+  unitCode: string;
+  inspectionRequired: boolean;
   explanation: string;
   specialCode: string;
   inUse: boolean;
@@ -77,7 +84,7 @@ const uid = () => Math.random().toString(36).slice(2, 10);
 const emptyLine = (): LineRow => ({
   clientId: uid(), __rowId: null, previousOrderNo: "", sampleTypeId: "", processId: "", activityTypeId: "",
   mandatory: false, selectSampleType: false, duration: "", resourceEmployeeId: "", resourceId: null, resourceCard: null,
-  quantity: "", explanation: "", specialCode: "", inUse: true, autoPrev: true,
+  quantity: "", unitId: null, unitCode: "", inspectionRequired: false, explanation: "", specialCode: "", inUse: true, autoPrev: true,
 });
 
 /** Nothing worth saving (an automatic Prev Order No alone doesn't count) — dropped on Save. */
@@ -124,6 +131,8 @@ export default function PlmTemplateScreen() {
   const [customerLabel, setCustomerLabel] = useState("");
   const [styleLabel, setStyleLabel] = useState("");
   const [lines, setLines] = useState<LineRow[]>(() => [emptyLine()]);
+  // The Unit / QC columns (Sample Production) — shown once the database has them (getTemplate's sampleProduction).
+  const [productionCols, setProductionCols] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(!!initialId);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -143,6 +152,13 @@ export default function PlmTemplateScreen() {
   const [sampleTypes, setSampleTypes] = useState<any[]>([]);
   const [activityTypes, setActivityTypes] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
+
+  // A new template has no getTemplate answer: ask whether the Sample Production columns exist.
+  useEffect(() => {
+    let live = true;
+    void Promise.resolve().then(() => sampleProductionApi.access()).then((a) => { if (live && a?.ready) setProductionCols(true); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -225,8 +241,11 @@ export default function PlmTemplateScreen() {
       mandatory: !!l.mandatory, selectSampleType: !!l.selectSampleType,
       duration: l.duration != null ? String(l.duration) : "", resourceEmployeeId: l.resourceEmployeeId || "",
       resourceId: l.resourceId ?? null, resourceCard: l.resourceCard ? { code: l.resourceCard.code || "", name: l.resourceCard.name || "" } : null,
-      quantity: l.quantity != null ? String(l.quantity) : "", explanation: l.explanation || "", specialCode: l.specialCode || "", inUse: l.inUse ?? true,
+      quantity: l.quantity != null ? String(l.quantity) : "",
+      unitId: l.unitId ?? null, unitCode: l.unitCode || "", inspectionRequired: !!l.inspectionRequired,
+      explanation: l.explanation || "", specialCode: l.specialCode || "", inUse: l.inUse ?? true,
     })) : [emptyLine()];
+    setProductionCols(!!t.sampleProduction);
     setLines(nextLines);
     setBaseline(snapshotOf(nextHeader, nextLines));
   };
@@ -362,6 +381,8 @@ export default function PlmTemplateScreen() {
         resourceEmployeeId: r.resourceEmployeeId || null,
         resourceId: r.resourceId ?? null,
         quantity: r.quantity === "" ? null : Number(r.quantity),
+        // Sample Production columns: only sent where the database has them (a save never fails for them otherwise).
+        ...(productionCols ? { unitId: r.unitId ?? null, inspectionRequired: r.inspectionRequired } : {}),
         explanation: r.explanation || null,
         specialCode: r.specialCode || null,
         inUse: r.inUse,
@@ -557,6 +578,8 @@ export default function PlmTemplateScreen() {
                 <th className={cn(HEAD, "w-48")}>Resource</th>
                 <th className={cn(HEAD, "w-44")}>Resource Explanation</th>
                 <th className={cn(HEAD, "w-20 text-right")}>Quantity</th>
+                {productionCols ? <th className={cn(HEAD, "w-28")} title="Sample Production: the process's unit">Unit</th> : null}
+                {productionCols ? <th className={cn(HEAD, "w-12 text-center")} title="Sample Production: a passing inspection is required">QC</th> : null}
                 <th className={cn(HEAD, "w-32")}>Explanation</th>
                 <th className={cn(HEAD, "w-24")}>Special Code</th>
                 <th className={cn(HEAD, "w-14 text-center")}>In Use</th>
@@ -679,6 +702,18 @@ export default function PlmTemplateScreen() {
                     <td className={CELL}>
                       <Input type="number" className={cn(inCls, "border-0 shadow-none px-1 text-right tabular-nums")} value={r.quantity} onChange={(e) => updateRow(r.clientId, { quantity: e.target.value })} />
                     </td>
+                    {productionCols ? (
+                      <td className={CELL} data-testid="line-unit">
+                        <MasterAutocompleteField compact label="Unit" masterKey="unit" displayValue={r.unitCode}
+                          onSelect={(o) => updateRow(r.clientId, { unitId: Number(o.id), unitCode: o.code || o.name })}
+                          onClear={() => updateRow(r.clientId, { unitId: null, unitCode: "" })} />
+                      </td>
+                    ) : null}
+                    {productionCols ? (
+                      <td className={cn(CELL, "text-center")}>
+                        <Switch className="scale-75" checked={r.inspectionRequired} aria-label={`Inspection required, item ${idx + 1}`} onCheckedChange={(v) => updateRow(r.clientId, { inspectionRequired: v })} />
+                      </td>
+                    ) : null}
                     <td className={CELL}>
                       <Input className={cn(inCls, "border-0 shadow-none px-1")} value={r.explanation} onChange={(e) => updateRow(r.clientId, { explanation: e.target.value })} />
                     </td>

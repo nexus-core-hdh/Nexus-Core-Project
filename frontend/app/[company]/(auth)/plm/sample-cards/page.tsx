@@ -68,7 +68,7 @@ import { SamplingScheduleSidebar, type SamplingScheduleInfo, type SamplingSchedu
 // Garment Wash-Dye) — the exact same fields/lookups Style Card's own general-tab.tsx already
 // uses, now genuinely SampleCard-owned columns — plus the Master Size + Sizes[] + Colorways[]
 // Colorway/Sizes Set widget (SelectSizesDialog + swatch-picker Colorways), replacing the old
-// flat colorway/size text fields for that functionality. Sample Card's own fields (Sample Type,
+// flat colorway/size text fields for that functionality. Sample Card's own fields (no Sample Type here: it comes from the PLM Template;
 // Status, Route, Quantity, Assigned To, Due Date, Cost, Currency, Description, Notes) stay
 // alongside these, since Style Card's General tab has no equivalent for them.
 const STATUS_OPTIONS = [
@@ -131,7 +131,6 @@ export default function SampleCardDetailPage() {
   const [mode, setMode] = useState<"view" | "edit" | "create">(initialMode);
   const readOnly = mode === "view";
   const [nameError, setNameError] = useState("");
-  const [sampleTypes, setSampleTypes] = useState<any[]>([]);
   const [routeCards, setRouteCards] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState("General");
 
@@ -213,7 +212,6 @@ export default function SampleCardDetailPage() {
   const reloadCard = () => { if (recordId) load(recordId); };
 
   useEffect(() => {
-    plmApi.sampleTypes.list().then((r: any) => setSampleTypes(Array.isArray(r) ? r : r?.data || [])).catch(() => setSampleTypes([]));
     plmApi.routeCards.list().then((r: any) => setRouteCards(Array.isArray(r) ? r : r?.data || [])).catch(() => setRouteCards([]));
     plmApi.departments.list().then((r: any) => setDepartments(Array.isArray(r) ? r : r?.data || [])).catch(() => setDepartments([]));
     plmApi.employees.list().then((r: any) => setEmployees(Array.isArray(r) ? r : r?.data || [])).catch(() => setEmployees([]));
@@ -335,7 +333,6 @@ export default function SampleCardDetailPage() {
   const buildDto = () => ({
     title: header.title.trim(),
     description: header.description || undefined,
-    sampleTypeId: header.sampleTypeId || undefined,
     season: header.season || undefined,
     year: header.year !== "" ? Number(header.year) : undefined,
     status: header.status,
@@ -375,9 +372,6 @@ export default function SampleCardDetailPage() {
     if (!header.title.trim()) {
       setNameError("Name is required");
       return toast.error("Name is required");
-    }
-    if (!header.sampleTypeId) {
-      return toast.error("Sample Type is required");
     }
     setSaving(true);
     try {
@@ -450,17 +444,11 @@ export default function SampleCardDetailPage() {
   );
 
   // Shared General-tab field JSX — identical whether the record already exists or is still
-  // being created (Sample Card's own Name/Status/Sample Type/... fields double as the create
+  // being created (Sample Card's own Name/Status/... fields double as the create
   // form itself, unlike Style Card's separate top-level Name field).
   const generalFormFields = (
     <>
       <FormSelectField label="Status" value={header.status} onChange={(v) => set("status", v)} options={STATUS_OPTIONS} />
-      <FormSelectField
-        label="Sample Type"
-        value={header.sampleTypeId}
-        onChange={(v) => set("sampleTypeId", v)}
-        options={sampleTypes.map((t) => ({ value: t.id, label: t.name }))}
-      />
       <FieldText label="Year" type="number" value={header.year} onChange={(v) => set("year", v)} />
 
       {/* Existing RouteCard master, selected by name only — id stored on routeCardId.

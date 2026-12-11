@@ -52,7 +52,7 @@ function resourceFor(l, c) {
   if (c && (c.resourceId === null || c.resourceEmployeeId === null)) return null;
   return l.resource;
 }
-const refreshStage = (f) => { const cur = f.tasks.find((t) => t.status === "started"); f.currentTaskId = cur ? cur.id : null;
+const refreshStage = (f) => { const cur = f.tasks.filter((t) => t.status === "started").pop(); f.currentTaskId = cur ? cur.id : null;
   f.progress = { completed: f.tasks.filter((t) => t.status === "completed").length, total: f.tasks.length };
   f.stage = f.tasks.every((t) => t.status === "completed") ? "completed" : f.tasks.some((t) => t.status !== "planned") ? "started" : "planned"; return f; };
 const active = () => db().flows.find((f) => f.status === "active") || null;
@@ -86,8 +86,13 @@ const sampleFlows = {
         if (c.flowId) return fail("Colorway " + c.name + " already has an active sampling flow."); colorway = { id: c.id, name: c.name }; }
     } else if (d.previousFlowId) prev = active(); else if (active()) return fail("This Sample Card already has an active sampling flow.");
     try { const f = buildFlow(id, d, prev); if (prev) prev.status = "revised"; f.requestKey = d.requestKey; if (db().colorwayFlows) f.colorway = colorway; db().flows.push(f); return out(refreshStage(f), 50); } catch (e) { return fail(e.message); } },
-  nextStep: (fid, day) => { log(["nextStep", fid, day]); const f = flowOf(fid); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "completed";
+  nextStep: (fid, day, mode) => { log(mode ? ["nextStep", fid, day, mode] : ["nextStep", fid, day]); const f = flowOf(fid); const s = f.tasks.filter((t) => t.status === "started").pop();
+    if (s && mode !== "continue") s.status = mode === "cancel" ? "cancelled" : "completed";
     const n = f.tasks.find((t) => t.status === "planned"); if (n) n.status = "started"; return out(refreshStage(f)); },
+  completeTask: (fid, tid, day) => { log(["completeTask", fid, tid, day]); const f = flowOf(fid); f.tasks.find((t) => t.id === tid).status = "completed"; return out(refreshStage(f)); },
+  cancelTask: (fid, tid, day) => { log(["cancelTask", fid, tid, day]); const f = flowOf(fid); f.tasks.find((t) => t.id === tid).status = "cancelled"; return out(refreshStage(f)); },
+  deleteTask: (fid, tid) => { log(["deleteTask", fid, tid]); const f = flowOf(fid); f.tasks = f.tasks.filter((t) => t.id !== tid); return out(refreshStage(f)); },
+  setTaskStart: (fid, tid, start) => { log(["setTaskStart", fid, tid, start]); const f = flowOf(fid); f.tasks.find((t) => t.id === tid).plannedStart = start; return out(refreshStage(f)); },
   previousStep: (fid) => { log(["previousStep", fid]); const f = flowOf(fid); const s = f.tasks.find((t) => t.status === "started"); if (s) s.status = "planned";
     const c = f.tasks.filter((t) => t.status === "completed").pop(); if (c) c.status = "started"; return out(refreshStage(f)); },
   cancel: (fid) => { log(["cancel", fid]); flowOf(fid).status = "cancelled"; return out({ id: fid, status: "cancelled" }); },
@@ -195,11 +200,11 @@ async function open(db, { css = "", search = "id=card-1&mode=edit" } = {}) {
   return page;
 }
 const calls = (page, kind) => page.evaluate(`(window.__calls || []).filter((c) => !${JSON.stringify(kind || "")} || c[0] === ${JSON.stringify(kind || "")})`);
-const writes = async (page) => (await calls(page)).filter((c) => ["create", "nextStep", "previousStep", "cancel", "requestTask", "updateCard", "unexpected"].includes(c[0]));
+const writes = async (page) => (await calls(page)).filter((c) => ["create", "nextStep", "previousStep", "cancel", "requestTask", "completeTask", "cancelTask", "deleteTask", "setTaskStart", "updateCard", "unexpected"].includes(c[0]));
 const btn = (label, root = "document") => `[...${root}.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
 const step = (name) => `document.querySelector('[data-flow-step="${name}"]')`;
 const setInput = (page, selector, value) => page.evaluate(`(() => { const el = ${selector}; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-const gridRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => ({ item: Number(tr.dataset.taskItem), process: tr.children[0].textContent.trim(), resCode: tr.children[1].textContent.trim(), resName: tr.children[2].textContent.trim(), start: ((i) => (i && i.hasAttribute('data-dependent-start') ? i.value.split('-').reverse().join('.') : i?.value))(tr.children[3].querySelector('input')) || tr.children[3].textContent.trim(), duration: tr.children[4].querySelector('input').value, deleted: tr.children[6].querySelector('button')?.getAttribute('aria-checked') === 'true', note: tr.children[11].textContent.trim() }))`);
+const gridRows = (page) => page.evaluate(`[...document.querySelectorAll('[data-request-tasks] tbody tr')].map((tr) => ({ item: Number(tr.dataset.taskItem), process: tr.children[1].textContent.trim(), resCode: tr.children[2].textContent.trim(), resName: tr.children[3].textContent.trim(), start: ((i) => (i && i.hasAttribute('data-dependent-start') ? i.value.split('-').reverse().join('.') : i?.value))(tr.children[4].querySelector('input')) || tr.children[4].textContent.trim(), duration: tr.children[5].querySelector('input').value, deleted: tr.children[7].querySelector('button')?.getAttribute('aria-checked') === 'true', note: tr.children[11].textContent.trim() }))`);
 const delivery = (page) => page.evaluate(`document.querySelector('[data-delivery-date]').textContent.trim()`);
 
 /** Start Sampling Flow → Yes → pick template → tick types → OK: lands on the Request Tasks grid. */
@@ -683,9 +688,11 @@ describe("Sample Card — Start Sampling Flow (real page, StrictMode)", { skip: 
     assert.equal(d.tasks.find((t) => t.key === "L3").resourceEmployeeId, "e2");
     assert.equal(d.tasks.find((t) => t.key === "L1").resourceEmployeeId, "e1", "the template's resource is kept");
     const side = await page.evaluate(`({ head: document.querySelector('[data-flow-header]').textContent, tasks: [...document.querySelectorAll('[data-flow-task]')].map((b) => [Number(b.dataset.flowTask), b.textContent.trim()]) })`);
-    assert.match(side.head, /Initial Sample01\.12\.2026 \(Planned\)/);
+    assert.doesNotMatch(side.head, /Initial Sample|\(Planned\)|Template/, "the header shows only the Colorway and Version · Delivery · Qty");
     assert.match(side.head, /Version 1 · Delivery 22\.12\.2026 · Qty 2/);
     assert.deepEqual(side.tasks, [[1, "YARN (IN HOUSE)01.12.2026 (Planned)"], [2, "Yarn Dyeing07.12.2026 (Planned)"], [3, "Knitting13.12.2026 (Planned)"], [7, "Washing13.12.2026 (Planned)"], [5, "Cutting19.12.2026 (Planned)"]]);
+    // Sample Type first, then its processes: the list opens with a type heading before any task.
+    assert.equal(await page.evaluate(`document.querySelector('[data-flow-tasks]').firstElementChild.hasAttribute('data-flow-type')`), true, "a Sample Type heading opens the list");
   });
 
   it("a failed save keeps every choice on screen; the retry reuses the same request key (no duplicate)", async () => {
@@ -732,25 +739,86 @@ describe("Sample Card — schedule sidebar actions (real page)", { skip: browser
   };
   const statuses = (page) => page.evaluate(`[...document.querySelectorAll('[data-flow-task]')].map((b) => b.dataset.flowTask + ":" + b.dataset.status).join(" ")`);
 
+  // A dialog is clicked with a real mouse: only once its open animation has finished.
+  const settled = (page, sel, label) => page.waitFor(`(() => { const d = document.querySelector(${JSON.stringify(sel)}); return !!d && d.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`, { timeout: 10000, label });
+  // Closed: gone, and the page takes clicks again (a modal dialog turns pointer events off on the body while open).
+  const gone = (page, sel, label) => page.waitFor(`!document.querySelector(${JSON.stringify(sel)}) && document.body.style.pointerEvents !== "none"`, { timeout: 10000, label });
+  const nextStepAs = async (page, mode) => {
+    await page.click(btn("Next Step", `document.querySelector('[data-flow-actions]')`));
+    await settled(page, "[data-next-step-dialog]", "next step dialog");
+    await page.click(`document.querySelector('[data-next-step-dialog] [data-next-mode="${mode}"]')`);
+    await gone(page, "[data-next-step-dialog]", "next step dialog closed");
+  };
+  const openPopup = async (page, itemNo) => {
+    await page.click(`document.querySelector('[data-flow-task="${itemNo}"]')`);
+    await settled(page, `[data-task-popup="${itemNo}"]`, `popup ${itemNo}`);
+  };
+  const popupBtn = (action) => `document.querySelector('[data-task-popup] [data-popup-action="${action}"]')`;
+
   it("Next Step / Previous Step call the flow's step operations and the panel shows the saved statuses", async () => {
     const page = await withFlow();
     await page.click(btn("Next Step"));
     await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "started"`, { label: "started" });
-    assert.match(await page.evaluate(`document.querySelector('[data-flow-header]').textContent`), /\(Started\)/);
-    await page.click(btn("Next Step"));
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-next-step-dialog]')`), false, "nothing is running yet: no question");
+    await nextStepAs(page, "complete");
     await page.waitFor(`document.querySelector('[data-flow-task="2"]').dataset.status === "started"`, { label: "next" });
     assert.equal(await statuses(page), "1:completed 2:started 3:planned 7:planned 5:planned");
     await page.click(btn("Previous Step"));
     await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "started"`, { label: "back" });
-    const steps = (await calls(page)).filter((c) => /Step$/.test(c[0])).map((c) => [c[0], c[1]]);
-    assert.deepEqual(steps, [["nextStep", "flow-1"], ["nextStep", "flow-1"], ["previousStep", "flow-1"]]);
+    const steps = (await calls(page)).filter((c) => /Step$/.test(c[0])).map((c) => c.filter((x, i) => i !== 2));
+    assert.deepEqual(steps, [["nextStep", "flow-1"], ["nextStep", "flow-1", "complete"], ["previousStep", "flow-1"]]);
     assert.match((await calls(page, "nextStep"))[0][2], /^\d{4}-\d{2}-\d{2}$/, "today's local date is sent");
+  });
+
+  it("Next Step with a step running asks: continue without completing keeps it Started; cancel marks it Cancelled; a mandatory step can't be cancelled", async () => {
+    const page = await withFlow();
+    await page.click(btn("Next Step"));
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "started"`, { label: "started" });
+    await page.click(btn("Next Step", `document.querySelector('[data-flow-actions]')`));
+    await settled(page, "[data-next-step-dialog]", "next step dialog");
+    assert.match(await page.evaluate(`document.querySelector('[data-next-step-dialog]').textContent`), /current step is YARN \(IN HOUSE\)/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-next-mode="cancel"]').disabled`), true, "Yarn is mandatory");
+    await page.click(`document.querySelector('[data-next-step-dialog] [data-next-mode="continue"]')`);
+    await page.waitFor(`document.querySelector('[data-flow-task="2"]').dataset.status === "started"`, { label: "continued" });
+    assert.equal(await statuses(page), "1:started 2:started 3:planned 7:planned 5:planned", "both run");
+    await nextStepAs(page, "cancel");
+    await page.waitFor(`document.querySelector('[data-flow-task="2"]').dataset.status === "cancelled"`, { label: "cancelled" });
+    assert.equal(await statuses(page), "1:started 2:cancelled 3:started 7:planned 5:planned");
+    assert.deepEqual((await calls(page, "nextStep")).map((c) => c[3] ?? null), [null, "continue", "cancel"]);
+  });
+
+  it("a click on a process opens its popup: Change Date / Complete / Cancel / Delete (with a confirm) call the flow's task operations", async () => {
+    const page = await withFlow();
+    await openPopup(page, 3);
+    assert.match(await page.evaluate(`document.querySelector('[data-task-popup]').textContent`), /Knitting/);
+    assert.equal(await page.evaluate(`${popupBtn("date")}.disabled`), true, "the same date: nothing to change");
+    await setInput(page, `document.querySelector('[data-task-popup] [data-popup-start]')`, "2026-12-20");
+    await page.click(popupBtn("date"));
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "setTaskStart")`, { timeout: 10000, label: "date" });
+    await gone(page, "[data-task-popup]", "popup closed");
+    await openPopup(page, 1);
+    assert.deepEqual(await page.evaluate(`["cancel", "delete"].map((a) => ${JSON.stringify("")} + document.querySelector('[data-task-popup] [data-popup-action="' + a + '"]').disabled)`), ["true", "true"], "Yarn is mandatory");
+    await page.click(popupBtn("complete"));
+    await page.waitFor(`document.querySelector('[data-flow-task="1"]').dataset.status === "completed"`, { timeout: 10000, label: "completed" });
+    await gone(page, "[data-task-popup]", "popup closed");
+    await openPopup(page, 7);
+    await page.click(popupBtn("cancel"));
+    await page.waitFor(`document.querySelector('[data-flow-task="7"]').dataset.status === "cancelled"`, { timeout: 10000, label: "cancelled" });
+    await gone(page, "[data-task-popup]", "popup closed");
+    await openPopup(page, 5);
+    await page.click(popupBtn("delete"));
+    await page.waitFor(`!!document.querySelector('[data-popup-delete-confirm]')`, { label: "delete asks first" });
+    assert.equal((await calls(page, "deleteTask")).length, 0, "nothing deleted before Yes");
+    await page.click(popupBtn("delete-yes"));
+    await page.waitFor(`!document.querySelector('[data-flow-task="5"]')`, { timeout: 10000, label: "deleted" });
+    assert.deepEqual((await writes(page)).filter((c) => /Task$|TaskStart$/.test(c[0])).map((c) => [c[0], c[2], c[0] === "setTaskStart" ? c[3] : undefined].filter((x) => x !== undefined)),
+      [["setTaskStart", "t-L3-1", "2026-12-20"], ["completeTask", "t-L1-1"], ["cancelTask", "t-L7-1"], ["deleteTask", "t-L5-1"]]);
   });
 
   it("Request Task raises it for the selected task; Create Style Card uses the existing confirm + create", async () => {
     const page = await withFlow();
-    await page.click(`document.querySelector('[data-flow-task="3"]')`);
-    await page.click(btn("Request Task"));
+    await openPopup(page, 3);
+    await page.click(popupBtn("request"));
     await page.waitFor(`(window.__toasts || []).some(([k, m]) => k === "success" && /TSK-2026-001 requested/.test(m))`, { label: "requested" });
     assert.deepEqual((await calls(page, "requestTask")).map((c) => c[2]), ["t-L3-1"]);
     await page.click(btn("Create Style Card", `document.querySelector('[data-flow-actions]')`));

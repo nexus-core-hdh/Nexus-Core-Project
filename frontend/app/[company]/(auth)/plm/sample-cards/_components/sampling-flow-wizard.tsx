@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { LookupDialog } from "@/components/legacy-erp/lookup-dialog";
+import { MasterAutocompleteField } from "@/components/legacy-erp/master-autocomplete-field";
 import { plmApi, legacyErpApi } from "@/lib/nexuscore-api";
 import { computeSchedule, earliestStartAfter, shiftPastRemoved } from "@/lib/plm/sample-flow-schedule";
 import { describeWorkingDays, workingDaysOrDefault } from "@/lib/plm/working-days";
@@ -38,6 +39,8 @@ interface Line {
   sampleType: { id: string; code: string; name: string } | null;
   process: { id: string; code: string; name: string } | null;
   explanation: string | null; mandatory: boolean; duration: number | null; resource: Resource;
+  /** Sample Production (once its staged tables exist): the line's Unit, QC flag and Qty. */
+  unitId?: number | null; unitCode?: string | null; inspectionRequired?: boolean; quantity?: number | null;
 }
 interface TemplateDetail {
   template: { id: string; code: string | null; name: string; department: { code: string; name: string } | null };
@@ -45,9 +48,18 @@ interface TemplateDetail {
   lines: Line[];
   /** The company's Working Days (0 = Sunday … 6 = Saturday) — the server schedules Confirm with the same ones. */
   workingDays?: number[];
+  /** Sample Production columns exist: each task gets a Unit, Planned Qty and QC flag. */
+  production?: boolean;
 }
 /** `prev` = this flow's Previous Order No (starts as the template line's; editable here, the template is never changed). */
-interface Row { line: Line; prev: string; start: string; duration: string; resource: Resource; deleted: boolean }
+interface Row {
+  line: Line; prev: string; start: string; duration: string; resource: Resource; deleted: boolean;
+  /** Sample Production: this flow's Unit / Planned Qty ("" = the default) / QC flag for the process. */
+  unitId?: number | null; unitCode?: string; plannedQty?: string; inspection?: boolean;
+}
+/** A PCS-like unit: its Planned Qty defaults to the Sample Quantity (the server's isPieceUnit). */
+const isPieceUnit = (code: string | null | undefined) => /^(pcs?|pieces?|nos?|pc\.?)$/i.test(String(code ?? "").trim());
+const planOfLine = (l: Line) => ({ unitId: l.unitId ?? null, unitCode: l.unitCode ?? "", plannedQty: "", inspection: !!l.inspectionRequired });
 
 /** Today in the user's own calendar (never shifted by UTC). */
 export const localToday = () => {
@@ -156,7 +168,11 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
         setRows(d.lines.filter((l) => l.sampleTypeId == null || types.includes(l.sampleTypeId)).map((l) => {
           const t = inFlow.get(l.key);
           const prev = String((t ? t.previousOrderNo : l.previousOrderNo) ?? "");
-          return { line: l, prev, start: !t ? "" : !prev.trim() ? t.plannedStart : manualStartOf(t), duration: String(t ? t.duration : l.duration ?? ""), resource: t ? t.resource : l.resource, deleted: !t };
+          return {
+            line: l, prev, start: !t ? "" : !prev.trim() ? t.plannedStart : manualStartOf(t), duration: String(t ? t.duration : l.duration ?? ""), resource: t ? t.resource : l.resource, deleted: !t,
+            // A revision keeps the version's own Unit / Planned Qty / QC flag.
+            ...(t ? { unitId: t.unitId ?? null, unitCode: t.unitCode ?? "", plannedQty: t.plannedQty == null ? "" : String(t.plannedQty), inspection: !!t.inspectionRequired } : planOfLine(l)),
+          };
         }));
       } catch (e: any) {
         setError(e?.message || "Couldn't load the flow's template");
@@ -207,6 +223,7 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
     if (!selectedTypes.length) { setTypesError("Select at least one Sample Type."); return; }
     setRows(detail.lines.filter((l) => l.sampleTypeId == null || selectedTypes.includes(l.sampleTypeId)).map((l) => ({
       line: l, prev: String(l.previousOrderNo ?? ""), start: "", duration: l.duration == null ? "" : String(l.duration), resource: l.resource, deleted: false,
+      ...planOfLine(l),
     })));
     setSelectedKey(null);
     setStep("tasks");
@@ -238,6 +255,8 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
   // Display order = the template's own Detail order (Item No). The schedule (dependency order) only gives the
   // dates — changing a Previous Order No, Duration or Start Date never moves a row.
   const ordered = useMemo(() => [...rows].sort((a, b) => a.line.itemNo - b.line.itemNo), [rows]);
+  // Sample Type first, then its processes: the type is named once, on the first row of each run of its rows.
+  const typeGroupStart = useMemo(() => new Set(ordered.filter((r, i) => i === 0 || (ordered[i - 1].line.sampleTypeId ?? null) !== (r.line.sampleTypeId ?? null)).map((r) => r.line.key)), [ordered]);
   const update = (key: string, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.line.key === key ? { ...r, ...patch } : r)));
   const selected = rows.find((r) => r.line.key === selectedKey) || null;
 
@@ -268,6 +287,11 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
           duration: r.duration.trim() === "" ? null : Number(r.duration),
           resourceId: r.resource?.kind === "resource" ? r.resource.id : null,
           resourceEmployeeId: r.resource?.kind === "employee" ? r.resource.id : null,
+          // Sample Production: the chosen Unit / QC flag; Planned Qty only when typed (blank = the server's default).
+          ...(detail.production && !r.deleted ? {
+            unitId: r.unitId ?? null, inspectionRequired: !!r.inspection,
+            plannedQty: r.plannedQty?.trim() ? r.plannedQty.trim() : undefined,
+          } : {}),
         })),
       });
       onSaved(flow);
@@ -456,10 +480,12 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                 <table className="w-max min-w-full border-collapse">
                   <thead>
                     <tr>
-                      <th className={HEAD}>Process</th><th className={HEAD}>Resource Code</th><th className={HEAD}>Resource Name</th>
-                      <th className={HEAD}>Start</th><th className={HEAD}>Duration</th><th className={cn(HEAD, "text-center")}>Mandatory</th>
+                      <th className={HEAD}>Sample Type</th><th className={HEAD}>Process</th><th className={HEAD}>Resource Code</th><th className={HEAD}>Resource Name</th>
+                      <th className={HEAD}>Start</th><th className={HEAD}>Duration</th>
+                      {detail?.production ? <><th className={HEAD} title="Sample Production: the process's unit">Unit</th><th className={HEAD} title="Planned quantity in that unit (blank = the default)">Planned Qty</th><th className={cn(HEAD, "text-center")} title="A passing inspection is required">QC</th></> : null}
+                      <th className={cn(HEAD, "text-center")}>Mandatory</th>
                       <th className={cn(HEAD, "text-center")}>Delete</th><th className={cn(HEAD, "text-right")} title="Item No">O</th>
-                      <th className={cn(HEAD, "text-right")} title="Previous Order No">P</th><th className={HEAD}>Sample Type</th><th className={HEAD}>Explanation</th><th className={HEAD}>Note</th>
+                      <th className={cn(HEAD, "text-right")} title="Previous Order No">P</th><th className={HEAD}>Explanation</th><th className={HEAD}>Note</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -471,7 +497,10 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                       const cannotDelete = r.line.mandatory;
                       return (
                         <tr key={r.line.key} data-task-item={r.line.itemNo} onClick={() => setSelectedKey(r.line.key)}
-                          className={cn("cursor-pointer", selectedKey === r.line.key ? "bg-primary/10" : "hover:bg-accent/50", r.deleted && "text-muted-foreground line-through")}>
+                          className={cn("cursor-pointer", selectedKey === r.line.key ? "bg-primary/10" : "hover:bg-accent/50", r.deleted && "text-muted-foreground line-through", typeGroupStart.has(r.line.key) && "border-t-2 border-t-border")}>
+                          <td className={cn(CELL, "whitespace-nowrap font-semibold text-violet-800 dark:text-violet-200", typeGroupStart.has(r.line.key) && "bg-violet-100 dark:bg-violet-950/50")} data-task-type={r.line.sampleTypeId ?? "all"}>
+                            {typeGroupStart.has(r.line.key) ? (r.line.sampleType ? `${r.line.sampleType.code} - ${r.line.sampleType.name}` : "All") : ""}
+                          </td>
                           <td className={CELL}>{r.line.process ? `${r.line.process.code}-${r.line.process.name}` : r.line.explanation || "—"}</td>
                           <td className={cn(CELL, "font-mono")} data-resource-code>{r.resource?.code || ""}</td>
                           <td className={CELL} data-resource-name title={r.resource?.kind === "resource" && r.resource.resourceType ? RESOURCE_TYPE_LABEL[r.resource.resourceType] : r.resource?.kind === "employee" ? "Employee Card" : undefined}>{r.resource?.name || ""}</td>
@@ -504,6 +533,24 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                             <Input type="number" min={0} aria-label={`Duration of item ${r.line.itemNo}`} className="h-7 w-16 text-right text-[12px] tabular-nums" disabled={r.deleted}
                               value={r.duration} onChange={(e) => update(r.line.key, { duration: e.target.value })} />
                           </td>
+                          {detail?.production ? <>
+                            <td className={cn(CELL, "min-w-28")} data-task-unit onClick={(e) => e.stopPropagation()}>
+                              {r.deleted ? null : (
+                                <MasterAutocompleteField compact label={`Unit of item ${r.line.itemNo}`} masterKey="unit" displayValue={r.unitCode ?? ""}
+                                  onSelect={(o) => update(r.line.key, { unitId: Number(o.id), unitCode: o.code || o.name })}
+                                  onClear={() => update(r.line.key, { unitId: null, unitCode: "" })} />
+                              )}
+                            </td>
+                            <td className={CELL}>
+                              <Input type="number" min={0} step="0.001" aria-label={`Planned Qty of item ${r.line.itemNo}`} data-planned-qty className="h-7 w-20 text-right text-[12px] tabular-nums" disabled={r.deleted}
+                                placeholder={r.line.quantity != null && r.line.quantity > 0 ? String(r.line.quantity) : isPieceUnit(r.unitCode) ? quantity : ""}
+                                value={r.plannedQty ?? ""} onClick={(e) => e.stopPropagation()} onChange={(e) => update(r.line.key, { plannedQty: e.target.value })} />
+                            </td>
+                            <td className={cn(CELL, "text-center")}>
+                              <Checkbox aria-label={`Inspection required, item ${r.line.itemNo}`} checked={!!r.inspection} disabled={r.deleted}
+                                onCheckedChange={(v) => update(r.line.key, { inspection: v === true })} />
+                            </td>
+                          </> : null}
                           <td className={cn(CELL, "text-center")}><Checkbox checked={r.line.mandatory} disabled aria-label="Mandatory" /></td>
                           <td className={cn(CELL, "text-center")} title={r.line.mandatory ? "Mandatory — can't be removed" : "Remove from this flow"}>
                             <Checkbox aria-label={`Delete item ${r.line.itemNo}`} checked={r.deleted} disabled={cannotDelete}
@@ -520,7 +567,6 @@ export function SamplingFlowWizard({ open, sampleCardId, revise, colorwayFlows =
                                 update(r.line.key, isRoot(r) !== !prev.trim() ? { prev, start: "" } : { prev });
                               }} />
                           </td>
-                          <td className={CELL}>{r.line.sampleType?.name || "All"}</td>
                           <td className={cn(CELL, "max-w-64 truncate")} title={r.line.explanation || ""}>{r.line.explanation || ""}</td>
                           <td className={cn(CELL, "text-destructive")} data-row-error>{r.deleted ? "" : s?.error || ""}</td>
                         </tr>

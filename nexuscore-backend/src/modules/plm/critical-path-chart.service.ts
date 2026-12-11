@@ -154,7 +154,7 @@ export class CriticalPathChartService {
       });
       const sc = f.sampleCard;
       const style = sc.styleCard;
-      const stage = sorted.length && sorted.every((t) => t.status === 'completed') ? 'completed' : sorted.some((t) => t.status !== 'planned') ? 'started' : 'planned';
+      const stage = sorted.length && sorted.every((t) => t.status === 'completed' || t.status === 'cancelled') ? 'completed' : sorted.some((t) => t.status !== 'planned') ? 'started' : 'planned';
       return {
         flowId: f.id, version: f.version, stage,
         colorway: colorways.get(f.id)?.id ? { id: colorways.get(f.id)!.id!, name: colorways.get(f.id)!.name ?? colorways.get(f.id)!.id! } : null,

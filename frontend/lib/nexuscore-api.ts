@@ -293,7 +293,12 @@ export const plmApi = {
     templates: (cardId: string, search?: string) => api.get(plm(`/sample-cards/${cardId}/flow-templates`, search ? { search } : undefined)),
     template: (cardId: string, templateId: string) => api.get(plm(`/sample-cards/${cardId}/flow-templates/${templateId}`)),
     create: (cardId: string, d: any) => api.post(plm(`/sample-cards/${cardId}/flow`), d),
-    nextStep: (flowId: string, today?: string) => api.post(plm(`/sample-flows/${flowId}/next-step`), { today }),
+    /** mode: what happens to the current step — complete it (default), keep it running ("continue"), or cancel it. */
+    nextStep: (flowId: string, today?: string, mode?: "complete" | "continue" | "cancel") => api.post(plm(`/sample-flows/${flowId}/next-step`), mode ? { today, mode } : { today }),
+    completeTask: (flowId: string, taskId: string, today?: string) => api.post(plm(`/sample-flows/${flowId}/tasks/${taskId}/complete`), { today }),
+    cancelTask: (flowId: string, taskId: string, today?: string) => api.post(plm(`/sample-flows/${flowId}/tasks/${taskId}/cancel`), { today }),
+    deleteTask: (flowId: string, taskId: string) => api.delete(plm(`/sample-flows/${flowId}/tasks/${taskId}`)),
+    setTaskStart: (flowId: string, taskId: string, start: string) => api.put(plm(`/sample-flows/${flowId}/tasks/${taskId}/start`), { start }),
     previousStep: (flowId: string) => api.post(plm(`/sample-flows/${flowId}/previous-step`), {}),
     cancel: (flowId: string) => api.post(plm(`/sample-flows/${flowId}/cancel`), {}),
     requestTask: (flowId: string, taskId: string) => api.post(plm(`/sample-flows/${flowId}/tasks/${taskId}/request`), {}),

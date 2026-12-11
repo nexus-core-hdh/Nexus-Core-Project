@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlmDefinitionsService } from './plm-definitions.service';
 import { PlmOperationsService } from './plm-operations.service';
-import { computeSchedule, orderSavedTasks, shiftPastRemoved, toDayNumber, type ScheduleTaskInput } from './sample-flow-schedule';
+import { computeSchedule, earliestStartAfter, orderSavedTasks, shiftPastRemoved, toDayNumber, type ScheduleTaskInput } from './sample-flow-schedule';
+import { flowsWithProduction, readProductionColumns, resolveLegacyUnit, sampleProductionReady, SAMPLE_PRODUCTION_MISSING } from './sample-production-schema';
+import { isPieceUnit, qty, RuleError } from './sample-production.calc';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { assertAssignableResources, assertPlmResourceLink, readResourceLinks, writeResourceLinks, type ResourceRef } from './plm-resource-link';
 import {
@@ -56,6 +58,12 @@ export interface FlowTaskChoice {
    *  The template itself is never changed. */
   previousOrderNo?: string | number | null;
   deleted?: boolean;
+  /** Sample Production: the process's Unit (MD_UnitSetItem RecId) — undefined = the template line's; null = none. */
+  unitId?: number | string | null;
+  /** Sample Production: Planned Qty in that unit — undefined = the default (line Qty, else Sample Quantity for a piece unit). */
+  plannedQty?: number | string | null;
+  /** Sample Production: a passing inspection is required — undefined = the template line's. */
+  inspectionRequired?: boolean;
 }
 
 export interface CreateFlowDto {
@@ -84,6 +92,10 @@ function resourceOf(card: ResourceRef | undefined, emp: { id: string; employeeNu
 
 const dateOut = (d: Date | null | undefined) => (d ? d.toISOString().slice(0, 10) : null);
 const dateIn = (s: string) => new Date(`${s}T00:00:00.000Z`);
+/** A task that is finished with: completed, or cancelled (kept in the list, counts as done for what follows). */
+const DONE = new Set(['completed', 'cancelled']);
+export const NEXT_STEP_MODES = ['complete', 'continue', 'cancel'] as const;
+export type NextStepMode = (typeof NEXT_STEP_MODES)[number];
 
 @Injectable()
 export class SampleFlowService {
@@ -152,7 +164,7 @@ export class SampleFlowService {
         lines: {
           orderBy: [{ sequence: 'asc' }, { id: 'asc' }],
           select: {
-            id: true, sequence: true, previousOrderNo: true, mandatory: true, duration: true, explanation: true, inUse: true,
+            id: true, sequence: true, previousOrderNo: true, mandatory: true, duration: true, explanation: true, inUse: true, quantity: true,
             sampleTypeId: true, sampleType: { select: { id: true, code: true, name: true, sequence: true } },
             processId: true, process: { select: { id: true, code: true, name: true } },
             activityTypeId: true, activityType: { select: { id: true, code: true, name: true, explanation: true, durationDay: true, process: { select: { id: true, code: true, name: true } } } },
@@ -164,6 +176,9 @@ export class SampleFlowService {
     if (!template) throw new NotFoundException('That PLM Template is not available for this Sample Card\'s Department.');
     // A line's resource: its Resource Card (resourceId → MA_Resource) when linked, else the Employee Card it names.
     const cards = await readResourceLinks(this.prisma, 'PlmTemplateLine', template.lines.map((l) => l.id));
+    // Sample Production (migration 20261210000000_sample_production): each line's Unit and inspection flag.
+    const production = await sampleProductionReady(this.prisma);
+    const prodCols = await readProductionColumns(this.prisma, 'PlmTemplateLine', template.lines.map((l) => l.id));
     // Item No = the row number shown in the template's "Item" column (its position, 1-based, all rows).
     const lines = template.lines.map((l, i) => {
       const process = l.process ?? l.activityType?.process ?? null;
@@ -183,6 +198,10 @@ export class SampleFlowService {
         // The line's own Duration; else its Activity's default Duration (ActivityTypeCard.durationDay).
         duration: l.duration ?? l.activityType?.durationDay ?? null,
         resource: resourceOf(cards.get(l.id), l.resourceEmployee),
+        ...(production ? {
+          unitId: prodCols.get(l.id)?.unitId ?? null, unitCode: prodCols.get(l.id)?.unitCode ?? null,
+          inspectionRequired: prodCols.get(l.id)?.inspectionRequired ?? false, quantity: l.quantity == null ? null : Number(l.quantity),
+        } : {}),
       };
     }).filter((l) => l.inUse);
     const types = new Map<string, { id: string; code: string; name: string; sequence: number; tasks: number }>();
@@ -195,7 +214,7 @@ export class SampleFlowService {
     const sampleTypes = [...types.values()].sort((a, b) => a.sequence - b.sequence || a.code.localeCompare(b.code)).map(({ sequence: _s, ...t }) => t);
     // The company's Working Days: the Request Tasks grid schedules with them, exactly as Confirm will.
     const workingDays = await this.calendar.workingDays(user.companyId);
-    return { card: { id: card.id, sampleNumber: card.sampleNumber, department: card.department }, template: { id: template.id, code: template.code, name: template.name, department: template.department }, sampleTypes, lines, workingDays };
+    return { card: { id: card.id, sampleNumber: card.sampleNumber, department: card.department }, template: { id: template.id, code: template.code, name: template.name, department: template.department }, sampleTypes, lines, workingDays, production };
   }
 
   // ── 4. confirm (and revise) ──
@@ -209,6 +228,10 @@ export class SampleFlowService {
       return this.getFlow(replay.id); // a repeated / retried Confirm: the flow it already created
     }
     const card = await this.loadCard(cardId, user);
+    // A flow with production records keeps them; revising it (with its history) comes with Sample Revisions.
+    if (dto.previousFlowId && (await flowsWithProduction(this.prisma, { flowIds: [String(dto.previousFlowId)] })).size) {
+      throw new ConflictException('This flow already has production records (entries, handovers or inspections), so it cannot be revised here yet: a revision that keeps its production history comes with Sample Revisions.');
+    }
     const tpl = await this.templateForFlow(cardId, dto.templateId, user);
 
     const selected = Array.isArray(dto.sampleTypeIds) ? dto.sampleTypeIds.map(String) : [];
@@ -247,6 +270,28 @@ export class SampleFlowService {
     const quantity = Number(dto.sampleQuantity);
     if (!Number.isInteger(quantity) || quantity < 1) throw new BadRequestException('Sample Quantity must be a whole number of 1 or more.');
     if (toDayNumber(dto.startDate) == null) throw new BadRequestException('Enter a valid Start Date.');
+
+    // Sample Production (migration 20261210000000_sample_production): each process's Unit, Planned Qty and
+    // inspection flag — the user's choice, else the template line's Unit / flag; Planned Qty defaults to the line's
+    // Qty, else (a piece unit) the Sample Quantity, else blank (set it before recording production).
+    const production = await sampleProductionReady(this.prisma);
+    const prodChosen = (dto.tasks ?? []).some((c) => c && !c.deleted && (c.unitId !== undefined || c.plannedQty !== undefined || c.inspectionRequired !== undefined));
+    if (prodChosen && !production) throw new ServiceUnavailableException(SAMPLE_PRODUCTION_MISSING);
+    const plans = new Map<string, { unitId: number | null; unitCode: string | null; plannedQty: number | null; inspectionRequired: boolean }>();
+    if (production) {
+      const lineCols = await readProductionColumns(this.prisma, 'PlmTemplateLine', kept.map((l) => l.key));
+      for (const l of kept) {
+        const c = choices.get(l.key);
+        const col = lineCols.get(l.key);
+        const unit = c && c.unitId !== undefined ? await resolveLegacyUnit(this.prisma, c.unitId) : col?.unitId ? { id: col.unitId, code: col.unitCode ?? String(col.unitId) } : null;
+        let plannedQty: number | null;
+        try {
+          plannedQty = c && c.plannedQty !== undefined ? qty(c.plannedQty, `Item ${l.itemNo}: Planned Qty`, { positive: true, optional: true })
+            : (l as any).quantity != null && Number((l as any).quantity) > 0 ? Number((l as any).quantity) : unit && isPieceUnit(unit.code) ? quantity : null;
+        } catch (e) { if (e instanceof RuleError) throw new BadRequestException(e.message); throw e; }
+        plans.set(l.key, { unitId: unit?.id ?? null, unitCode: unit?.code ?? null, plannedQty, inspectionRequired: c && c.inspectionRequired !== undefined ? c.inspectionRequired === true : col?.inspectionRequired ?? false });
+      }
+    }
 
     // The Colorway: one of THIS card's saved Colorways (a new flow), or the revised flow's own (a revision —
     // never changed, even if the Colorway was since renamed or removed on the card).
@@ -347,6 +392,10 @@ export class SampleFlowService {
         });
         const links = flow.tasks.map((t) => ({ id: t.id, resourceId: finalResource(byKey.get(t.templateLineId!)!).card })).filter((x) => x.resourceId != null);
         if (links.length) await writeResourceLinks(tx, 'SampleFlowTask', links);
+        for (const t of flow.tasks) {
+          const p = plans.get(t.templateLineId!);
+          if (p) await tx.$executeRaw(Prisma.sql`UPDATE "SampleFlowTask" SET "unitId" = ${p.unitId}, "unitCode" = ${p.unitCode}, "plannedQty" = ${p.plannedQty}, "inspectionRequired" = ${p.inspectionRequired} WHERE id = ${t.id}`);
+        }
         if (colorwayMode) await activateWithColorway(tx, flow.id, colorway);
         return flow.id;
       });
@@ -413,26 +462,33 @@ export class SampleFlowService {
     const rank = new Map(order.map((k, i) => [k, i]));
     const cards = await readResourceLinks(this.prisma, 'SampleFlowTask', f.tasks.map((t) => t.id));
     const cw = (await readFlowColorways(this.prisma, [f.id])).get(f.id);
+    // Sample Production columns (empty on a database without migration 20261210000000_sample_production).
+    const prod = await readProductionColumns(this.prisma, 'SampleFlowTask', f.tasks.map((t) => t.id));
+    const hasProduction = (await flowsWithProduction(this.prisma, { flowIds: [f.id] })).size > 0;
     const tasks = [...f.tasks].sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9) || a.itemNo - b.itemNo).map((t) => ({
       id: t.id, itemNo: t.itemNo, previousOrderNo: t.previousOrderNo, previousItemNo: t.previousItemNo, templateLineId: t.templateLineId,
       sampleType: t.sampleType, process: t.process, explanation: t.explanation,
       resource: resourceOf(cards.get(t.id), t.resourceEmployee),
       mandatory: t.mandatory, duration: t.duration, plannedStart: dateOut(t.plannedStart), plannedEnd: dateOut(t.plannedEnd),
       status: t.status, actualStart: dateOut(t.actualStart), actualEnd: dateOut(t.actualEnd), plmTask: t.plmTask,
+      unitId: prod.get(t.id)?.unitId ?? null, unitCode: prod.get(t.id)?.unitCode ?? null,
+      plannedQty: prod.get(t.id)?.plannedQty ?? null, inspectionRequired: prod.get(t.id)?.inspectionRequired ?? false,
     }));
     const typeIds = Array.isArray(f.sampleTypeIds) ? (f.sampleTypeIds as string[]) : [];
     const typeRows = typeIds.length ? await this.prisma.styleSampleType.findMany({ where: { id: { in: typeIds } }, select: { id: true, code: true, name: true } }) : [];
     const sampleTypes = typeIds.map((id) => typeRows.find((t) => t.id === id)).filter(Boolean);
-    const current = tasks.find((t) => t.status === 'started') ?? null;
-    const stage = tasks.length && tasks.every((t) => t.status === 'completed') ? 'completed' : tasks.some((t) => t.status !== 'planned') ? 'started' : 'planned';
+    const current = [...tasks].reverse().find((t) => t.status === 'started') ?? null;
+    const stage = tasks.length && tasks.every((t) => DONE.has(t.status)) ? 'completed' : tasks.some((t) => t.status !== 'planned') ? 'started' : 'planned';
     return {
       id: f.id, sampleCardId: f.sampleCardId, version: f.version, status: f.status, stage,
       // The flow's Colorway (null: a flow started before Colorway flows, or a database without them).
       colorway: cw?.id ? { id: cw.id, name: cw.name ?? cw.id } : null,
-      progress: { completed: tasks.filter((t) => t.status === 'completed').length, total: tasks.length },
+      progress: { completed: tasks.filter((t) => DONE.has(t.status)).length, total: tasks.length },
       template: { id: f.templateId, code: f.templateCode, name: f.templateName }, sampleTypes,
       startDate: dateOut(f.startDate), deliveryDate: dateOut(f.deliveryDate), sampleQuantity: f.sampleQuantity,
       currentTaskId: current?.id ?? null, createdAt: f.createdAt, tasks,
+      // Tracked in Sample Production (entries / handovers / inspections): Next / Previous Step and Revise are off.
+      hasProduction,
     };
   }
 
@@ -446,44 +502,207 @@ export class SampleFlowService {
     return flow;
   }
 
-  private orderedTaskIds(flow: { tasks: { id: string; itemNo: number; previousItemNo: number | null; plannedStart: Date }[] }) {
-    return orderSavedTasks(flow.tasks.map((t) => ({ id: t.id, itemNo: t.itemNo, previousItemNo: t.previousItemNo, plannedStart: dateOut(t.plannedStart) }))).map((t) => t.id);
+  /** Execution order of a saved flow (user decision 2026-12-10: Sample Types run one after another): the tasks are
+   *  grouped by Sample Type — the types in template order (first Item No of each), tasks without a type as one more
+   *  group — and inside a group by dependency, then saved start. */
+  private orderedTaskIds(flow: { tasks: { id: string; itemNo: number; previousItemNo: number | null; plannedStart: Date; sampleTypeId: string | null }[] }) {
+    const groupRank = this.typeGroupRank(flow.tasks);
+    const order = orderSavedTasks(flow.tasks.map((t) => ({ id: t.id, itemNo: t.itemNo, previousItemNo: t.previousItemNo, plannedStart: dateOut(t.plannedStart), group: groupRank.get(t.sampleTypeId ?? null)! })));
+    return order.map((t, i) => ({ id: t.id, group: t.group, i })).sort((a, b) => a.group - b.group || a.i - b.i).map((t) => t.id);
+  }
+
+  /** Each Sample Type's place in the flow (null = tasks without a type): by the first Item No that carries it. */
+  private typeGroupRank(tasks: { itemNo: number; sampleTypeId: string | null }[]) {
+    const rank = new Map<string | null, number>();
+    for (const t of [...tasks].sort((a, b) => a.itemNo - b.itemNo)) if (!rank.has(t.sampleTypeId ?? null)) rank.set(t.sampleTypeId ?? null, rank.size);
+    return rank;
+  }
+
+  /** Next / Previous Step only for a flow without production records (user decision 2026-12-10): once a process
+   *  has entries, handovers or inspections, its status comes from those and from Complete in Sample Production. */
+  private async assertNoProduction(flowId: string) {
+    if ((await flowsWithProduction(this.prisma, { flowIds: [flowId] })).size) {
+      throw new BadRequestException('This flow is being tracked in Sample Production (entries, handovers, Complete), so Next / Previous Step are off for it.');
+    }
   }
 
   private today(value?: string) {
     return value && toDayNumber(value) != null ? dateIn(value) : dateIn(new Date().toISOString().slice(0, 10));
   }
 
-  /** Next Step: completes the started task, then starts the next planned task (in schedule order) whose
-   *  predecessor is complete. With no task started yet, starts the first one. */
-  async nextStep(flowId: string, user: User, today?: string) {
+  /**
+   * Next Step (user decisions 2026-12-10). `mode` says what happens to the current step — the started task latest
+   * in execution order:
+   *  - 'complete' (default): it is completed; the next task may start once its predecessor is done.
+   *  - 'continue': it stays Started (2+ steps may run at once); the next task may start once its predecessor has
+   *    at least started.
+   *  - 'cancel': it is marked Cancelled (kept in the list); cancelled counts as done.
+   * Sample Types run one after another: a task starts only when every task of the earlier types is done
+   * ('continue': at least started). With no task started yet, the first task starts (mode is not used).
+   */
+  async nextStep(flowId: string, user: User, today?: string, mode: NextStepMode = 'complete') {
+    if (!NEXT_STEP_MODES.includes(mode)) throw new BadRequestException('Unknown Next Step option.');
     await this.assertReady();
+    await this.assertNoProduction(flowId);
     await this.prisma.$transaction(async (tx) => {
       const flow = await this.lockActiveFlow(tx, flowId, user);
       const order = this.orderedTaskIds(flow);
       const byId = new Map(flow.tasks.map((t) => [t.id, t]));
+      const byItem = new Map(flow.tasks.map((t) => [t.itemNo, t]));
       const status = new Map(flow.tasks.map((t) => [t.id, t.status]));
       const day = this.today(today);
-      const started = order.find((id) => status.get(id) === 'started');
-      if (started) { await tx.sampleFlowTask.update({ where: { id: started }, data: { status: 'completed', actualEnd: day } }); status.set(started, 'completed'); }
-      const done = new Set(flow.tasks.filter((t) => status.get(t.id) === 'completed').map((t) => t.itemNo));
-      const next = order.find((id) => { const t = byId.get(id)!; return status.get(id) === 'planned' && (t.previousItemNo == null || done.has(t.previousItemNo)); });
+      const current = [...order].reverse().find((id) => status.get(id) === 'started');
+      if (current && mode === 'complete') {
+        await tx.sampleFlowTask.update({ where: { id: current }, data: { status: 'completed', actualEnd: day } });
+        status.set(current, 'completed');
+      } else if (current && mode === 'cancel') {
+        if (byId.get(current)!.mandatory) throw new BadRequestException(`${this.taskLabel(byId.get(current)!)} is mandatory, so it can't be cancelled.`);
+        await tx.sampleFlowTask.update({ where: { id: current }, data: { status: 'cancelled', actualEnd: day } });
+        status.set(current, 'cancelled');
+      }
+      const ready = (id: string) => (current && mode === 'continue' ? status.get(id) !== 'planned' : DONE.has(status.get(id)!));
+      const groupRank = this.typeGroupRank(flow.tasks);
+      const group = (id: string) => groupRank.get(byId.get(id)!.sampleTypeId ?? null)!;
+      const next = order.find((id) => {
+        const t = byId.get(id)!;
+        if (status.get(id) !== 'planned') return false;
+        const pred = t.previousItemNo != null && t.previousItemNo !== t.itemNo ? byItem.get(t.previousItemNo) : undefined;
+        if (pred && !ready(pred.id)) return false;
+        return order.every((o) => group(o) >= group(id) || ready(o)); // the earlier Sample Types come first
+      });
       if (next) await tx.sampleFlowTask.update({ where: { id: next }, data: { status: 'started', actualStart: day } });
-      else if (!started) throw new BadRequestException('Every task of this flow is already completed.');
+      else if (!current) throw new BadRequestException(order.some((id) => status.get(id) === 'planned') ? 'No task can start yet.' : 'Every task of this flow is already done.');
+      else if (mode === 'continue') throw new BadRequestException(order.some((id) => status.get(id) === 'planned')
+        ? 'The next step can\'t start yet: its previous step (or an earlier Sample Type) hasn\'t started.' : 'There is no next step: every other task is already done.');
     });
     return this.getFlow(flowId);
+  }
+
+  private taskLabel(t: { itemNo: number; explanation: string | null }) {
+    return `Item ${t.itemNo}${t.explanation ? ` (${t.explanation})` : ''}`;
+  }
+
+  /** The process popup (user decisions 2026-12-10), on a flow without production records. */
+  private async lockTask(tx: Prisma.TransactionClient, flowId: string, taskId: string, user: User) {
+    const flow = await this.lockActiveFlow(tx, flowId, user);
+    const task = flow.tasks.find((t) => t.id === taskId);
+    if (!task) throw new NotFoundException('This task is not part of the sampling flow; refresh the Sample Card.');
+    return { flow, task };
+  }
+
+  /** Complete a task: a planned or started one (a planned one starts and ends on that day). */
+  async completeTask(flowId: string, taskId: string, user: User, today?: string) {
+    await this.assertReady();
+    await this.assertNoProduction(flowId);
+    await this.prisma.$transaction(async (tx) => {
+      const { task } = await this.lockTask(tx, flowId, taskId, user);
+      if (DONE.has(task.status)) throw new BadRequestException(`This task is already ${task.status}.`);
+      const day = this.today(today);
+      await tx.sampleFlowTask.update({ where: { id: task.id }, data: { status: 'completed', actualStart: task.actualStart ?? day, actualEnd: day } });
+    });
+    return this.getFlow(flowId);
+  }
+
+  /** Cancel a task: it stays in the flow, marked Cancelled (counts as done for the steps after it). Not a mandatory one. */
+  async cancelTask(flowId: string, taskId: string, user: User, today?: string) {
+    await this.assertReady();
+    await this.assertNoProduction(flowId);
+    await this.prisma.$transaction(async (tx) => {
+      const { task } = await this.lockTask(tx, flowId, taskId, user);
+      if (DONE.has(task.status)) throw new BadRequestException(`This task is already ${task.status}.`);
+      if (task.mandatory) throw new BadRequestException('This task is mandatory, so it can\'t be cancelled.');
+      await tx.sampleFlowTask.update({ where: { id: task.id }, data: { status: 'cancelled', actualEnd: this.today(today) } });
+    });
+    return this.getFlow(flowId);
+  }
+
+  /** Delete a task from the flow: only a planned, non-mandatory one without a Request Task. The tasks that
+   *  followed it follow the nearest earlier kept task (the Request Tasks rule), and the flow is re-dated. */
+  async deleteTask(flowId: string, taskId: string, user: User) {
+    await this.assertReady();
+    await this.assertNoProduction(flowId);
+    const workingDays = await this.calendar.workingDays(user.companyId);
+    await this.prisma.$transaction(async (tx) => {
+      const { flow, task } = await this.lockTask(tx, flowId, taskId, user);
+      if (task.status !== 'planned') throw new BadRequestException('Only a task that hasn\'t started can be deleted; cancel it instead.');
+      if (task.mandatory) throw new BadRequestException('This task is mandatory, so it can\'t be deleted.');
+      if (task.plmTaskId) throw new BadRequestException('A Request Task was raised for this task, so it can\'t be deleted; cancel it instead.');
+      if (flow.tasks.length === 1) throw new BadRequestException('This is the flow\'s only task; cancel the sampling flow instead.');
+      const { previousOrderNo } = shiftPastRemoved(flow.tasks.map((t) => ({ key: t.id, itemNo: t.itemNo, previousOrderNo: t.previousOrderNo, removed: t.id === task.id })));
+      const kept = flow.tasks.filter((t) => t.id !== task.id).map((t) => {
+        const p = previousOrderNo.get(t.id) ?? null;
+        return p === (String(t.previousOrderNo ?? '').trim() || null) ? t : { ...t, previousOrderNo: p, previousItemNo: p == null ? null : Number(p), shifted: true };
+      });
+      await tx.sampleFlowTask.delete({ where: { id: task.id } });
+      for (const t of kept) if ((t as any).shifted) await tx.sampleFlowTask.update({ where: { id: t.id }, data: { previousOrderNo: t.previousOrderNo, previousItemNo: t.previousItemNo } });
+      // A task that now follows another task takes the automatic date after it.
+      await this.redate(tx, flow.id, kept, new Map(), workingDays, new Set(kept.filter((t) => (t as any).shifted).map((t) => t.id)));
+    });
+    return this.getFlow(flowId);
+  }
+
+  /** Change a task's planned start: the tasks after it are re-dated by the company's working days and the Delivery
+   *  Date is recalculated (as in Request Tasks: a following task can't start before its previous task ends). */
+  async setTaskStart(flowId: string, taskId: string, start: string, user: User) {
+    if (toDayNumber(start) == null) throw new BadRequestException('Enter a valid date.');
+    await this.assertReady();
+    await this.assertNoProduction(flowId);
+    const workingDays = await this.calendar.workingDays(user.companyId);
+    await this.prisma.$transaction(async (tx) => {
+      const { flow, task } = await this.lockTask(tx, flowId, taskId, user);
+      if (DONE.has(task.status)) throw new BadRequestException(`This task is ${task.status}; its date can't be changed.`);
+      await this.redate(tx, flow.id, flow.tasks, new Map([[task.id, start]]), workingDays);
+    });
+    return this.getFlow(flowId);
+  }
+
+  /** Re-date a saved flow's tasks with the schedule rule. A root task keeps its own start; a following task keeps a
+   *  start later than its previous task allows (a manual one), otherwise it takes the automatic date. */
+  private async redate(
+    tx: Prisma.TransactionClient, flowId: string,
+    tasks: { id: string; itemNo: number; previousOrderNo: string | null; previousItemNo: number | null; duration: number; plannedStart: Date; plannedEnd: Date }[],
+    starts: Map<string, string>, workingDays: number[], automatic: Set<string> = new Set(),
+  ) {
+    const byItem = new Map(tasks.map((t) => [t.itemNo, t]));
+    const inputs: ScheduleTaskInput[] = tasks.map((t) => {
+      const pred = t.previousItemNo != null && t.previousItemNo !== t.itemNo ? byItem.get(t.previousItemNo) : undefined;
+      const own = dateOut(t.plannedStart)!;
+      const manual = !pred || (!automatic.has(t.id) && toDayNumber(own)! > (toDayNumber(earliestStartAfter(dateOut(pred.plannedEnd)!, workingDays)) ?? Infinity));
+      return { key: t.id, itemNo: t.itemNo, previousOrderNo: t.previousOrderNo, duration: t.duration, start: starts.get(t.id) ?? (manual ? own : null) };
+    });
+    const flowStart = inputs.map((i) => i.start).filter((s): s is string => !!s).sort()[0] ?? dateOut(tasks[0].plannedStart)!;
+    let schedule = computeSchedule(inputs, flowStart, workingDays);
+    // A kept manual start that the change has overtaken (its previous task now ends later) takes the automatic date;
+    // only the date the user chose here is refused when too early.
+    for (let pass = 0; pass < inputs.length && schedule.errors.length; pass++) {
+      const overtaken = schedule.tasks.filter((s) => s.error && !starts.has(s.key) && tasks.find((t) => t.id === s.key)!.previousItemNo != null && inputs.find((i) => i.key === s.key)!.start);
+      if (!overtaken.length) break;
+      for (const s of overtaken) inputs.find((i) => i.key === s.key)!.start = null;
+      schedule = computeSchedule(inputs, flowStart, workingDays);
+    }
+    if (schedule.errors.length) throw new BadRequestException(schedule.errors.join(' '));
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    for (const s of schedule.tasks) {
+      const t = byId.get(s.key)!;
+      if (dateOut(t.plannedStart) !== s.start || dateOut(t.plannedEnd) !== s.end) {
+        await tx.sampleFlowTask.update({ where: { id: s.key }, data: { plannedStart: dateIn(s.start!), plannedEnd: dateIn(s.end!) } });
+      }
+    }
+    const starts2 = schedule.tasks.map((s) => s.start!).sort();
+    await tx.sampleFlow.update({ where: { id: flowId }, data: { startDate: dateIn(starts2[0]), deliveryDate: dateIn(schedule.deliveryDate!) } });
   }
 
   /** Previous Step: undoes Next Step — the started task goes back to planned and the last completed task
    *  is started again. */
   async previousStep(flowId: string, user: User) {
     await this.assertReady();
+    await this.assertNoProduction(flowId);
     await this.prisma.$transaction(async (tx) => {
       const flow = await this.lockActiveFlow(tx, flowId, user);
       const order = this.orderedTaskIds(flow);
       const byId = new Map(flow.tasks.map((t) => [t.id, t]));
       const started = order.find((id) => byId.get(id)!.status === 'started');
-      const completed = order.filter((id) => byId.get(id)!.status === 'completed');
+      const completed = order.filter((id) => DONE.has(byId.get(id)!.status));
       if (!started && !completed.length) throw new BadRequestException('There is no earlier step: no task has been started yet.');
       if (started) await tx.sampleFlowTask.update({ where: { id: started }, data: { status: 'planned', actualStart: null } });
       const last = completed[completed.length - 1];

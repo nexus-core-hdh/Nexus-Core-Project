@@ -7,19 +7,28 @@
 // Request Task in dependency order with its planned date and status, and the flow actions underneath (they act
 // on the chosen flow only). Always the SAVED flows (GET plm/sample-cards/:id/flow) — reloaded after every
 // action; opening the card never writes anything.
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { plmApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import { AlertTriangle, Loader2, Workflow, CheckCircle2 } from "lucide-react";
+import { AlertTriangle, Loader2, Workflow, CheckCircle2, Ban } from "lucide-react";
 import { localToday, shortDate } from "./sampling-flow-wizard";
+import { useRouter } from "@/lib/app-navigation";
+import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 
-const STATUS_LABEL: Record<string, string> = { planned: "Planned", started: "Started", completed: "Completed" };
+const TRACKED = "This flow is tracked in Sample Production Tracking (entries, handovers, Complete), so Next / Previous Step are off for it.";
+
+const STATUS_LABEL: Record<string, string> = { planned: "Planned", started: "Started", completed: "Completed", cancelled: "Cancelled" };
+/** Finished with: completed, or cancelled (kept in the list; counts as done for the steps after it). */
+const isDone = (t: any) => t?.status === "completed" || t?.status === "cancelled";
+const taskName = (t: any) => t?.process?.name || t?.explanation || `Item ${t?.itemNo}`;
 
 export interface SamplingScheduleSidebarProps {
   sampleCardId: string;
@@ -53,6 +62,13 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   const [busy, setBusy] = useState<string | null>(null);
   const busyRef = useRef(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  // Next Step with a step running: what happens to it (complete / keep it running / cancel).
+  const [nextOpen, setNextOpen] = useState(false);
+  // The process popup (a click on a task): Complete / Cancel / Delete it or change its date.
+  const [popupTaskId, setPopupTaskId] = useState<string | null>(null);
+  const [popupStart, setPopupStart] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const router = useRouter();
   // The flow shown below the Colorway list (default: the first one).
   const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null);
 
@@ -76,6 +92,18 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   const tasks: any[] = flow?.tasks ?? [];
   const current = tasks.find((t) => t.id === flow?.currentTaskId) ?? null;
   const target = tasks.find((t) => t.id === selectedTaskId) ?? current ?? tasks.find((t) => t.status === "planned") ?? null;
+  const popupTask = tasks.find((t) => t.id === popupTaskId) ?? null;
+  const openTask = (t: any) => { setSelectedTaskId(t.id); setPopupTaskId(t.id); setPopupStart(t.plannedStart ?? ""); setConfirmDelete(false); };
+  // Changes on a flow are off when it is read-only or tracked in Sample Production.
+  const locked = !!readOnly || !!flow?.hasProduction;
+  const step = (mode?: "complete" | "continue" | "cancel") => {
+    setNextOpen(false);
+    if (flow) void act("Next Step", () => plmApi.sampleFlows.nextStep(flow.id, localToday(), mode));
+  };
+  const taskAct = (name: string, run: () => Promise<any>, ok: string | ((r: any) => string)) => {
+    setPopupTaskId(null);
+    void act(name, run, (r) => toast.success(typeof ok === "function" ? ok(r) : ok));
+  };
 
   /** One action at a time; the panel shows the server's answer (the flow as saved). */
   const act = async (name: string, run: () => Promise<any>, done?: (r: any) => void) => {
@@ -99,8 +127,6 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
   const infoKey = JSON.stringify([canStart, colorwayFlows, colorways]);
   useEffect(() => { onStateChange?.(panelState, { canStart, colorwayFlows, colorways }); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [panelState, infoKey]);
 
-  const types = (flow?.sampleTypes || []).map((t: any) => t.name).join(", ");
-  const stageLabel = flow ? (flow.stage === "completed" ? "Completed" : flow.stage === "started" ? "Started" : "Planned") : "";
   const colorwayLabel = (f: any) => f?.colorway?.name ?? "No Colorway";
 
   // The Colorway list: one row per active flow (in the card's Colorway order, an older flow without a Colorway
@@ -176,28 +202,37 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
           {colorwayList}
           <div className="rounded-lg border bg-cyan-100/70 px-3 py-2 dark:bg-cyan-950/40" data-flow-header data-flow-colorway={flow.colorway?.id ?? "none"}>
             {colorwayFlows && <p className="text-[11px] font-semibold uppercase tracking-wide text-cyan-900 dark:text-cyan-200" data-flow-header-colorway>Colorway: {colorwayLabel(flow)}</p>}
-            <p className="text-sm font-semibold leading-tight">{types || "Sampling flow"}</p>
-            <p className="text-xs font-medium">{shortDate(flow.startDate)} ({stageLabel})</p>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
-              {flow.template?.code || ""} {flow.template?.name || ""} · Version {flow.version} · Delivery {shortDate(flow.deliveryDate)} · Qty {flow.sampleQuantity}
+            <p className="mt-0.5 text-[11px] text-muted-foreground" data-flow-header-meta>
+              Version {flow.version} · Delivery {shortDate(flow.deliveryDate)} · Qty {flow.sampleQuantity}
             </p>
           </div>
           <ol className="max-h-[420px] space-y-1 overflow-y-auto pr-1" data-flow-tasks>
-            {tasks.map((t) => (
-              <li key={t.id}>
-                <button type="button" onClick={() => setSelectedTaskId(t.id)} data-flow-task={t.itemNo} data-status={t.status}
+            {tasks.map((t, i) => (
+              <Fragment key={t.id}>
+              {/* Sample Type first, then its processes: a heading (its own colour) opens each run of one type's tasks. */}
+              {(i === 0 || (tasks[i - 1].sampleType?.id ?? null) !== (t.sampleType?.id ?? null)) && (
+                <li className="rounded-md bg-violet-100 px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-violet-900 dark:bg-violet-950/50 dark:text-violet-200"
+                  data-flow-type={t.sampleType?.id ?? "all"}>
+                  {t.sampleType ? `${t.sampleType.code} - ${t.sampleType.name}` : "All Sample Types"}
+                </li>
+              )}
+              <li>
+                <button type="button" onClick={() => openTask(t)} data-flow-task={t.itemNo} data-status={t.status}
                   className={cn(
                     "w-full rounded-md border px-3 py-1.5 text-left transition-colors",
-                    t.status === "started" ? "border-primary/40 bg-primary/10" : t.status === "completed" ? "bg-muted/60 text-muted-foreground" : "bg-rose-50 dark:bg-rose-950/30",
+                    t.status === "started" ? "border-primary/40 bg-primary/10" : t.status === "completed" ? "bg-muted/60 text-muted-foreground"
+                      : t.status === "cancelled" ? "bg-muted/40 text-muted-foreground line-through" : "bg-rose-50 dark:bg-rose-950/30",
                     target?.id === t.id && "ring-2 ring-primary/50",
                   )}>
                   <span className="flex items-center gap-1 text-[13px] leading-tight">
                     {t.status === "completed" && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                    {t.status === "cancelled" && <Ban className="h-3 w-3 shrink-0" />}
                     <span className="truncate">{t.process?.name || t.explanation || `Item ${t.itemNo}`}</span>
                   </span>
                   <span className="block text-[11px] text-muted-foreground">{shortDate(t.plannedStart)} ({STATUS_LABEL[t.status] || t.status}){t.plmTask ? ` · ${t.plmTask.taskNumber}` : ""}</span>
                 </button>
               </li>
+              </Fragment>
             ))}
           </ol>
         </>
@@ -205,11 +240,15 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
 
       {!readOnly && flow && (
         <div className="grid gap-1" data-flow-actions>
-          <Button size="sm" variant="outline" disabled={!!busy || !tasks.some((t) => t.status !== "planned")}
+          {/* A flow with production records (Sample Production Tracking) moves by its entries, handovers and Complete:
+              Next / Previous Step and Revise are off for it (the server refuses them too). */}
+          <Button size="sm" variant="outline" disabled={!!busy || !tasks.some((t) => t.status !== "planned") || !!flow.hasProduction} title={flow.hasProduction ? TRACKED : undefined}
             onClick={() => void act("Previous Step", () => plmApi.sampleFlows.previousStep(flow.id))}>Previous Step</Button>
-          <Button size="sm" variant="outline" disabled={!!busy || flow.stage === "completed"}
-            onClick={() => void act("Next Step", () => plmApi.sampleFlows.nextStep(flow.id, localToday()))}>Next Step</Button>
-          <Button size="sm" variant="outline" disabled={!!busy} onClick={() => onRevise(flow)}>Revise</Button>
+          <Button size="sm" variant="outline" disabled={!!busy || flow.stage === "completed" || !!flow.hasProduction} title={flow.hasProduction ? TRACKED : undefined}
+            onClick={() => (current ? setNextOpen(true) : step())}>Next Step</Button>
+          <Button size="sm" variant="outline" disabled={!!busy || !!flow.hasProduction} title={flow.hasProduction ? "This flow has production records; a revision that keeps them comes with Sample Revisions." : undefined}
+            onClick={() => onRevise(flow)}>Revise</Button>
+          <Button size="sm" variant="outline" data-track-production onClick={() => navigateOrOpenTab(router, `/plm/sample-tracking?flow=${flow.id}`)}>Track Production</Button>
           <Button size="sm" variant="outline" disabled={!!busy || !target} title={target ? `Raise a PLM Task for ${target.process?.name || `Item ${target.itemNo}`}` : ""}
             onClick={() => target && void act("Request Task", () => plmApi.sampleFlows.requestTask(flow.id, target.id),
               (r: any) => toast.success(r?.created ? `Task ${r.plmTask?.taskNumber} requested` : `Already requested as ${r?.plmTask?.taskNumber}`))}>
@@ -225,6 +264,92 @@ export function SamplingScheduleSidebar({ sampleCardId, refreshKey, onStart, onR
       {state.status === "ready" && state.data?.available !== false && state.data?.colorwayMessage && (
         <p className="text-[11px] leading-snug text-muted-foreground" data-colorway-unavailable>{state.data.colorwayMessage}</p>
       )}
+
+      {/* Next Step with a step running (user decision 2026-12-10): what happens to it. Sample Types run one after
+          another, so the next step may be the first process of the next Sample Type. */}
+      <Dialog open={nextOpen} onOpenChange={setNextOpen}>
+        <DialogContent className="sm:max-w-md" data-next-step-dialog>
+          <DialogHeader>
+            <DialogTitle>Next Step</DialogTitle>
+            <DialogDescription>
+              The current step is <b>{taskName(current)}</b>{current?.sampleType ? ` (${current.sampleType.name})` : ""}. What happens to it?
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2">
+            <Button variant="outline" className="h-auto justify-start whitespace-normal py-2 text-left" data-next-mode="complete" onClick={() => step("complete")}>
+              <span><b className="block">Complete this step and continue</b><span className="text-xs text-muted-foreground">It is completed today; the next step starts.</span></span>
+            </Button>
+            <Button variant="outline" className="h-auto justify-start whitespace-normal py-2 text-left" data-next-mode="continue" onClick={() => step("continue")}>
+              <span><b className="block">Continue to the next step without completing</b><span className="text-xs text-muted-foreground">It stays Started (complete it later from its popup); the next step starts too.</span></span>
+            </Button>
+            <Button variant="outline" className="h-auto justify-start whitespace-normal py-2 text-left" data-next-mode="cancel" disabled={!!current?.mandatory}
+              title={current?.mandatory ? "A mandatory step can't be cancelled." : undefined} onClick={() => step("cancel")}>
+              <span><b className="block">Cancel this step and continue</b><span className="text-xs text-muted-foreground">{current?.mandatory ? "Not possible: this step is mandatory." : "It stays in the list, marked Cancelled; the next step starts."}</span></span>
+            </Button>
+          </div>
+          <DialogFooter><Button variant="ghost" onClick={() => setNextOpen(false)}>Close</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* The process popup (user decisions 2026-12-10): Complete / Cancel / Delete the task or change its plan date. */}
+      <Dialog open={!!popupTask} onOpenChange={(o) => { if (!o) setPopupTaskId(null); }}>
+        <DialogContent className="sm:max-w-md" data-task-popup={popupTask?.itemNo}>
+          {popupTask && flow ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>{taskName(popupTask)}</DialogTitle>
+                <DialogDescription>
+                  {popupTask.sampleType ? `${popupTask.sampleType.code} - ${popupTask.sampleType.name}` : "All Sample Types"} · Item {popupTask.itemNo} · {STATUS_LABEL[popupTask.status] || popupTask.status}{popupTask.mandatory ? " · Mandatory" : ""}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+                <span className="text-muted-foreground">Planned</span>
+                <span className="tabular-nums" data-popup-planned>{shortDate(popupTask.plannedStart)} → {shortDate(popupTask.plannedEnd)}</span>
+                <span className="text-muted-foreground">Actual</span>
+                <span className="tabular-nums">{popupTask.actualStart ? `${shortDate(popupTask.actualStart)} → ${popupTask.actualEnd ? shortDate(popupTask.actualEnd) : "…"}` : "—"}</span>
+              </div>
+              {flow.hasProduction ? <p className="text-xs text-muted-foreground">This flow is tracked in Sample Production Tracking; its processes are completed there.</p> : null}
+              <div className="space-y-1">
+                <label className="text-xs font-medium" htmlFor="popup-start">Plan date (start)</label>
+                <div className="flex gap-2">
+                  <Input id="popup-start" type="date" className="h-8" value={popupStart} disabled={locked || isDone(popupTask)} onChange={(e) => setPopupStart(e.target.value)} data-popup-start />
+                  <Button size="sm" variant="outline" data-popup-action="date" disabled={!!busy || locked || isDone(popupTask) || !popupStart || popupStart === popupTask.plannedStart}
+                    onClick={() => taskAct("Change Date", () => plmApi.sampleFlows.setTaskStart(flow.id, popupTask.id, popupStart), "Date changed; the tasks after it were re-dated")}>Change Date</Button>
+                </div>
+                <p className="text-[11px] text-muted-foreground">The tasks after it move with it (working days); the Delivery Date is recalculated.</p>
+              </div>
+              {confirmDelete ? (
+                <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-sm" data-popup-delete-confirm>
+                  <p>Delete <b>{taskName(popupTask)}</b> from this flow? The tasks after it follow the nearest earlier task, and the dates are recalculated.</p>
+                  <div className="flex justify-end gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>No</Button>
+                    <Button size="sm" variant="destructive" data-popup-action="delete-yes"
+                      onClick={() => taskAct("Delete Task", () => plmApi.sampleFlows.deleteTask(flow.id, popupTask.id), "Task deleted")}>Yes, delete</Button>
+                  </div>
+                </div>
+              ) : null}
+              <DialogFooter className="flex-wrap gap-2 sm:justify-between">
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" data-popup-action="complete" disabled={!!busy || locked || isDone(popupTask)}
+                    onClick={() => taskAct("Complete Task", () => plmApi.sampleFlows.completeTask(flow.id, popupTask.id, localToday()), "Task completed")}>Complete</Button>
+                  <Button size="sm" variant="outline" data-popup-action="cancel" disabled={!!busy || locked || isDone(popupTask) || !!popupTask.mandatory}
+                    title={popupTask.mandatory ? "A mandatory task can't be cancelled." : undefined}
+                    onClick={() => taskAct("Cancel Task", () => plmApi.sampleFlows.cancelTask(flow.id, popupTask.id, localToday()), "Task cancelled")}>Cancel Task</Button>
+                  <Button size="sm" variant="outline" className="text-destructive" data-popup-action="delete"
+                    disabled={!!busy || locked || popupTask.status !== "planned" || !!popupTask.mandatory || !!popupTask.plmTask}
+                    title={popupTask.mandatory ? "A mandatory task can't be deleted." : popupTask.status !== "planned" ? "Only a task that hasn't started can be deleted; cancel it instead." : popupTask.plmTask ? "A Request Task was raised for it; cancel it instead." : undefined}
+                    onClick={() => setConfirmDelete(true)}>Delete</Button>
+                </div>
+                {!readOnly ? (
+                  <Button size="sm" variant="ghost" data-popup-action="request" disabled={!!busy}
+                    onClick={() => taskAct("Request Task", () => plmApi.sampleFlows.requestTask(flow.id, popupTask.id),
+                      (r: any) => (r?.created ? `Task ${r.plmTask?.taskNumber} requested` : `Already requested as ${r?.plmTask?.taskNumber}`))}>Request Task</Button>
+                ) : null}
+              </DialogFooter>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog open={confirmCancel} onOpenChange={setConfirmCancel}>
         <AlertDialogContent>

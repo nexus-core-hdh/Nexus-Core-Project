@@ -112,6 +112,7 @@ import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { ModuleLauncher } from "./module-launcher";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
 import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
+import { loadSampleProductionAccess, mergeSampleProductionModule } from "@/lib/sample-production/nav";
 import { moveToAdministration } from "./administration-screens";
 
 export type NavItem = {
@@ -709,6 +710,8 @@ export function NavMain() {
   // Production Tracking menu: only for users with production-tracking:read (asked once per page load).
   const [ptRead, setPtRead] = React.useState(false);
   React.useEffect(() => { let live = true; void loadProductionTrackingAccess().then((a) => { if (live) setPtRead(a.read); }); return () => { live = false; }; }, []);
+  const [spRead, setSpRead] = React.useState(false);
+  React.useEffect(() => { let live = true; void loadSampleProductionAccess().then((a) => { if (live) setSpRead(a.read); }); return () => { live = false; }; }, []);
 
   // Load menu items from API
   React.useEffect(() => {
@@ -841,8 +844,9 @@ export function NavMain() {
     const withFinanceErp = mergeFinanceErpModule(filtered);
     // Production Tracking is merged after the user's sidebar selection (which predates it), so a user
     // allowed to read it always sees it — see lib/production-tracking/nav.ts.
-    return mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead);
-  }, [navItems, customEntityPages, selectedSidebarItems, ptRead]);
+    // Sample Management (PLM) the same way — see lib/sample-production/nav.ts.
+    return mergeSampleProductionModule(mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead), spRead);
+  }, [navItems, customEntityPages, selectedSidebarItems, ptRead, spRead]);
 
   // Whether `pathname` falls anywhere inside a group's item tree — used only to give the
   // module trigger button (which opens the ModuleLauncher dialog, it never navigates directly)

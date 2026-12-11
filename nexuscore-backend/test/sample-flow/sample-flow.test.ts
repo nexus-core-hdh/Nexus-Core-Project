@@ -152,7 +152,7 @@ describe('Sampling Flow — Sample Types and Request Tasks from the saved templa
 
   test('several Sample Types: their tasks together (two independent roots start on the Start Date); unselected types\' tasks stay out', async () => {
     const both = await confirm(await card(A, deptA), { sampleTypeIds: [ST.proto, ST.fit] });
-    assert.deepEqual(both.tasks.map((t: any) => t.itemNo), [1, 4, 2, 3, 5], 'dependency order: the roots (1, 4) first');
+    assert.deepEqual(both.tasks.map((t: any) => t.itemNo), [1, 2, 3, 4, 5], 'Sample Types one after another (user decision 2026-12-10): proto 1 → 2 → 3, then fit 4, then the untyped 5');
     assert.equal(both.tasks.find((t: any) => t.itemNo === 4).plannedStart, '2026-12-01');
     assert.ok(!both.tasks.some((t: any) => t.itemNo === 6), 'Strike-Off was not selected');
     // A selection without Initial Sample is refused (see "validation"): item 5 (no type) follows item 3.
@@ -397,7 +397,7 @@ describe('Sampling Flow — reopening and the sidebar actions', () => {
     await assert.rejects(ctrl.previousStep(f.id, A), /no earlier step/);
     for (let i = 0; i < 5; i++) s = await ctrl.nextStep(f.id, {}, A);
     assert.equal(s.stage, 'completed');
-    await assert.rejects(ctrl.nextStep(f.id, {}, A), /already completed/);
+    await assert.rejects(ctrl.nextStep(f.id, {}, A), /already done/);
   });
 
   test('Revise saves version 2 (the old version kept as "revised"), carrying each task\'s progress', async () => {
@@ -446,5 +446,92 @@ describe('Sampling Flow — reopening and the sidebar actions', () => {
     await ctrl.cancel(f.id, A);
     assert.deepEqual(await prisma.plmTemplate.findUnique({ where: { id: tpl.main }, include: { lines: { orderBy: { sequence: 'asc' } } } }), tBefore);
     assert.deepEqual(await prisma.sampleCard.findUnique({ where: { id: c } }), cBefore);
+  });
+});
+
+describe('Sampling Flow — Next Step options, Sample Types one after another, and the process popup (user decisions 2026-12-10)', () => {
+  // Template main with all three types: proto 1 yarn(mand) → 2 dye → 3 knit; fit 4 lab; (no type) 5 pack after 3; sms 6 wash.
+  // Types in template order: proto, fit, (no type), sms.
+  const all = (c: string) => confirm(c, { sampleTypeIds: [ST.proto, ST.fit, ST.sms] });
+  const status = (x: any) => x.tasks.map((t: any) => `${t.itemNo}:${t.status}`).join(' ');
+  const id = (x: any, itemNo: number) => x.tasks.find((t: any) => t.itemNo === itemNo).id;
+  const dates = (x: any) => x.tasks.map((t: any) => `${t.itemNo}:${t.plannedStart.slice(5)}..${t.plannedEnd.slice(5)}`).join(' ');
+
+  test('the sidebar lists the tasks type by type (template order), and Next Step finishes one Sample Type before the next', async () => {
+    const f = await all(await card(A, deptA));
+    assert.deepEqual(f.tasks.map((t: any) => t.itemNo), [1, 2, 3, 4, 5, 6]);
+    let s: any;
+    for (let i = 0; i < 4; i++) s = await ctrl.nextStep(f.id, { today: '2026-12-01' }, A);
+    assert.equal(status(s), '1:completed 2:completed 3:completed 4:started 5:planned 6:planned', 'Lab Dips (fit) starts only after every proto task');
+    s = await ctrl.nextStep(f.id, {}, A);
+    assert.equal(status(s), '1:completed 2:completed 3:completed 4:completed 5:started 6:planned');
+    s = await ctrl.nextStep(f.id, {}, A);
+    s = await ctrl.nextStep(f.id, {}, A);
+    assert.deepEqual([s.stage, s.progress], ['completed', { completed: 6, total: 6 }]);
+  });
+
+  test('"continue without completing": the current step stays Started and the next one starts too; Complete waits for open steps', async () => {
+    const f = await all(await card(A, deptA));
+    await ctrl.nextStep(f.id, {}, A);
+    let s: any = await ctrl.nextStep(f.id, { mode: 'continue' }, A);
+    assert.equal(status(s), '1:started 2:started 3:planned 4:planned 5:planned 6:planned');
+    s = await ctrl.nextStep(f.id, { mode: 'continue' }, A);
+    s = await ctrl.nextStep(f.id, { mode: 'continue' }, A);
+    assert.equal(status(s), '1:started 2:started 3:started 4:started 5:planned 6:planned', 'an earlier type that has started lets the next one start under "continue"');
+    assert.equal(s.currentTaskId, id(s, 4), 'the current step is the latest started one');
+    s = await ctrl.nextStep(f.id, { mode: 'complete' }, A);
+    assert.equal(status(s), '1:started 2:started 3:started 4:completed 5:planned 6:planned', 'completes Lab Dips; Packing waits for Knitting to be done');
+    for (const n of [1, 2, 3]) s = await ctrl.completeTask(f.id, id(s, n), { today: '2026-12-09' }, A);
+    s = await ctrl.nextStep(f.id, {}, A);
+    assert.equal(status(s), '1:completed 2:completed 3:completed 4:completed 5:started 6:planned');
+    await assert.rejects(ctrl.nextStep(f.id, { mode: 'skip' as any }, A), /Unknown Next Step option/);
+  });
+
+  test('"cancel this step": a cancelled step counts as done; a mandatory one can\'t be cancelled; Previous Step brings it back', async () => {
+    const f = await all(await card(A, deptA));
+    await ctrl.nextStep(f.id, {}, A);
+    await assert.rejects(ctrl.nextStep(f.id, { mode: 'cancel' }, A), /mandatory/);
+    await ctrl.nextStep(f.id, {}, A);
+    let s: any = await ctrl.nextStep(f.id, { mode: 'cancel', today: '2026-12-08' }, A);
+    assert.equal(status(s), '1:completed 2:cancelled 3:started 4:planned 5:planned 6:planned');
+    assert.equal(s.tasks[1].actualEnd, '2026-12-08');
+    s = await ctrl.previousStep(f.id, A);
+    assert.equal(status(s), '1:completed 2:started 3:planned 4:planned 5:planned 6:planned');
+  });
+
+  test('the popup: Complete and Cancel a task; Delete a planned one (its follower follows the nearest earlier kept task; dates re-calculated)', async () => {
+    const f = await all(await card(A, deptA));
+    let s: any = await ctrl.completeTask(f.id, id(f, 4), { today: '2026-12-02' }, A);
+    assert.deepEqual([s.tasks[3].status, s.tasks[3].actualStart, s.tasks[3].actualEnd], ['completed', '2026-12-02', '2026-12-02']);
+    await assert.rejects(ctrl.completeTask(f.id, id(f, 4), {}, A), /already completed/);
+    await assert.rejects(ctrl.cancelTask(f.id, id(f, 1), {}, A), /mandatory/);
+    s = await ctrl.cancelTask(f.id, id(f, 6), {}, A);
+    assert.equal(s.tasks[5].status, 'cancelled');
+    await assert.rejects(ctrl.cancelTask(f.id, id(f, 6), {}, A), /already cancelled/);
+    await assert.rejects(ctrl.deleteTask(f.id, id(f, 1), A), /mandatory/);
+    await assert.rejects(ctrl.deleteTask(f.id, id(f, 4), A), /hasn't started/);
+    assert.equal(dates(s), '1:12-01..12-06 2:12-07..12-12 3:12-13..12-16 4:12-01..12-03 5:12-17..12-18 6:12-01..12-05');
+    s = await ctrl.deleteTask(f.id, id(f, 2), A);
+    assert.deepEqual(s.tasks.map((t: any) => t.itemNo), [1, 3, 4, 5, 6]);
+    assert.deepEqual([s.tasks[1].previousOrderNo, s.tasks[1].previousItemNo], ['1', 1], 'Knitting now follows Yarn');
+    assert.equal(dates(s), '1:12-01..12-06 3:12-07..12-10 4:12-01..12-03 5:12-11..12-12 6:12-01..12-05');
+    assert.equal(s.deliveryDate, '2026-12-13');
+    await assert.rejects(ctrl.deleteTask(f.id, id(s, 1), B), /not found/);
+  });
+
+  test('the popup: changing a task\'s date re-dates the tasks after it; too early is refused; an overtaken manual start goes automatic', async () => {
+    const f = await all(await card(A, deptA));
+    let s: any = await ctrl.setTaskStart(f.id, id(f, 1), { start: '2026-12-03' }, A);
+    assert.equal(dates(s), '1:12-03..12-08 2:12-09..12-14 3:12-15..12-18 4:12-01..12-03 5:12-19..12-20 6:12-01..12-05');
+    assert.deepEqual([s.startDate, s.deliveryDate], ['2026-12-01', '2026-12-21']);
+    await assert.rejects(ctrl.setTaskStart(f.id, id(f, 2), { start: '2026-12-05' }, A), /before Item 1 ends/);
+    await assert.rejects(ctrl.setTaskStart(f.id, id(f, 2), { start: 'soon' }, A), /valid date/);
+    s = await ctrl.setTaskStart(f.id, id(f, 2), { start: '2026-12-11' }, A);
+    assert.equal(dates(s), '1:12-03..12-08 2:12-11..12-16 3:12-17..12-20 4:12-01..12-03 5:12-21..12-22 6:12-01..12-05', 'a manual later start');
+    s = await ctrl.setTaskStart(f.id, id(f, 1), { start: '2026-12-10' }, A);
+    assert.equal(dates(s), '1:12-10..12-15 2:12-16..12-21 3:12-22..12-25 4:12-01..12-03 5:12-26..12-27 6:12-01..12-05', 'Dyeing\'s manual start was overtaken');
+    s = await ctrl.completeTask(f.id, id(s, 4), {}, A);
+    await assert.rejects(ctrl.setTaskStart(f.id, id(s, 4), { start: '2026-12-05' }, A), /completed/);
+    await assert.rejects(ctrl.setTaskStart(f.id, id(s, 1), { start: '2026-12-05' }, B), /not found/);
   });
 });

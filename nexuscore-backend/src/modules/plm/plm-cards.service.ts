@@ -1,4 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { flowsWithProduction } from './sample-production-schema';
 import { readCustomerAccounts, resolveCustomerAccountChoice, searchCustomerAccounts, writeCustomerAccount, type CardTable } from './plm-customer-account';
 import { assertBranchChangeInCompany, assertBranchRowInCompany, assertCardInCompany, branchForCreate, listBranchWhere, assertCardLinksInCompany, assertCardRefsInCompany, cardRefFields, docketTemplateScopeForBranch, DOCKET_TEMPLATE_OWN_FIRST, hideForeignCards, inCompanyBranches, ownStyleCardId, type ScopeUser } from './plm-card-scope';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -392,6 +393,11 @@ export class PlmCardsService {
 
   async deleteSampleCard(id: string) {
     await this.getSampleCard(id);
+    // Sample Production records (entries, handovers, inspections) are kept: a card whose flows have them can't be
+    // deleted (its flows would cascade into them; the database refuses that too — ON DELETE RESTRICT).
+    if ((await flowsWithProduction(this.prisma, { sampleCardId: id })).size) {
+      throw new ConflictException('This Sample Card has Sample Production records (entries, handovers or inspections), so it cannot be deleted.');
+    }
     await this.prisma.sampleCard.delete({ where: { id } });
     return { message: 'Deleted' };
   }

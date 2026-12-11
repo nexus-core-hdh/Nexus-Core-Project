@@ -272,6 +272,7 @@ export const GENERATED_WORKSPACE_MODULES: WorkspaceModule[] = [
   { path: "/plm/reports/view", Component: dynamic(() => import("@/app/[company]/(auth)/plm/reports/view/page"), { ssr: false }) },
   { path: "/plm/sample-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/sample-cards/page"), { ssr: false }) },
   { path: "/plm/sample-cards-list", Component: dynamic(() => import("@/app/[company]/(auth)/plm/sample-cards-list/page"), { ssr: false }) },
+  { path: "/plm/sample-tracking", Component: dynamic(() => import("@/app/[company]/(auth)/plm/sample-tracking/page"), { ssr: false }) },
   { path: "/plm/style-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/style-cards/page"), { ssr: false }) },
   { path: "/plm/swatch-cards", Component: dynamic(() => import("@/app/[company]/(auth)/plm/swatch-cards/page"), { ssr: false }) },
   { path: "/plm/tasks", Component: dynamic(() => import("@/app/[company]/(auth)/plm/tasks/page"), { ssr: false }) },

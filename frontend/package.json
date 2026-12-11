@@ -35,6 +35,7 @@
     "test:chart-of-accounts-browser": "node --test scripts/chart-of-accounts.browser.test.mjs",
     "test:account-card-browser": "node --test scripts/account-card.browser.test.mjs",
     "test:list-button-browser": "node --test scripts/list-button.browser.test.mjs",
+    "test:sample-production-browser": "node --test scripts/sample-production.browser.test.mjs",
     "test:plm-templates-browser": "node --test scripts/plm-templates-process.browser.test.mjs",
     "test:list-button-routes": "node --test scripts/list-button-routes.test.mjs",
     "test:po-approval-browser": "node --test scripts/po-approval.browser.test.mjs",

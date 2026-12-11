@@ -1,9 +1,10 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
 import { randomUUID } from 'crypto';
 import { assertPlmLineProcess, plmLineProcessReady } from './plm-template-line-process';
+import { readProductionColumns, resolveLegacyUnit, sampleProductionReady, SAMPLE_PRODUCTION_MISSING } from './sample-production-schema';
 import { assertAssignableResources, assertPlmResourceLink, plmResourceLinkReady, readResourceLinks, writeResourceLinks } from './plm-resource-link';
 import {
   assertBranchChangeInCompany, assertBranchRowInCompany, assertCardLinksInCompany, assertRefsInCompany, branchForCreate, inCompanyBranches,
@@ -743,7 +744,16 @@ export class PlmDefinitionsService {
   async getTemplate(id: string) {
     const r = await this.prisma.plmTemplate.findUnique({ where: { id }, include: this.templateInclude });
     if (!r) throw new NotFoundException('PlmTemplate not found');
-    return this.withLineResources(await this.withLineProcesses(r));
+    return this.withLineProduction(await this.withLineResources(await this.withLineProcesses(r)));
+  }
+  /** Each line's Sample Production Unit (MD_UnitSetItem) and inspection flag, once migration 20261210000000_sample_production is applied. */
+  private async withLineProduction<T extends { lines?: any[] }>(t: T): Promise<T> {
+    const lines = (t.lines || []) as any[];
+    const cols = await readProductionColumns(this.prisma, 'PlmTemplateLine', lines.map((l) => l.id));
+    for (const l of lines) { const c = cols.get(l.id); l.unitId = c?.unitId ?? null; l.unitCode = c?.unitCode ?? null; l.inspectionRequired = c?.inspectionRequired ?? false; }
+    // The editor shows the Unit / QC columns only when they can be saved.
+    (t as any).sampleProduction = await sampleProductionReady(this.prisma);
+    return t;
   }
   /** Each line's Resource Card (resourceId → MA_Resource), once the link column exists (plm-resource-link.ts). */
   private async withLineResources<T extends { lines?: any[] }>(t: T): Promise<T> {
@@ -853,6 +863,12 @@ export class PlmDefinitionsService {
     // …and its Resource Card.
     const links = ((t as any).lines as any[]).map((l, i) => ({ id: newIds[i], resourceId: l.resourceId ?? null })).filter((x) => x.resourceId != null);
     if (links.length) await writeResourceLinks(this.prisma, 'PlmTemplateLine', links);
+    // …and its Sample Production Unit / inspection flag.
+    if (await sampleProductionReady(this.prisma)) {
+      for (const [i, l] of ((t as any).lines as any[]).entries()) {
+        if (l.unitId != null || l.inspectionRequired) await this.prisma.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "unitId" = ${l.unitId ?? null}, "inspectionRequired" = ${!!l.inspectionRequired} WHERE "id" = ${newIds[i]}`);
+      }
+    }
     return this.getTemplate(copy.id);
   }
 
@@ -871,6 +887,24 @@ export class PlmDefinitionsService {
       await assertPlmResourceLink(this.prisma);
       const kept = new Set<number>((before.lines || []).map((l: any) => l.resourceId).filter((n: any) => n != null));
       await assertAssignableResources(this.prisma, resourceIds.filter((n): n is number => n != null), kept);
+    }
+    // Sample Production Unit / inspection flag per line (migration 20261210000000_sample_production). A line
+    // that doesn't send them keeps its saved values (matched by its id), so an older client never clears them.
+    const production = await sampleProductionReady(this.prisma);
+    if (!production && lines.some((l) => (l?.unitId != null && l.unitId !== '') || l?.inspectionRequired === true)) {
+      throw new ServiceUnavailableException(SAMPLE_PRODUCTION_MISSING);
+    }
+    const savedLine = new Map<string, any>((before.lines || []).map((l: any) => [l.id, l]));
+    const lineProd: { unitId: number | null; inspectionRequired: boolean }[] = [];
+    if (production) {
+      for (const l of lines) {
+        const saved = l?.id ? savedLine.get(String(l.id)) : undefined;
+        const unit = l && l.unitId !== undefined ? await resolveLegacyUnit(this.prisma, l.unitId) : null;
+        lineProd.push({
+          unitId: l && l.unitId !== undefined ? unit?.id ?? null : saved?.unitId ?? null,
+          inspectionRequired: l && l.inspectionRequired !== undefined ? l.inspectionRequired === true : !!saved?.inspectionRequired,
+        });
+      }
     }
     // Explicit ids, so each new line's process can be set right after createMany — one transaction:
     // the lines are never left replaced without their processes.
@@ -900,6 +934,9 @@ export class PlmDefinitionsService {
         if (l?.processId) await tx.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "processId" = ${String(l.processId)} WHERE "id" = ${ids[i]}`);
       }
       if (linkReady) await writeResourceLinks(tx, 'PlmTemplateLine', ids.map((id, i) => ({ id, resourceId: resourceIds[i] })));
+      for (const [i, p] of lineProd.entries()) {
+        if (p.unitId != null || p.inspectionRequired) await tx.$executeRaw(Prisma.sql`UPDATE "PlmTemplateLine" SET "unitId" = ${p.unitId}, "inspectionRequired" = ${p.inspectionRequired} WHERE "id" = ${ids[i]}`);
+      }
     });
     return this.getTemplate(templateId);
   }
