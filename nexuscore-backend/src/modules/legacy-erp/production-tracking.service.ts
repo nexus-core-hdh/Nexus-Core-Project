@@ -51,8 +51,8 @@ import {
 // Order item, so nothing is shared or counted twice).
 
 export const PRODUCTION_TRACKING_MAX_ORDERS = 2000;
-const CHUNK = Math.min(100, MATERIAL_REPORT_MAX_WORK_ORDERS);
-const PER_ORDER_CONCURRENCY = 4;
+export const CHUNK = Math.min(100, MATERIAL_REPORT_MAX_WORK_ORDERS);
+export const PER_ORDER_CONCURRENCY = 4;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface TrackingFilters {
@@ -89,7 +89,7 @@ export interface OrderSnapshot {
   warnings: string[];
 }
 
-const localToday = () => {
+export const localToday = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
@@ -99,7 +99,7 @@ const dayOf = (v: unknown) => (v == null ? null : String(v).slice(0, 10));
 const maxDate = (a: string | null, b: string | null) => (!a ? b : !b ? a : a > b ? a : b);
 const minDate = (a: string | null, b: string | null) => (!a ? b : !b ? a : a < b ? a : b);
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -127,14 +127,14 @@ export class ProductionTrackingService {
 
   private validate(f: TrackingFilters) {
     for (const [label, d] of [['From Order Date', f.orderDateFrom], ['To Order Date', f.orderDateTo], ['From Dispatch Date', f.deliveryDateFrom], ['To Dispatch Date', f.deliveryDateTo]] as const) {
-      if (d && (!DATE.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`)))) throw new BadRequestException(`${label} is not a valid date`);
+      if (d && !(DATE.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d)) throw new BadRequestException(`${label} is not a valid date`);
     }
     if (f.orderDateFrom && f.orderDateTo && f.orderDateFrom > f.orderDateTo) throw new BadRequestException('From Order Date must be on or before To Order Date');
     if (f.deliveryDateFrom && f.deliveryDateTo && f.deliveryDateFrom > f.deliveryDateTo) throw new BadRequestException('From Dispatch Date must be on or before To Dispatch Date');
   }
 
   /** The Work Orders matching the header filters (database-side), newest first, capped. */
-  private async selectOrders(f: TrackingFilters, ids?: number[]) {
+  async selectOrders(f: TrackingFilters, ids?: number[]) {
     this.validate(f);
     const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId;
     const like = (v: string) => `%${v.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -168,14 +168,25 @@ export class ProductionTrackingService {
     return { rows: (rows as any[]).slice(0, PRODUCTION_TRACKING_MAX_ORDERS), truncated: rows.length > PRODUCTION_TRACKING_MAX_ORDERS };
   }
 
-  /** The company's process master (shared rows + its own), in code order — the Process stage columns. */
+  /**
+   * The company's process master (shared rows + its own) — the Process stage columns — in production
+   * sequence: the Code of the PLM Process Card linked to each process (ProcessCard.legacyProcessId, the
+   * user's chosen sequence, 2026-12-09), numeric codes compared as numbers (010 after 08). Processes
+   * without a linked Process Card follow, in their own code order.
+   */
   async processMaster() {
     const cid = (await currentLegacyCompany(this.prisma)).legacyCompanyId;
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT "RecId" as id, "ProcessCode" as code, "ProcessName" as name FROM "MA_Process"
-      WHERE COALESCE("IsDeleted", 0) = 0 AND ("CompanyId" IS NULL OR "CompanyId" = ${cid})
-      ORDER BY "ProcessCode" COLLATE "C" NULLS LAST, "RecId"`).then(sanitizeRawRow);
-    return (rows as any[]).map((r) => ({ id: Number(r.id), code: text(r.code), name: text(r.name) ?? `Process ${r.id}` }));
+      SELECT p."RecId" as id, p."ProcessCode" as code, p."ProcessName" as name, pc.code as "cardCode"
+      FROM "MA_Process" p
+      LEFT JOIN LATERAL (
+        SELECT c.code FROM "ProcessCard" c WHERE c."legacyProcessId" = p."RecId" AND c."isActive" = true
+        ORDER BY CASE WHEN c.code ~ '^[0-9]+$' THEN c.code::numeric END NULLS LAST, c.code LIMIT 1
+      ) pc ON true
+      WHERE COALESCE(p."IsDeleted", 0) = 0 AND (p."CompanyId" IS NULL OR p."CompanyId" = ${cid})
+      ORDER BY (pc.code IS NULL), CASE WHEN pc.code ~ '^[0-9]+$' THEN pc.code::numeric END NULLS LAST, pc.code COLLATE "C",
+        p."ProcessCode" COLLATE "C" NULLS LAST, p."RecId"`).then(sanitizeRawRow);
+    return (rows as any[]).map((r) => ({ id: Number(r.id), code: text(r.code), name: text(r.name) ?? `Process ${r.id}`, sequenceCode: text(r.cardCode) }));
   }
 
   /** First entry date and last receipt date per Work Order × Process (Order Manufacturing Entry, the same entries Process Follow-up counts). */
@@ -350,6 +361,30 @@ export class ProductionTrackingService {
     return { snaps, truncated };
   }
 
+  /** Every matching order's snapshot (the Phase 2 reports build on exactly these). */
+  async snapshotSet(f: TrackingFilters) {
+    const today = localToday();
+    const { snaps, truncated } = await this.filtered(f, today);
+    return { today, truncated, snaps };
+  }
+
+  /** Department-wise totals: each stage's planned / completed summed per unit across the orders (Kg with Kg, Pcs with Pcs). */
+  departmentSummary(snaps: OrderSnapshot[]) {
+    return this.columns(snaps).map((c) => {
+      const items = snaps.map((s) => s.stages.find((st) => st.key === c.key)).filter((st): st is Stage => !!st && st.status !== 'no-data');
+      const [t] = totalsByUnit(items.map((st) => ({ unit: st.unit, planned: st.planned, completed: st.completed })));
+      return {
+        key: c.key, name: c.name, group: c.group, unit: c.unit, orders: items.length,
+        planned: t?.planned ?? 0, completed: t?.completed ?? 0,
+        pending: r4(items.reduce((x, st) => x + (st.remaining ?? 0), 0)),
+        percent: t && t.planned > 0 ? Math.round((t.completed / t.planned) * 10000) / 100 : null,
+        delayed: items.filter((st) => st.status === 'delayed').length,
+        attention: items.filter((st) => st.status === 'attention').length,
+        completedOrders: items.filter((st) => st.status === 'completed').length,
+      };
+    });
+  }
+
   /** Stage columns of a set of orders: every stage that appears, in production order. */
   private columns(snaps: OrderSnapshot[]) {
     const order: Stage['group'][] = ['yarn', 'fabric', 'cutting', 'process', 'outside', 'packing', 'dispatch'];
@@ -407,19 +442,7 @@ export class ProductionTrackingService {
     const in7 = new Date(Date.parse(`${today}T00:00:00Z`) + 7 * 86400000).toISOString().slice(0, 10);
     const nearDeadline = snaps.filter((s) => s.status !== 'completed' && s.deliveryDate && s.deliveryDate >= today && s.deliveryDate <= in7);
 
-    // Department-wise: each stage's planned / completed summed per unit across the orders (Kg with Kg, Pcs with Pcs).
-    const cols = this.columns(snaps);
-    const departments = cols.map((c) => {
-      const items = snaps.map((s) => s.stages.find((st) => st.key === c.key)).filter((st): st is Stage => !!st && st.status !== 'no-data');
-      const [t] = totalsByUnit(items.map((st) => ({ unit: st.unit, planned: st.planned, completed: st.completed })));
-      return {
-        key: c.key, name: c.name, group: c.group, unit: c.unit, orders: items.length,
-        planned: t?.planned ?? 0, completed: t?.completed ?? 0,
-        pending: r4(items.reduce((x, st) => x + (st.remaining ?? 0), 0)),
-        percent: t && t.planned > 0 ? Math.round((t.completed / t.planned) * 10000) / 100 : null,
-        delayed: items.filter((st) => st.status === 'delayed').length,
-      };
-    });
+    const departments = this.departmentSummary(snaps);
     const byCustomer = new Map<string, { customer: string; orders: number; quantity: number; dispatched: number }>();
     for (const s of snaps) {
       const k = s.customer.name ?? 'No customer';

@@ -1956,5 +1956,9 @@ export const productionTrackingApi = {
   dispatch: (f: Record<string, any>) => api.get(`${PT}/dispatch${trackingQuery(f)}`),
   plan: (id: number) => api.get(`${PT}/orders/${id}/plan`),
   savePlan: (id: number, rows: unknown[]) => api.put(`${PT}/orders/${id}/plan`, { rows }),
+  departments: (f: Record<string, any>) => api.get(`${PT}/departments${trackingQuery(f)}`),
+  materials: (f: Record<string, any>) => api.get(`${PT}/materials${trackingQuery(f)}`),
+  daily: (f: Record<string, any>) => api.get(`${PT}/daily${trackingQuery(f)}`),
+  delayed: (f: Record<string, any>) => api.get(`${PT}/delayed${trackingQuery(f)}`),
   exportFile: (f: Record<string, any>, format: 'xlsx' | 'pdf') => downloadGetFile(`${PT}/export${trackingQuery({ ...f, format })}`, `production-tracking.${format}`),
 };

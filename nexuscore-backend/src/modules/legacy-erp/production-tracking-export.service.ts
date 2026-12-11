@@ -49,9 +49,143 @@ const stageCell = (st: Stage | undefined) => {
   return `${fmtNum(st.completed)} / ${fmtNum(st.planned)}${u}${st.percent != null ? ` (${st.percent}%)` : ''}`;
 };
 
+// ── Phase 2 reports: one generic table export (each report says what its sheets hold) ──
+export type TrackingReport = 'departments' | 'materials' | 'daily' | 'delayed';
+type ColType = 'text' | 'num' | 'date';
+interface Sheet { name: string; columns: { label: string; type?: ColType }[]; rows: unknown[][] }
+const AVAIL_LABEL: Record<string, string> = { available: 'Available', 'on-order': 'On Order', short: 'Short' };
+export const ISSUE_LABEL: Record<string, string> = {
+  'stage-delayed': 'Stage past planned end', 'dispatch-overdue': 'Dispatch target passed', 'not-started': 'Should have started',
+  'near-deadline': 'Dispatch within 7 days', 'nothing-started': 'Nothing started', 'no-target': 'No dispatch target',
+};
+
+function reportSheets(report: TrackingReport, data: any): { title: string; sheets: Sheet[] } {
+  const n: ColType = 'num', d: ColType = 'date';
+  if (report === 'departments') {
+    const sheets: Sheet[] = [{
+      name: 'Departments',
+      columns: [{ label: 'Department' }, { label: 'Unit' }, { label: 'Orders', type: n }, { label: 'Planned', type: n }, { label: 'Completed', type: n }, { label: 'Pending', type: n }, { label: '%', type: n }, { label: 'Completed Orders', type: n }, { label: 'Delayed', type: n }, { label: 'Should Have Started', type: n }],
+      rows: data.departments.map((x: any) => [x.name, x.unit, x.orders, x.planned, x.completed, x.pending, x.percent, x.completedOrders, x.delayed, x.attention]),
+    }];
+    if (data.selected) {
+      sheets.push({
+        name: 'Orders',
+        columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Style' }, { label: 'Dispatch Target', type: d }, { label: `Planned (${data.selected.unit ?? ''})`, type: n }, { label: 'Completed', type: n }, { label: 'Remaining', type: n }, { label: '%', type: n }, { label: 'Status' }, { label: 'Planned End', type: d }, { label: 'Delay Days', type: n }],
+        rows: data.selected.orders.map((o: any) => [o.workOrderNo, o.customer, o.style, o.deliveryDate, o.stage.planned, o.stage.completed, o.stage.remaining, o.stage.percent, STATUS_LABEL[o.stage.status], o.stage.planEnd, o.stage.delayDays]),
+      });
+      if (data.selected.workers.length) sheets.push({
+        name: data.selected.workersKind === 'factory' ? 'Factories' : 'Subcontractors',
+        columns: [{ label: data.selected.workersKind === 'factory' ? 'Factory' : 'Subcontractor' }, { label: 'Orders', type: n }, { label: 'Sent', type: n }, { label: 'Received', type: n }, { label: data.selected.workersKind === 'factory' ? 'Repair Sent' : 'Returned', type: n }, { label: 'Completed', type: n }],
+        rows: data.selected.workers.map((w: any) => [w.name, w.orders, w.sent, w.received, w.returned, w.completed]),
+      });
+    }
+    return { title: `Department-wise Production${data.selected ? ` — ${data.selected.name}` : ''}`, sheets };
+  }
+  if (report === 'materials') {
+    return {
+      title: 'Material Planning & Availability',
+      sheets: [
+        { name: 'By Order', columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Dispatch Target', type: d }, { label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Colours' }, { label: 'Unit' }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Not Ordered', type: n }, { label: 'Availability' }],
+          rows: data.lines.map((l: any) => [l.workOrderNo, l.customer, l.deliveryDate, l.material === 'yarn' ? 'Yarn' : 'Fabric', l.code, l.name, l.colors, l.unit, l.required, l.ordered, l.received, l.toReceive, l.notOrdered, AVAIL_LABEL[l.availability]]) },
+        { name: 'By Material', columns: [{ label: 'Material' }, { label: 'Code' }, { label: 'Name' }, { label: 'Unit' }, { label: 'Orders', type: n }, { label: 'Required', type: n }, { label: 'Ordered', type: n }, { label: 'Received', type: n }, { label: 'To Receive', type: n }, { label: 'Not Ordered', type: n }, { label: 'Orders Short', type: n }],
+          rows: data.items.map((t: any) => [t.material === 'yarn' ? 'Yarn' : 'Fabric', t.code, t.name, t.unit, t.orders, t.required, t.ordered, t.received, t.toReceive, t.notOrdered, t.short]) },
+      ],
+    };
+  }
+  if (report === 'daily') {
+    const procs = data.processes as any[];
+    return {
+      title: `Daily Production Plan vs Actual (${fmtDate(data.from)} – ${fmtDate(data.to)})`,
+      sheets: [
+        { name: 'Daily', columns: [{ label: 'Date', type: d }, ...procs.flatMap((p) => [{ label: `${p.name} Completed (Pcs)`, type: n }, { label: `${p.name} Due`, type: n }])],
+          rows: data.days.map((day: string, i: number) => [day, ...procs.flatMap((p) => [p.series[i].completed, p.series[i].due])]) },
+        { name: 'Totals', columns: [{ label: 'Process' }, { label: 'Sent', type: n }, { label: 'Received', type: n }, { label: 'Repair Sent', type: n }, { label: 'Completed', type: n }, { label: 'Due', type: n }, { label: 'Completed to Date', type: n }, { label: 'Due to Date', type: n }, { label: 'Ahead (+) / Behind (−)', type: n }],
+          rows: procs.map((p) => [p.name, p.totals.sent, p.totals.received, p.totals.repairSent, p.totals.completed, p.totals.due, p.closing.cumCompleted, p.closing.cumDue, p.closing.gap]) },
+        { name: 'Plans', columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Process' }, { label: 'Planned Start', type: d }, { label: 'Planned End', type: d }, { label: 'Planned (Pcs)', type: n }, { label: 'Completed', type: n }, { label: 'Remaining', type: n }, { label: '%', type: n }, { label: 'Status' }, { label: 'Delay Days', type: n }],
+          rows: data.plans.map((p: any) => [p.workOrderNo, p.customer, p.process, p.planStart, p.planEnd, p.planned, p.completed, p.remaining, p.percent, STATUS_LABEL[p.status], p.delayDays]) },
+      ],
+    };
+  }
+  return {
+    title: 'Delayed & Pending Orders',
+    sheets: [{
+      name: 'Orders',
+      columns: [{ label: 'Order No' }, { label: 'Customer' }, { label: 'Style' }, { label: 'Order Qty (Pcs)', type: n }, { label: 'Dispatched (Pcs)', type: n }, { label: 'Dispatch Target', type: d }, { label: 'Days to Target', type: n }, { label: 'Status' }, { label: 'Completion %', type: n }, { label: 'Current Stage' }, { label: 'Max Delay Days', type: n }, { label: 'Issues' }],
+      rows: data.rows.map((r: any) => [r.workOrderNo, r.customer, r.style, r.orderQty, r.dispatched, r.deliveryDate, r.daysToDelivery, STATUS_LABEL[r.status], r.completion, r.currentStage,
+        r.maxDelayDays, r.issues.map((i: any) => `${ISSUE_LABEL[i.kind]}${i.stage ? `: ${i.stage}` : ''}${i.delayDays ? ` (${i.delayDays} d)` : ''}`).join('; ')]),
+    }],
+  };
+}
+
 @Injectable()
 export class ProductionTrackingExportService {
   constructor(private readonly prisma: PrismaService, private readonly tracking: ProductionTrackingService) {}
+
+  /** Excel / PDF of a Phase 2 report — `data` is exactly what its screen endpoint returned for the same filters. */
+  async exportReport(report: TrackingReport, data: any, f: TrackingFilters, format: 'xlsx' | 'pdf') {
+    const { title, sheets } = reportSheets(report, data);
+    const company = await this.companyName();
+    const filters = describeFilters(f);
+    const meta = `Generated ${fmtDate(data.today)}${data.truncated ? ' — first 2,000 orders only; narrow the filters' : ''}`;
+    const fileName = `production-tracking-${report}-${data.today}.${format}`;
+    if (format === 'xlsx') {
+      const wb = new ExcelJS.Workbook();
+      wb.creator = 'NexusCore';
+      for (const sh of sheets) {
+        const ws = wb.addWorksheet(sh.name.slice(0, 31), { views: [{ state: 'frozen', ySplit: 6 }] });
+        ws.addRow([company]).font = { bold: true, size: 13 };
+        ws.addRow([title]).font = { bold: true, size: 12 };
+        ws.addRow([`Filters: ${filters.join('; ')}`]).font = { size: 9, color: { argb: 'FF6B7280' } };
+        ws.addRow([meta]).font = { size: 9, color: { argb: 'FF6B7280' } };
+        ws.addRow([]);
+        const hr = ws.addRow(sh.columns.map((c) => c.label));
+        hr.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        hr.eachCell((c) => { c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } }; c.alignment = { vertical: 'middle', wrapText: true }; });
+        for (const r of sh.rows) ws.addRow(r.map((v, i) => (sh.columns[i]?.type === 'date' && typeof v === 'string' && v ? new Date(`${v.slice(0, 10)}T00:00:00Z`) : v ?? null)));
+        sh.columns.forEach((c, i) => {
+          const col = ws.getColumn(i + 1);
+          col.width = c.type === 'num' ? 13 : c.type === 'date' ? 13 : Math.min(40, Math.max(12, c.label.length + 4));
+          if (c.type === 'num') col.numFmt = '#,##0.##';
+          if (c.type === 'date') col.numFmt = 'dd mmm yyyy';
+        });
+      }
+      return { buffer: Buffer.from(await wb.xlsx.writeBuffer()), contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', fileName };
+    }
+    const widest = Math.max(...sheets.map((s) => s.columns.length));
+    const content: Content[] = [{ columns: [
+      { stack: [{ text: company, fontSize: 13, bold: true }, { text: `Production Tracking — ${title}`, fontSize: 11, bold: true, color: '#1E3A8A', margin: [0, 2, 0, 0] }] },
+      { stack: [{ text: meta, alignment: 'right', color: '#6B7280' }, { text: filters.join('; '), alignment: 'right', color: '#6B7280' }] },
+    ] }];
+    for (const sh of sheets) {
+      content.push({ text: sh.name, bold: true, fontSize: 9, margin: [0, 10, 0, 4] });
+      if (!sh.rows.length) { content.push({ text: 'Nothing to show for these filters.', color: '#6B7280' }); continue; }
+      const body: any[][] = [sh.columns.map((c) => ({ text: c.label, bold: true, color: '#FFFFFF', fillColor: '#1E3A8A' }))];
+      for (const r of sh.rows) body.push(r.map((v, i) => {
+        const t = sh.columns[i]?.type;
+        return t === 'num' ? { text: fmtNum(v as number), alignment: 'right' } : t === 'date' ? fmtDate(v as string) : String(v ?? '');
+      }));
+      content.push({ table: { headerRows: 1, widths: sh.columns.map(() => '*'), body }, layout: 'lightHorizontalLines', fontSize: sh.columns.length > 12 ? 5.5 : 6.5 } as Content);
+    }
+    const doc: TDocumentDefinitions = {
+      pageSize: widest > 14 ? 'A3' : 'A4', pageOrientation: 'landscape', pageMargins: [24, 24, 24, 32],
+      defaultStyle: { font: 'Helvetica', fontSize: 7 },
+      info: { title: `Production Tracking — ${title}`, creator: 'NexusCore' },
+      content,
+      footer: (current, total) => ({ columns: [
+        { text: `Production Tracking · ${title}`, fontSize: 7, color: '#9CA3AF' },
+        { text: `Page ${current} of ${total}`, alignment: 'right', fontSize: 7, color: '#9CA3AF' },
+      ], margin: [24, 10, 24, 0] }),
+    };
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const pdf = printer.createPdfKitDocument(doc);
+      const chunks: Buffer[] = [];
+      pdf.on('data', (c: Buffer) => chunks.push(c));
+      pdf.on('end', () => resolve(Buffer.concat(chunks)));
+      pdf.on('error', reject);
+      pdf.end();
+    });
+    return { buffer, contentType: 'application/pdf', fileName };
+  }
 
   private async companyName() {
     const ctx = await currentLegacyCompany(this.prisma);

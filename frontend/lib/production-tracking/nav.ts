@@ -7,8 +7,7 @@ import { productionTrackingApi } from "@/lib/nexuscore-api";
 // PRODUCTION TRACKING — its own top-level sidebar module (not a Reports submenu). Merged into the
 // sidebar's groups like the Finance module (mergeFinanceErpModule): there are no backend menu-items
 // rows for it. Shown only to users holding production-tracking:read (useProductionTrackingAccess).
-// Phase 1 pages are live; the Phase 2 reports are listed as "coming soon" (isComing keeps them out
-// of the launcher and search instead of opening an empty page).
+// All eight pages are live (Phase 2 reports added 2026-12-09).
 export const PRODUCTION_TRACKING_BASE = "/production-tracking";
 
 export const PRODUCTION_TRACKING_NAV_GROUP: NavGroup = {
@@ -17,10 +16,10 @@ export const PRODUCTION_TRACKING_NAV_GROUP: NavGroup = {
     { title: "Production Overview", href: `${PRODUCTION_TRACKING_BASE}`, icon: LayoutDashboard },
     { title: "Multi-Order Progress", href: `${PRODUCTION_TRACKING_BASE}/orders`, icon: ListChecks },
     { title: "Order Lifecycle Details", href: `${PRODUCTION_TRACKING_BASE}/lifecycle`, icon: Route },
-    { title: "Department-wise Production", href: `${PRODUCTION_TRACKING_BASE}/departments`, icon: Factory, isComing: true },
-    { title: "Material Planning & Availability", href: `${PRODUCTION_TRACKING_BASE}/materials`, icon: PackageSearch, isComing: true },
-    { title: "Daily Production Plan vs Actual", href: `${PRODUCTION_TRACKING_BASE}/daily`, icon: CalendarRange, isComing: true },
-    { title: "Delayed & Pending Orders", href: `${PRODUCTION_TRACKING_BASE}/delayed`, icon: AlertTriangle, isComing: true },
+    { title: "Department-wise Production", href: `${PRODUCTION_TRACKING_BASE}/departments`, icon: Factory },
+    { title: "Material Planning & Availability", href: `${PRODUCTION_TRACKING_BASE}/materials`, icon: PackageSearch },
+    { title: "Daily Production Plan vs Actual", href: `${PRODUCTION_TRACKING_BASE}/daily`, icon: CalendarRange },
+    { title: "Delayed & Pending Orders", href: `${PRODUCTION_TRACKING_BASE}/delayed`, icon: AlertTriangle },
     { title: "Dispatch Tracking", href: `${PRODUCTION_TRACKING_BASE}/dispatch`, icon: Truck },
   ],
 };

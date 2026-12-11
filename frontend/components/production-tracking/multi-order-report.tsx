@@ -55,7 +55,7 @@ export function MultiOrderReport() {
       <FilterBar filters={filters} stageOptions={data?.columns ?? []} onPrint={print} loading={loading} onRefresh={reload} />
       {data?.truncated && <div className="rounded border border-amber-300/60 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200" role="note">More than 2,000 orders match — only the newest 2,000 are included. Narrow the filters.</div>}
 
-      <div className="flex h-[calc(100vh-120px)] min-h-[560px] shrink-0 flex-col overflow-hidden rounded-xl border bg-card shadow-sm" data-pt-grid>
+      <div className="flex h-full min-h-[320px] shrink-0 flex-col overflow-hidden rounded-xl border bg-card shadow-sm" data-pt-grid>
         <div className="pt-no-print flex flex-wrap items-center gap-2 border-b px-3 py-2">
           <span className="text-sm font-semibold">Orders Details — Production Breakdown</span>
           {data && <span className="text-xs text-muted-foreground" data-pt-count>{data.total} order{data.total === 1 ? "" : "s"}</span>}

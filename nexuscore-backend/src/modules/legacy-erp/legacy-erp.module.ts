@@ -91,6 +91,7 @@ import { ProductionTrackingController } from './production-tracking.controller';
 import { ProductionTrackingService } from './production-tracking.service';
 import { ProductionTrackingExportService } from './production-tracking-export.service';
 import { ProductionPlanService } from './production-plan.service';
+import { ProductionTrackingReportsService } from './production-tracking-reports.service';
 import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
 import { PackingListReportService } from './packing-list-report.service';
@@ -240,6 +241,7 @@ import { AuditModule } from '../audit/audit.module';
     ProductionTrackingService,
     ProductionTrackingExportService,
     ProductionPlanService,
+    ProductionTrackingReportsService,
     WorkOrderHistoryService,
     InventoryReceiptGatePassService,
     PackingListReportService,

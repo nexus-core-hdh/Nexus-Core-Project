@@ -14,6 +14,10 @@ import { compileAppCss } from "./grid-scroll-probe.mjs";
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ORDERS = "/production-tracking/orders";
 const OVERVIEW = "/production-tracking";
+const DEPTS = "/production-tracking/departments";
+const MATERIALS = "/production-tracking/materials";
+const DAILY = "/production-tracking/daily";
+const DELAYED = "/production-tracking/delayed";
 
 const API_STUB = String.raw`
 const db = () => window.__db;
@@ -33,6 +37,10 @@ exports.productionTrackingApi = {
   stage: (id, key) => { call("stage", [id, key]); return out({ kind: "process", rows: (db().tx[key] || []) }); },
   overview: (q) => { call("overview", [q]); return db().denied ? denied() : out(db().overview); },
   processes: () => out([]), plan: () => out([]), dispatch: () => out({ rows: [] }),
+  departments: (q) => { call("departments", [q]); const d = db().depts; const key = q.department && d.selected[q.department] ? q.department : d.defaultKey; return out({ today: "2026-12-09", truncated: false, departments: d.departments, selected: d.selected[key] }); },
+  materials: (q) => { call("materials", [q]); return out(db().materials); },
+  daily: (q) => { call("daily", [q]); return out(db().daily); },
+  delayed: (q) => { call("delayed", [q]); const d = db().delayed; return out({ ...d, rows: q.issue ? d.rows.filter((r) => r.issues.some((i) => i.kind === q.issue)) : d.rows }); },
   exportFile: (q, format) => { call("export", [q, format]); return out(null); },
   savePlan: (...a) => { call("savePlan", a); return out({}); },
 };
@@ -65,6 +73,10 @@ const STUBS = {
     exports.GENERATED_WORKSPACE_MODULES = [
       { path: "${ORDERS}", Component: require("@/app/[company]/(auth)/production-tracking/orders/page").default },
       { path: "${OVERVIEW}", Component: require("@/app/[company]/(auth)/production-tracking/page").default },
+      { path: "${DEPTS}", Component: require("@/app/[company]/(auth)/production-tracking/departments/page").default },
+      { path: "${MATERIALS}", Component: require("@/app/[company]/(auth)/production-tracking/materials/page").default },
+      { path: "${DAILY}", Component: require("@/app/[company]/(auth)/production-tracking/daily/page").default },
+      { path: "${DELAYED}", Component: require("@/app/[company]/(auth)/production-tracking/delayed/page").default },
     ];
     exports.GENERATED_RECORD_ROUTES = [];`,
   "next/link": `const React = require("react"); module.exports = React.forwardRef(({ href, children, prefetch, ...p }, ref) => React.createElement("a", { ...p, ref, href: typeof href === "string" ? href : "#" }, children)); module.exports.default = module.exports;`,
@@ -73,6 +85,8 @@ const STUBS = {
     exports.ResponsiveContainer = ({ children }) => h("div", { className: "recharts-responsive-container" }, children);
     exports.BarChart = ({ data, children }) => h("svg", { className: "recharts-surface", "data-points": JSON.stringify(data || []) }, children);
     exports.Bar = ({ dataKey, name }) => h("g", { "data-bar": dataKey, "data-name": name });
+    exports.LineChart = ({ data, children }) => h("svg", { className: "recharts-surface", "data-points": JSON.stringify(data || []) }, children);
+    exports.Line = ({ dataKey, name }) => h("g", { "data-line": dataKey, "data-name": name });
     exports.Cell = () => null; exports.CartesianGrid = () => null; exports.Legend = () => null; exports.Tooltip = () => null; exports.XAxis = () => null; exports.YAxis = () => null; exports.__pass = pass;`,
   "@/lib/nexuscore-api": API_STUB,
   "@/lib/api": `exports.customerApi = { getCustomers: async () => [] };
@@ -117,6 +131,53 @@ const OVERVIEW_DATA = {
 };
 const TX = { "process:12": [{ id: "t1", date: "2026-12-01", movement: "Sent", factory: "Line 1", color: "Navy", quality: "A", documentNo: "OM-1", quantity: 450 }] };
 
+// ── Phase 2 fixtures (shaped like GET departments / materials / daily / delayed) ──
+const dept = (key, name, group, unit, orders, planned, completed, percent, extra = {}) => ({ key, name, group, unit, orders, planned, completed, pending: Math.max(0, planned - completed), percent, delayed: 0, attention: 0, completedOrders: 0, ...extra });
+const DEPT_LIST = [
+  dept("yarn:KG", "Yarn (KG)", "yarn", "KG", 2, 250.5, 125.25, 50),
+  dept("process:1", "Sewing", "process", "Pcs", 3, 1900, 780, 41.05, { delayed: 1, completedOrders: 1 }),
+  dept("dispatch", "Dispatch", "dispatch", "Pcs", 0, 0, 0, null),
+];
+const deptOrder = (id, planned, completed, status, extra = {}) => ({ id, workOrderNo: `W/O-${String(id - 100).padStart(4, "0")}`, customer: "Customer", style: "ST", deliveryDate: "2026-12-20",
+  stage: { planned, completed, remaining: planned - completed, percent: Math.round((completed / planned) * 1000) / 10, status, delayDays: null, planStart: null, planEnd: null, extra: null, ...extra } });
+const DEPTS_DATA = {
+  defaultKey: "yarn:KG", departments: DEPT_LIST,
+  selected: {
+    "yarn:KG": { ...DEPT_LIST[0], workersKind: null, workers: [], orders: [deptOrder(101, 125.25, 62.5, "in-progress"), deptOrder(102, 125.25, 62.75, "in-progress")] },
+    "process:1": { ...DEPT_LIST[1], workersKind: "factory", orders: [deptOrder(101, 1000, 480, "delayed", { delayDays: 3, planEnd: "2026-12-06" }), deptOrder(103, 200, 200, "completed"), deptOrder(104, 700, 100, "in-progress")],
+      workers: [{ name: "Line A", orders: 3, sent: 1200, received: 700, returned: 20, completed: 680 }, { name: "Line B", orders: 1, sent: 200, received: 100, returned: 0, completed: 100 }] },
+  },
+};
+const mline = (workOrderNo, material, code, unit, required, ordered, received, availability) => ({ workOrderId: 101, workOrderNo, customer: "Customer", style: "ST", deliveryDate: "2026-12-20", material, code, name: code + " name", unit, colors: "NAVY", source: "saved",
+  required, ordered, received, toReceive: Math.max(0, required - received), notOrdered: Math.max(0, required - ordered), onOrder: Math.max(0, ordered - received), availability });
+const MATERIALS_DATA = {
+  today: "2026-12-09", truncated: false, warnings: [],
+  summary: { orders: 2, lines: 3, available: 1, onOrder: 1, short: 1,
+    yarn: [{ unit: "BAG", required: 10, received: 4, ordered: 4, notOrdered: 6 }, { unit: "KG", required: 105, received: 46, ordered: 105, notOrdered: 0 }], fabric: [] },
+  items: [{ material: "yarn", code: "YB", name: "YB name", unit: "BAG", orders: 1, required: 10, ordered: 4, received: 4, toReceive: 6, notOrdered: 6, short: 1 }],
+  lines: [mline("W/O-0001", "yarn", "YB", "BAG", 10, 4, 4, "short"), mline("W/O-0001", "yarn", "YA", "KG", 100, 100, 40, "on-order"), mline("W/O-0002", "yarn", "YC", "KG", 5, 5, 6, "available")],
+};
+const pt = (date, completed, due, cumCompleted, cumDue) => ({ date, sent: 0, received: completed, repairSent: 0, completed, due, cumCompleted, cumDue });
+const DAILY_DATA = {
+  today: "2026-12-09", truncated: false, from: "2026-12-07", to: "2026-12-09", days: ["2026-12-07", "2026-12-08", "2026-12-09"], orders: 5,
+  processes: [
+    { id: 3, code: "01", name: "Knitting", unit: "Pcs", hasEntries: false, opening: { completed: 0, due: 0 }, totals: { sent: 0, received: 0, repairSent: 0, completed: 0, due: 0 }, closing: { cumCompleted: 0, cumDue: 0, gap: 0 },
+      series: [pt("2026-12-07", 0, 0, 0, 0), pt("2026-12-08", 0, 0, 0, 0), pt("2026-12-09", 0, 0, 0, 0)] },
+    { id: 1, code: "12", name: "Sewing", unit: "Pcs", hasEntries: true, opening: { completed: 300, due: 0 }, totals: { sent: 400, received: 500, repairSent: 20, completed: 480, due: 1000 }, closing: { cumCompleted: 780, cumDue: 1000, gap: -220 },
+      series: [pt("2026-12-07", 400, 0, 700, 0), pt("2026-12-08", -20, 1000, 680, 1000), pt("2026-12-09", 100, 0, 780, 1000)] },
+    { id: 2, code: "07", name: "Finishing", unit: "Pcs", hasEntries: true, opening: { completed: 0, due: 0 }, totals: { sent: 200, received: 200, repairSent: 0, completed: 200, due: 0 }, closing: { cumCompleted: 200, cumDue: 0, gap: 200 },
+      series: [pt("2026-12-07", 0, 0, 0, 0), pt("2026-12-08", 200, 0, 200, 0), pt("2026-12-09", 0, 0, 200, 0)] },
+  ],
+  plans: [{ workOrderId: 101, workOrderNo: "W/O-0001", customer: "Customer", processId: 1, process: "Sewing", planStart: "2026-11-24", planEnd: "2026-12-08", planned: 1000, plannedFromOrder: false, completed: 480, remaining: 520, percent: 48, status: "delayed", delayDays: 1 }],
+};
+const issue = (kind, stage = null, delayDays = null) => ({ kind, stage, stageKey: null, delayDays, planStart: null, planEnd: null, remaining: null, unit: null, percent: null });
+const drow = (id, daysToDelivery, issues, extra = {}) => ({ id, workOrderNo: `W/O-${String(id - 100).padStart(4, "0")}`, customer: "Customer", style: "ST", orderDate: "2026-11-01", deliveryDate: "2026-12-20", orderQty: 1000, status: "delayed", completion: 26.7, dispatched: 0, daysToDelivery, currentStage: "Sewing", maxDelayDays: issues.reduce((m, i) => Math.max(m, i.delayDays ?? 0), 0) || null, issues, ...extra });
+const DELAYED_DATA = {
+  today: "2026-12-09", truncated: false, total: 3,
+  counts: { "stage-delayed": 1, "dispatch-overdue": 1, "not-started": 0, "near-deadline": 1, "nothing-started": 1, "no-target": 0 },
+  rows: [drow(104, -4, [issue("dispatch-overdue", "Dispatch", 4)]), drow(101, 11, [issue("stage-delayed", "Sewing", 3)]), drow(105, 3, [issue("near-deadline", "Dispatch"), issue("nothing-started")], { status: "pending", completion: 0, currentStage: null })],
+};
+
 const browser = findBrowser();
 let js; let css; let page;
 
@@ -132,7 +193,7 @@ describe("Production Tracking pages, real pages in real workspace tabs with the 
 
   const boot = async (href, db = {}) => {
     js ??= bundle(path.join(FRONTEND, "scripts", "fixtures", "plm-templates-workspace.harness.tsx"), { stubs: STUBS });
-    const data = { rows, columns: COLUMNS, overview: OVERVIEW_DATA, tx: TX, ...db };
+    const data = { rows, columns: COLUMNS, overview: OVERVIEW_DATA, tx: TX, depts: DEPTS_DATA, materials: MATERIALS_DATA, daily: DAILY_DATA, delayed: DELAYED_DATA, ...db };
     page = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="ws-root"></div><script>window.__db = ${JSON.stringify(data)};</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1600, height: 900 });
     await page.waitFor(`!!window.__ws && window.__ws.hydrated()`, { timeout: 30000, label: "workspace hydrated" });
     await page.evaluate(`window.__ws.open("${href}")`);
@@ -155,6 +216,24 @@ describe("Production Tracking pages, real pages in real workspace tabs with the 
     assert.equal(await page.evaluate(`document.querySelector('[data-order-row="101"] [data-status="delayed"]:not([data-stage])').textContent.trim()`), "Delayed");
     const q = await lastOrdersQuery();
     assert.deepEqual([q.page, q.pageSize, q.sort, q.dir], [1, 25, "orderDate", "desc"]);
+  });
+
+  it("1b. the grid fits the page's visible height, so its header stays on screen while the table scrolls (also when the app chrome leaves it little room)", async () => {
+    for (const room of [null, 450]) {
+      if (page) { await page.close(); page = null; }
+      await boot(ORDERS);
+      await ordersReady();
+      // the real app has a top bar and tab strip above the page; squeeze the page's own box to stand in for them
+      if (room) await page.evaluate(`(() => { const pg = document.querySelector('[data-pt-page="orders"]'); pg.parentElement.style.height = "${room}px"; pg.parentElement.style.flex = "none"; })()`);
+      const probe = `(() => { const sc = document.querySelector('[data-pt-table-scroll]'); const pg = document.querySelector('[data-pt-page="orders"]'); const grid = document.querySelector('[data-pt-grid]'); const th = document.querySelector('[data-pt-orders-table] th[data-col]'); const pr = pg.getBoundingClientRect(), gr = grid.getBoundingClientRect();
+        return { thTop: Math.round(th.getBoundingClientRect().top), scTop: Math.round(sc.getBoundingClientRect().top), gridTop: Math.round(gr.top), gridBottom: Math.round(gr.bottom), pgTop: Math.round(pr.top), pgBottom: Math.round(pr.bottom), tableScroll: sc.scrollHeight - sc.clientHeight }; })()`;
+      await page.evaluate(`document.querySelector('[data-pt-page="orders"]').scrollTop = 100000`);
+      await page.evaluate(`document.querySelector('[data-pt-table-scroll]').scrollTop = 100000`);
+      const m = await page.evaluate(probe);
+      assert.ok(m.tableScroll > 0, `the table itself scrolls (${JSON.stringify(m)})`);
+      assert.equal(m.thTop, m.scTop, `header pinned at the top of the table (${JSON.stringify(m)})`);
+      assert.ok(m.gridTop >= m.pgTop && m.gridBottom <= m.pgBottom, `the whole grid is inside the visible page (page height ${room ?? "full"}) (${JSON.stringify(m)})`);
+    }
   });
 
   it("2. paging, sorting and filters are sent to the server; Reset clears them", async () => {
@@ -237,5 +316,104 @@ describe("Production Tracking pages, real pages in real workspace tabs with the 
     await boot(ORDERS, { denied: true });
     await page.waitFor(`!!document.querySelector('[data-pt-no-access]')`, { timeout: 20000, label: "no access" });
     assert.ok(!(await page.evaluate(`!!document.querySelector('[data-order-row]')`)));
+  });
+
+  const lastCall = async (name) => (await calls(name)).at(-1)?.[0];
+  const text = (sel) => page.evaluate(`(document.querySelector(${JSON.stringify(sel)})?.innerText ?? "").replace(/\\s+/g, " ").trim()`);
+
+  it("8. Department-wise: a card per stage in its own unit; choosing one asks the server for its orders and factories; export sends it", async () => {
+    await boot(DEPTS);
+    await page.waitFor(`!!document.querySelector('[data-department="yarn:KG"]')`, { timeout: 20000, label: "departments" });
+    assert.match(await text('[data-department="yarn:KG"]'), /Yarn \(KG\).*50%.*125\.25 \/ 250\.5 KG/);
+    assert.match(await text('[data-department="process:1"]'), /Sewing.*41%.*780 \/ 1,900 Pcs.*1 done.*1 delayed/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-department="dispatch"]').disabled`), true, "no orders: nothing to open");
+    assert.equal(await page.evaluate(`document.querySelector('[data-department="yarn:KG"]').getAttribute('aria-pressed')`), "true", "first department with orders shown");
+    assert.ok(!(await page.evaluate(`!!document.querySelector('[data-pt-workers]')`)), "yarn has no factories panel");
+    await page.click(`document.querySelector('[data-department="process:1"]')`);
+    await page.waitFor(`!!document.querySelector('[data-pt-department-detail="process:1"] [data-worker="Line A"]')`, { label: "sewing detail" });
+    assert.equal((await lastCall("departments")).department, "process:1");
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-department-order]')].map((r) => r.dataset.departmentOrder)`), ["101", "103", "104"]);
+    assert.match(await text('[data-department-order="101"]'), /W\/O-0001.*1,000.*480.*520.*48%.*Delayed.*3 d late/);
+    assert.match(await text('[data-worker="Line A"]'), /Line A 3 1,200 700 20 680/);
+    await page.click(`document.querySelector('[data-pt-export="xlsx"]')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "export")`, { label: "export" });
+    const [q, format] = (await calls("export"))[0];
+    assert.deepEqual([q.report, q.department, format], ["departments", "process:1", "xlsx"]);
+  });
+
+  it("9. Materials: availability tiles filter the lines; units listed separately; Yarn only asks the server; By Material view", async () => {
+    await boot(MATERIALS);
+    await page.waitFor(`!!document.querySelector('[data-pt-material-lines]')`, { timeout: 20000, label: "materials" });
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-material-line]').length`), 3);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-material-line] [data-availability]')].map((b) => b.dataset.availability)`), ["short", "on-order", "available"]);
+    assert.match(await text('[data-kpi="yarn-totals"]'), /4 \/ 10 BAG ?· 6 not ordered.*46 \/ 105 KG/);
+    assert.match(await text('[data-kpi="fabric-totals"]'), /No requirement/);
+    await page.click(`document.querySelector('[data-kpi="short"]')`);
+    await page.waitFor(`document.querySelectorAll('[data-material-line]').length === 1`, { label: "short only" });
+    assert.match(await text('[data-material-line]'), /W\/O-0001.*YB — YB name.*BAG 10 4 4 6 6 Short/);
+    await page.click(`document.querySelector('[data-material="yarn"]')`);
+    await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "materials").at(-1)[1][0].material === "yarn"`, { label: "yarn requested" });
+    await page.click(`document.querySelector('[data-view="items"]')`);
+    await page.waitFor(`!!document.querySelector('[data-material-item="YB"]')`, { label: "by material" });
+    assert.match(await text('[data-material-item="YB"]'), /Yarn YB — YB name BAG 1 10 4 4 6 6 1/);
+  });
+
+  it("10. Daily Plan vs Actual: range sent to the server; chart of the chosen process; cumulative due vs completed; plans listed", async () => {
+    await boot(DAILY);
+    await page.waitFor(`!!document.querySelector('[data-pt-daily-totals]')`, { timeout: 20000, label: "daily" });
+    const q = await lastCall("daily");
+    assert.match(q.from, /^\d{4}-\d{2}-\d{2}$/); assert.match(q.to, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-pt-daily-process]').dataset.ptDailyProcess`), "1", "first process with activity");
+    const pts = await page.evaluate(`JSON.parse(document.querySelector('[data-chart="daily-completed"] svg').dataset.points).map((p) => p.completed)`);
+    assert.deepEqual(pts, [400, -20, 100]);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-chart="cumulative"] [data-line]')].map((l) => l.dataset.name)`), ["Due (plan)", "Completed"]);
+    assert.match(await text('[data-daily-gap]'), /220 behind plan/);
+    assert.match(await text('[data-daily-row="1"]'), /Sewing 300 400 500 20 480 1,000 780 1,000 -220/);
+    assert.match(await text('[data-daily-row="3"]'), /^Knitting ?\(no entries\)/, "a process without entries is still listed, flagged");
+    assert.match(await text('[data-daily-day="2026-12-08"]'), /-20 ?\(1,000 due\) 200/);
+    assert.match(await text('[data-pt-daily-plans]'), /W\/O-0001 Customer Sewing 24 Nov 2026 08 Dec 2026 1,000 480 520 48% Delayed ?1 d late/);
+    await page.click(`document.querySelector('[data-daily-row="2"]')`);
+    await page.waitFor(`document.querySelector('[data-pt-daily-process]').dataset.ptDailyProcess === "2"`, { label: "finishing chart" });
+    assert.match(await text('[data-daily-gap]'), /no plan due/);
+    await typeInto(`document.querySelector('[data-daily="from"]')`, "2026-12-01");
+    await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "daily").at(-1)[1][0].from === "2026-12-01"`, { label: "from sent" });
+    await page.click(`document.querySelector('[data-pt-export="pdf"]')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "export")`, { label: "export" });
+    const [eq, format] = (await calls("export"))[0];
+    assert.deepEqual([eq.report, eq.from, format], ["daily", "2026-12-01", "pdf"]);
+  });
+
+  it("11. Delayed & Pending: issue tiles count and filter on the server; late days shown; Details opens the order's lifecycle", async () => {
+    await boot(DELAYED);
+    await page.waitFor(`!!document.querySelector('[data-pt-delayed-table]')`, { timeout: 20000, label: "delayed" });
+    assert.match(await text('[data-issue="dispatch-overdue"]'), /^1 Dispatch target passed/);
+    assert.match(await text('[data-issue="not-started"]'), /^0 /);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-delayed-row]')].map((r) => r.dataset.delayedRow)`), ["104", "101", "105"]);
+    assert.equal(await text('[data-delayed-row="104"] [data-days-left]'), "4 d over");
+    assert.match(await text('[data-delayed-row="101"] [data-issue-chip="stage-delayed"]'), /Sewing · 3 d/);
+    assert.match(await text('[data-delayed-row="105"]'), /Not started/);
+    await page.click(`document.querySelector('[data-issue="stage-delayed"]')`);
+    await page.waitFor(`document.querySelectorAll('[data-delayed-row]').length === 1`, { label: "filtered" });
+    assert.equal((await lastCall("delayed")).issue, "stage-delayed");
+    assert.match(await text('[data-pt-count]'), /1 of 3 orders/);
+    await page.click(`document.querySelector('[data-view-details="101"]')`);
+    await page.waitFor(`!!document.querySelector('[data-order-detail="101"] [data-order-lifecycle="101"]')`, { timeout: 10000, label: "lifecycle" });
+    assert.ok((await calls("order")).some((c) => c[0] === 101));
+  });
+
+  it("12. the Phase 2 pages render with no data without errors (empty states, never invented figures)", async () => {
+    await boot(DEPTS, {
+      depts: { defaultKey: "x", departments: [], selected: {} },
+      materials: { ...MATERIALS_DATA, summary: { orders: 0, lines: 0, available: 0, onOrder: 0, short: 0, yarn: [], fabric: [] }, items: [], lines: [] },
+      daily: { ...DAILY_DATA, processes: [], plans: [], orders: 0 },
+      delayed: { today: "2026-12-09", truncated: false, total: 0, counts: {}, rows: [] },
+    });
+    await page.waitFor(`!!document.querySelector('[data-pt-page="departments"] [data-pt-empty]')`, { timeout: 20000, label: "departments empty" });
+    for (const href of [MATERIALS, DAILY, DELAYED]) {
+      await page.evaluate(`window.__ws.open("${href}")`);
+      const pg = href.split("/").pop();
+      await page.waitFor(`!!document.querySelector('[data-pt-page="${pg}"] [data-pt-empty]')`, { timeout: 20000, label: `${pg} empty` });
+    }
+    assert.deepEqual(page.consoleErrors.filter((e) => !/Warning:/.test(e)), []);
   });
 });

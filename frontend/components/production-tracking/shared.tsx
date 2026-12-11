@@ -129,7 +129,7 @@ export function useTrackingFilters(storageKey: string) {
   return { applied, draft, set, apply, reset, params: useMemo(() => filterParams(applied), [applied]) };
 }
 
-export function FilterBar({ filters, stageOptions, showStatus = true, onPrint, exportable = true, loading, onRefresh }: {
+export function FilterBar({ filters, stageOptions, showStatus = true, onPrint, exportable = true, loading, onRefresh, exportExtra }: {
   filters: ReturnType<typeof useTrackingFilters>;
   stageOptions: StageColumn[];
   showStatus?: boolean;
@@ -137,12 +137,14 @@ export function FilterBar({ filters, stageOptions, showStatus = true, onPrint, e
   exportable?: boolean;
   loading?: boolean;
   onRefresh?: () => void;
+  /** Sent along with the filters to the export (e.g. report: "daily", from, to). */
+  exportExtra?: Record<string, string | number | undefined>;
 }) {
   const { draft, set, apply, reset, params } = filters;
   const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
   const doExport = async (format: "xlsx" | "pdf") => {
     setExporting(format);
-    try { await productionTrackingApi.exportFile(params, format); toast.success(`${format === "xlsx" ? "Excel" : "PDF"} downloaded`); }
+    try { await productionTrackingApi.exportFile({ ...params, ...exportExtra }, format); toast.success(`${format === "xlsx" ? "Excel" : "PDF"} downloaded`); }
     catch (e: any) { toast.error(e?.message || "Export failed"); }
     finally { setExporting(null); }
   };

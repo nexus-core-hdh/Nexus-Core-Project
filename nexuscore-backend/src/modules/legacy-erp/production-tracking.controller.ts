@@ -5,7 +5,8 @@ import { AllowAuthenticated, PermissionModule, Permissions } from '../../common/
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProductionTrackingService, TrackingFilters, TrackingSort } from './production-tracking.service';
-import { ProductionTrackingExportService } from './production-tracking-export.service';
+import { ProductionTrackingExportService, TrackingReport } from './production-tracking-export.service';
+import { ISSUE_KINDS, IssueKind, ProductionTrackingReportsService } from './production-tracking-reports.service';
 import { ProductionPlanService, PlanRowInput } from './production-plan.service';
 import type { OrderStatus } from './production-tracking.calc';
 
@@ -43,7 +44,39 @@ export class ProductionTrackingController {
     private readonly exporter: ProductionTrackingExportService,
     private readonly plans: ProductionPlanService,
     private readonly prisma: PrismaService,
+    private readonly reports: ProductionTrackingReportsService,
   ) {}
+
+  private reportData(report: TrackingReport, q: Record<string, string>) {
+    const f = filtersOf(q);
+    const s = (k: string) => (q[k] && String(q[k]).trim() ? String(q[k]).trim() : undefined);
+    if (report === 'departments') return this.reports.departments(f, s('department'));
+    if (report === 'materials') {
+      const kind = s('material') ?? 'all';
+      if (!['yarn', 'fabric', 'all'].includes(kind)) throw new BadRequestException('Material must be yarn, fabric or all');
+      return this.reports.materials(f, kind as 'yarn' | 'fabric' | 'all');
+    }
+    if (report === 'daily') {
+      const processId = s('processId') ? Number(s('processId')) : undefined;
+      if (processId !== undefined && !(Number.isInteger(processId) && processId > 0)) throw new BadRequestException('Process is not valid');
+      return this.reports.daily(f, { from: s('from'), to: s('to'), processId });
+    }
+    const issue = s('issue') as IssueKind | undefined;
+    if (issue && !ISSUE_KINDS.includes(issue)) throw new BadRequestException('Issue is not valid');
+    return this.reports.delayed(f, issue);
+  }
+
+  @Get('departments') @Permissions(PT_READ)
+  departments(@Query() q: Record<string, string>) { return this.reportData('departments', q); }
+
+  @Get('materials') @Permissions(PT_READ)
+  materials(@Query() q: Record<string, string>) { return this.reportData('materials', q); }
+
+  @Get('daily') @Permissions(PT_READ)
+  daily(@Query() q: Record<string, string>) { return this.reportData('daily', q); }
+
+  @Get('delayed') @Permissions(PT_READ)
+  delayed(@Query() q: Record<string, string>) { return this.reportData('delayed', q); }
 
   /** What the signed-in user may do here — the sidebar hides the menu without read. */
   @Get('access')
@@ -74,7 +107,11 @@ export class ProductionTrackingController {
   async export(@Query() q: Record<string, string>, @Res() res: Response) {
     const format = q.format === 'pdf' ? 'pdf' : q.format === 'xlsx' ? 'xlsx' : null;
     if (!format) throw new BadRequestException('Format must be xlsx or pdf');
-    const file = await this.exporter.export(filtersOf(q), format);
+    const report = q.report && q.report !== 'orders' ? (q.report as TrackingReport) : null;
+    if (report && !['departments', 'materials', 'daily', 'delayed'].includes(report)) throw new BadRequestException('Report is not valid');
+    const file = report
+      ? await this.exporter.exportReport(report, await this.reportData(report, q), filtersOf(q), format)
+      : await this.exporter.export(filtersOf(q), format);
     res.set({
       'Content-Type': file.contentType,
       'Content-Length': String(file.buffer.length),
