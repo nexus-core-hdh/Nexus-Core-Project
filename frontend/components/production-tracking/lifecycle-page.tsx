@@ -24,6 +24,12 @@ export function LifecyclePage() {
   const { ref, print } = usePrint();
   useEffect(() => { const t = setTimeout(() => setQ(search), 350); return () => clearTimeout(t); }, [search]);
   useEffect(() => { if (selected) sessionStorage.setItem("pt-lifecycle-order", String(selected)); }, [selected]);
+  // Another screen (Production TNA → TNA vs Actual → Lifecycle) asks an already-open Lifecycle tab to show an order.
+  useEffect(() => {
+    const pick = (e: Event) => { const id = Number((e as CustomEvent).detail); if (Number.isInteger(id) && id > 0) setSelected(id); };
+    window.addEventListener("pt-lifecycle-select", pick);
+    return () => window.removeEventListener("pt-lifecycle-select", pick);
+  }, []);
   const { data, loading, error, reload } = useReport<{ rows: OrderSnapshot[]; total: number }>(
     () => productionTrackingApi.orders({ search: q, pageSize: 30, sort: "orderDate", dir: "desc" }) as any, [q],
   );

@@ -92,6 +92,10 @@ import { ProductionTrackingService } from './production-tracking.service';
 import { ProductionTrackingExportService } from './production-tracking-export.service';
 import { ProductionPlanService } from './production-plan.service';
 import { ProductionTrackingReportsService } from './production-tracking-reports.service';
+import { ProductionTnaController } from './production-tna.controller';
+import { ProductionTnaService } from './production-tna.service';
+import { ProductionTnaExportService } from './production-tna-export.service';
+import { CompanyCalendarService } from '../company/company-calendar.service';
 import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
 import { PackingListReportService } from './packing-list-report.service';
@@ -179,6 +183,7 @@ import { AuditModule } from '../audit/audit.module';
     // Same reasoning — '/:id/cutting-card' would otherwise be swallowed by the same catch-all.
     CuttingCardController,
     ProductionTrackingController,
+    ProductionTnaController,
     OrderManufacturingController,
     WorkOrderController,
     FabricPlanningController,
@@ -242,6 +247,9 @@ import { AuditModule } from '../audit/audit.module';
     ProductionTrackingExportService,
     ProductionPlanService,
     ProductionTrackingReportsService,
+    ProductionTnaService,
+    ProductionTnaExportService,
+    CompanyCalendarService,
     WorkOrderHistoryService,
     InventoryReceiptGatePassService,
     PackingListReportService,

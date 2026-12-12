@@ -1970,3 +1970,23 @@ export const productionTrackingApi = {
   delayed: (f: Record<string, any>) => api.get(`${PT}/delayed${trackingQuery(f)}`),
   exportFile: (f: Record<string, any>, format: 'xlsx' | 'pdf') => downloadGetFile(`${PT}/export${trackingQuery({ ...f, format })}`, `production-tracking.${format}`),
 };
+// Production TNA (Time & Action) — backend legacy-erp/production-tna.controller.ts.
+const TNA = '/legacy-erp/production-tna';
+export const productionTnaApi = {
+  access: () => api.get<{ read: boolean; create: boolean; update: boolean; delete: boolean }>(`${TNA}/access`),
+  refs: (kind: string, search?: string) => api.get<any[]>(`${TNA}/refs/${kind}${search ? `?search=${encodeURIComponent(search)}` : ''}`),
+  list: (q: { search?: string; inUse?: string; page?: number; pageSize?: number }) => api.get(`${TNA}${trackingQuery(q)}`),
+  get: (id: number) => api.get(`${TNA}/${id}`),
+  create: (body: unknown) => api.post(TNA, body),
+  update: (id: number, body: unknown) => api.put(`${TNA}/${id}`, body),
+  remove: (id: number) => api.delete(`${TNA}/${id}`),
+  preview: (id: number, body: { workOrderId: number; startDate?: string }) => api.post(`${TNA}/${id}/assign/preview`, body),
+  assign: (id: number, body: { workOrderId: number; startDate?: string; confirm?: boolean }) => api.post(`${TNA}/${id}/assign`, body),
+  unassign: (assignmentId: number) => api.delete(`${TNA}/assignments/${assignmentId}`),
+  hold: (lineId: number, body: { onHold: boolean; reason?: string }) => api.put(`${TNA}/assignment-lines/${lineId}/hold`, body),
+  tracking: (q: { tnaId?: number; workOrderId?: number; status?: string; search?: string }) => api.get(`${TNA}/tracking${trackingQuery(q)}`),
+  milestone: (lineId: number, body: { status: string | null; round?: number | null; submittedAt?: string | null; doneAt?: string | null; remarks?: string | null }) =>
+    api.put(`${TNA}/assignment-lines/${lineId}/milestone`, body),
+  remarks: (assignmentId: number, body: { remarks: string | null }) => api.put(`${TNA}/assignments/${assignmentId}/remarks`, body),
+  exportSheet: (q: { tnaId?: number; status?: string; search?: string }) => downloadGetFile(`${TNA}/sheet/export${trackingQuery(q)}`, 'tna-sheet.xlsx'),
+};

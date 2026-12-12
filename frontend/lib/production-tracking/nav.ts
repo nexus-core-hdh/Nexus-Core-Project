@@ -1,19 +1,21 @@
 import type { NavGroup } from "@/components/layout/sidebar/nav-main";
 import {
-  LayoutDashboard, ListChecks, Route, Factory, PackageSearch, CalendarRange, AlertTriangle, Truck,
+  LayoutDashboard, ListChecks, Route, Factory, PackageSearch, CalendarRange, AlertTriangle, Truck, Timer,
 } from "lucide-react";
 import { productionTrackingApi } from "@/lib/nexuscore-api";
 
 // PRODUCTION TRACKING — its own top-level sidebar module (not a Reports submenu). Merged into the
 // sidebar's groups like the Finance module (mergeFinanceErpModule): there are no backend menu-items
 // rows for it. Shown only to users holding production-tracking:read (useProductionTrackingAccess).
-// All eight pages are live (Phase 2 reports added 2026-12-09).
+// All eight report pages are live (Phase 2 reports added 2026-12-09), plus Production TNA (2026-12-12; its own
+// production-tna permissions are checked on the screen and by the API).
 export const PRODUCTION_TRACKING_BASE = "/production-tracking";
 
 export const PRODUCTION_TRACKING_NAV_GROUP: NavGroup = {
   title: "Production Tracking",
   items: [
     { title: "Production Overview", href: `${PRODUCTION_TRACKING_BASE}`, icon: LayoutDashboard },
+    { title: "Production TNA", href: `${PRODUCTION_TRACKING_BASE}/tna`, icon: Timer },
     { title: "Multi-Order Progress", href: `${PRODUCTION_TRACKING_BASE}/orders`, icon: ListChecks },
     { title: "Order Lifecycle Details", href: `${PRODUCTION_TRACKING_BASE}/lifecycle`, icon: Route },
     { title: "Department-wise Production", href: `${PRODUCTION_TRACKING_BASE}/departments`, icon: Factory },

@@ -84,45 +84,59 @@ export class ProductionPlanService {
     });
     const userInt = Number(currentUserId) || 1; // the legacy tables' integer user stamp (Order Manufacturing Entry's convention)
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "MA_WorkOrder" WHERE "RecId" = ${workOrderId} FOR UPDATE`);
-      if (clean.length) {
-        const known = await tx.$queryRaw<any[]>(Prisma.sql`
-          SELECT "RecId" as id FROM "MA_Process" WHERE "RecId" IN (${Prisma.join(clean.map((c) => c.processId))}) AND COALESCE("IsDeleted", 0) = 0`);
-        const ok = new Set(known.map((k) => Number(k.id)));
-        const missing = clean.find((c) => !ok.has(c.processId));
-        if (missing) throw new BadRequestException(`Process ${missing.processId} does not exist`);
-      }
-      const item = await tx.$queryRaw<any[]>(Prisma.sql`
-        SELECT "RecId" as id FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId} AND COALESCE("IsDeleted", 0) = 0 ORDER BY "RecId" LIMIT 1`);
-      if (!item.length && clean.length) throw new BadRequestException('This Work Order has no style line yet — save the Work Order first');
-      const itemId = item.length ? Number(item[0].id) : null;
-      const existing = await tx.$queryRaw<any[]>(Prisma.sql`
-        SELECT pl."RecId" as id, pl."ProcessId" as "processId" FROM "MA_WorkOrderPlan" pl
-        JOIN "MA_WorkOrderItem" wi ON wi."RecId" = pl."WorkOrderItemId"
-        WHERE wi."WorkOrderId" = ${workOrderId} AND COALESCE(pl."IsDeleted", 0) = 0 ORDER BY pl."RecId"`);
-      const byProcess = new Map<number, number>();
-      const extra: number[] = [];
-      for (const e of existing) {
-        const pid = Number(e.processId);
-        if (byProcess.has(pid)) extra.push(Number(e.id)); else byProcess.set(pid, Number(e.id));
-      }
-      for (const c of clean) {
-        const id = byProcess.get(c.processId);
-        if (id != null) {
-          await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderPlan" SET "StartDate" = ${c.start}::date, "EndDate" = ${c.end}::date, "Quantity" = ${c.quantity},
-            "Explanation" = ${c.explanation}, "UpdatedAt" = now(), "UpdatedBy" = ${userInt} WHERE "RecId" = ${id}`);
-          byProcess.delete(c.processId);
-        } else {
-          await tx.$executeRaw(Prisma.sql`INSERT INTO "MA_WorkOrderPlan" ("WorkOrderItemId","ProcessId","StartDate","EndDate","Quantity","Explanation","IsAllWorkOrder","InsertedAt","InsertedBy","IsDeleted","UUID")
-            VALUES (${itemId}, ${c.processId}, ${c.start}::date, ${c.end}::date, ${c.quantity}, ${c.explanation}, 1, now(), ${userInt}, 0, gen_random_uuid())`);
-        }
-      }
-      const remove = [...byProcess.values(), ...extra];
-      if (remove.length) {
-        await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderPlan" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "RecId" IN (${Prisma.join(remove)})`);
-      }
-    });
+    await this.prisma.$transaction(async (tx) => { await writePlanRows(tx, workOrderId, clean, userInt); });
     return this.get(workOrderId);
   }
+}
+
+export interface CleanPlanRow { processId: number; start: string | null; end: string | null; quantity: number | null; explanation: string | null }
+
+/**
+ * Replaces a Work Order's Production Plan with `clean` (one row per Process, already validated) INSIDE the caller's
+ * transaction: locks the Work Order, updates a process's existing row, inserts a new one, soft-deletes the processes
+ * left out (and any duplicate row of a process). Returns the live plan row id of each process. Shared by the
+ * Production Plan editor (ProductionPlanService.save) and Production TNA assignment, so both write the plan alike.
+ */
+export async function writePlanRows(tx: Prisma.TransactionClient, workOrderId: number, clean: CleanPlanRow[], userInt: number): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "MA_WorkOrder" WHERE "RecId" = ${workOrderId} FOR UPDATE`);
+  if (clean.length) {
+    const known = await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT "RecId" as id FROM "MA_Process" WHERE "RecId" IN (${Prisma.join(clean.map((c) => c.processId))}) AND COALESCE("IsDeleted", 0) = 0`);
+    const ok = new Set(known.map((k) => Number(k.id)));
+    const missing = clean.find((c) => !ok.has(c.processId));
+    if (missing) throw new BadRequestException(`Process ${missing.processId} does not exist`);
+  }
+  const item = await tx.$queryRaw<any[]>(Prisma.sql`
+    SELECT "RecId" as id FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId} AND COALESCE("IsDeleted", 0) = 0 ORDER BY "RecId" LIMIT 1`);
+  if (!item.length && clean.length) throw new BadRequestException('This Work Order has no style line yet — save the Work Order first');
+  const itemId = item.length ? Number(item[0].id) : null;
+  const existing = await tx.$queryRaw<any[]>(Prisma.sql`
+    SELECT pl."RecId" as id, pl."ProcessId" as "processId" FROM "MA_WorkOrderPlan" pl
+    JOIN "MA_WorkOrderItem" wi ON wi."RecId" = pl."WorkOrderItemId"
+    WHERE wi."WorkOrderId" = ${workOrderId} AND COALESCE(pl."IsDeleted", 0) = 0 ORDER BY pl."RecId"`);
+  const byProcess = new Map<number, number>();
+  const extra: number[] = [];
+  for (const e of existing) {
+    const pid = Number(e.processId);
+    if (byProcess.has(pid)) extra.push(Number(e.id)); else byProcess.set(pid, Number(e.id));
+  }
+  for (const c of clean) {
+    const id = byProcess.get(c.processId);
+    if (id != null) {
+      await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderPlan" SET "StartDate" = ${c.start}::date, "EndDate" = ${c.end}::date, "Quantity" = ${c.quantity},
+        "Explanation" = ${c.explanation}, "UpdatedAt" = now(), "UpdatedBy" = ${userInt} WHERE "RecId" = ${id}`);
+      byProcess.delete(c.processId);
+      out.set(c.processId, id);
+    } else {
+      const [row] = await tx.$queryRaw<any[]>(Prisma.sql`INSERT INTO "MA_WorkOrderPlan" ("WorkOrderItemId","ProcessId","StartDate","EndDate","Quantity","Explanation","IsAllWorkOrder","InsertedAt","InsertedBy","IsDeleted","UUID")
+        VALUES (${itemId}, ${c.processId}, ${c.start}::date, ${c.end}::date, ${c.quantity}, ${c.explanation}, 1, now(), ${userInt}, 0, gen_random_uuid()) RETURNING "RecId" as id`);
+      out.set(c.processId, Number(row.id));
+    }
+  }
+  const remove = [...byProcess.values(), ...extra];
+  if (remove.length) {
+    await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderPlan" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "RecId" IN (${Prisma.join(remove)})`);
+  }
+  return out;
 }

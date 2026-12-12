@@ -368,6 +368,15 @@ export class ProductionTrackingService {
     return { today, truncated, snaps };
   }
 
+  /** The snapshots of exactly these Work Orders (caller's company only; others are left out) — Production TNA's
+   *  TNA vs Actual reads its actuals from these, so it always agrees with every Production Tracking page. */
+  async snapshotsFor(workOrderIds: number[]) {
+    const today = localToday();
+    if (!workOrderIds.length) return { today, snaps: [] as OrderSnapshot[] };
+    const { rows } = await this.selectOrders({}, workOrderIds);
+    return { today, snaps: await this.snapshots(rows, today) };
+  }
+
   /** Department-wise totals: each stage's planned / completed summed per unit across the orders (Kg with Kg, Pcs with Pcs). */
   departmentSummary(snaps: OrderSnapshot[]) {
     return this.columns(snaps).map((c) => {

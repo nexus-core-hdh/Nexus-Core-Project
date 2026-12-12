@@ -286,6 +286,7 @@ export const GENERATED_WORKSPACE_MODULES: WorkspaceModule[] = [
   { path: "/production-tracking/lifecycle", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/lifecycle/page"), { ssr: false }) },
   { path: "/production-tracking/materials", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/materials/page"), { ssr: false }) },
   { path: "/production-tracking/orders", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/orders/page"), { ssr: false }) },
+  { path: "/production-tracking/tna", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/tna/page"), { ssr: false }) },
   { path: "/project-list", Component: dynamic(() => import("@/app/[company]/(auth)/project-list/page"), { ssr: false }) },
   { path: "/widgets/ecommerce", Component: dynamic(() => import("@/app/[company]/(auth)/widgets/ecommerce/page"), { ssr: false }) },
   { path: "/widgets/fitness", Component: dynamic(() => import("@/app/[company]/(auth)/widgets/fitness/page"), { ssr: false }) },
