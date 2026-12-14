@@ -316,6 +316,7 @@ describe('Sample Production — safety: idempotency, the flow lock, company isol
     const expected: Record<string, string> = {
       register: 'read', export: 'read', detail: 'read', setPlan: 'plan', addEntry: 'entry', reverseEntry: 'correct', issueHandover: 'handover',
       receiveHandover: 'handover', cancelHandover: 'handover', addInspection: 'inspect', complete: 'complete', reopen: 'complete',
+      tna: 'read', tnaExport: 'read', replanPreview: 'read', replan: 'plan',
     };
     for (const [m, action] of Object.entries(expected)) {
       assert.deepEqual(Reflect.getMetadata(PERMISSIONS_KEY, proto[m]), [{ module: 'sample-production', action }], m);
@@ -425,5 +426,82 @@ describe('Sample Production — what production records switch off in the Sampli
     const cards = new PlmCardsService(prisma, {} as any, {} as any, {} as any);
     await cards.deleteSampleCard(cardId);
     assert.equal(await prisma.sampleCard.findUnique({ where: { id: cardId } }), null);
+  });
+});
+
+describe('Sample Production — TNA Sheet, Gantt data and Re-plan following processes', () => {
+  const res = () => { const r: any = { headers: {} as any, body: null as any }; r.set = (h: any) => Object.assign(r.headers, h); r.send = (b: any) => { r.body = b; }; return r; };
+
+  test('TNA data: one sample per flow with every process (planned / actual / state / delay); another company sees none of it', async () => {
+    const { cardId, flowId, t } = await startFlow();
+    await entry(A, flowId, t[1], 4, 4);
+    const sn = (await prisma.sampleCard.findUnique({ where: { id: cardId } }))!.sampleNumber;
+    const r: any = await ctrl.tna({ search: sn } as any, A);
+    assert.equal(r.samples.length, 1);
+    const s = r.samples[0];
+    assert.equal(s.flowId, flowId);
+    assert.deepEqual(s.processes.map((p: any) => [p.itemNo, p.name, p.previousItemNo ?? null]), [[1, 'Knitting', null], [2, 'Washing', 1], [3, 'Packing', 2]]);
+    const k = s.processes[0];
+    assert.equal(k.state, 'in-progress');
+    assert.equal(k.actualStart, today);
+    assert.equal(k.actualEnd, null);
+    assert.ok(k.plannedStart && k.plannedEnd && typeof k.plannedDuration === 'number');
+    assert.equal(s.processes[1].state, 'planned');
+    const rb: any = await ctrl.tna({ search: sn } as any, B);
+    assert.equal(rb.samples.length, 0);
+  });
+
+  test('TNA Sheet export: the sheet has one row per sample and a column group per process; Process Details lists every process', async () => {
+    const { cardId } = await startFlow();
+    const sn = (await prisma.sampleCard.findUnique({ where: { id: cardId } }))!.sampleNumber;
+    const x = res();
+    await ctrl.tnaExport({ search: sn } as any, A, x);
+    assert.match(x.headers['Content-Disposition'], /sample-tna-sheet-.*\.xlsx/);
+    const wb = new ExcelJS.Workbook(); await wb.xlsx.load(x.body);
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['Sample TNA Sheet', 'Process Details']);
+    const ws = wb.getWorksheet('Sample TNA Sheet')!;
+    const groups = (ws.getRow(5).values as any[]).map((v) => String(v ?? '')).join('|');
+    for (const p of ['KNITTING', 'WASHING', 'PACKING']) assert.ok(groups.toUpperCase().includes(p), p);
+    const texts: string[] = []; ws.eachRow((row, i) => { if (i > 6) texts.push((row.values as any[]).map((v) => String(v ?? '')).join('|')); });
+    assert.equal(texts.length, 1);
+    assert.ok(texts[0].includes(sn));
+    let details = 0; wb.getWorksheet('Process Details')!.eachRow((r, i) => { if (i > 1) { details++; assert.ok((r.values as any[]).map(String).includes(sn)); } });
+    assert.equal(details, 3);
+  });
+
+  test('Re-plan: a late process pushes the not-started followers (durations kept), Delivery follows; only after confirming the previewed version', async () => {
+    const { flowId, t } = await startFlow();
+    await entry(A, flowId, t[1], 2, 2); // Knitting started (its planned dates are in the past)
+    const before = await prisma.sampleFlowTask.findMany({ where: { flowId }, orderBy: { itemNo: 'asc' } });
+    const flowBefore = (await prisma.sampleFlow.findUnique({ where: { id: flowId } }))!;
+    const p: any = await ctrl.replanPreview(flowId, A);
+    assert.equal(p.active, true);
+    if (today <= '2026-12-05') return; // the planned dates aren't late yet on this clock
+    assert.deepEqual(p.changes.map((c: any) => [c.itemNo, c.processName, c.afterName]), [[2, 'Washing', 'Knitting'], [3, 'Packing', 'Washing']]);
+    for (const c of p.changes) assert.ok(c.to.start > c.from.start && c.shiftDays > 0);
+    assert.ok(p.deliveryDate.to > String(p.deliveryDate.from ?? ''));
+    // The preview wrote nothing.
+    const still = await prisma.sampleFlowTask.findMany({ where: { flowId }, orderBy: { itemNo: 'asc' } });
+    assert.deepEqual(still.map((x) => [x.plannedStart, x.plannedEnd]), before.map((x) => [x.plannedStart, x.plannedEnd]));
+    await assert.rejects(ctrl.replan(flowId, {}, A), /Preview the re-plan first/);
+    await assert.rejects(ctrl.replan(flowId, { version: 'stale' }, A), (e: any) => e.status === 409 && !!e.response?.preview);
+    await assert.rejects(ctrl.replanPreview(flowId, B), /Sampling flow not found/);
+    await assert.rejects(ctrl.replan(flowId, { version: p.version }, B), /Sampling flow not found/);
+    const r: any = await ctrl.replan(flowId, { version: p.version }, A);
+    assert.equal(r.applied, 2);
+    const after = await prisma.sampleFlowTask.findMany({ where: { flowId }, orderBy: { itemNo: 'asc' } });
+    const d = (x: any) => (x ? new Date(x).toISOString().slice(0, 10) : null);
+    assert.deepEqual([d(after[0].plannedStart), d(after[0].plannedEnd)], [d(before[0].plannedStart), d(before[0].plannedEnd)], 'the late process itself keeps its plan');
+    assert.deepEqual(after.slice(1).map((x) => [d(x.plannedStart), d(x.plannedEnd)]), p.changes.map((c: any) => [c.to.start, c.to.end]));
+    assert.deepEqual(after.map((x) => [d(x.actualStart), d(x.actualEnd)]), before.map((x) => [d(x.actualStart), d(x.actualEnd)]), 'actual dates never change');
+    const flowAfter = (await prisma.sampleFlow.findUnique({ where: { id: flowId } }))!;
+    assert.equal(d(flowAfter.deliveryDate), p.deliveryDate.to);
+    assert.notEqual(d(flowAfter.deliveryDate), d(flowBefore.deliveryDate));
+    const [audit] = await prisma.$queryRaw<any[]>(Prisma.sql`SELECT details FROM "SampleProductionAudit" WHERE "flowId" = ${flowId} AND action = 'replan'`);
+    assert.equal(audit.details.moved.length, 2);
+    // Nothing left to move; the same version can't be applied twice.
+    const again: any = await ctrl.replanPreview(flowId, A);
+    assert.equal(again.changes.length, 0);
+    await assert.rejects(ctrl.replan(flowId, { version: p.version }, A), (e: any) => e.status === 409);
   });
 });

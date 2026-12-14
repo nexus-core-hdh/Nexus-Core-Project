@@ -49,6 +49,8 @@ exports.productionTnaApi = {
   milestone: (id, b) => { call("milestone", [id, b]); return out({ message: "Milestone saved" }); },
   remarks: (id, b) => { call("remarks", [id, b]); return out({ message: "Remarks saved" }); },
   exportSheet: (q) => { call("exportSheet", [q]); return out(undefined); },
+  replanPreview: (id) => { call("replanPreview", [id]); return out(db().replan); },
+  replan: (id, version) => { call("replan", [id, version]); return out({ ...db().replan, applied: db().replan.changes.length }); },
 };
 const deep = (p) => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : deep(p + "." + String(k))), apply: () => out([]) });
 exports.productionTrackingApi = deep("productionTrackingApi"); exports.plmApi = deep("plmApi"); exports.legacyErpApi = deep("legacyErpApi");
@@ -141,7 +143,10 @@ describe("Production TNA screen, real page in a real workspace tab with the app'
     js ??= bundle(path.join(FRONTEND, "scripts", "fixtures", "plm-templates-workspace.harness.tsx"), { stubs: STUBS });
     const data = {
       access: { read: true, create: true, update: true, delete: true }, processes: PROCESSES, sampleTypes: [{ id: "st1", code: "PP", name: "PP Sample" }],
-      resources: [{ id: 5466, code: "5466", name: "Azhar Mahmood" }], tnas: { 1: SAVED }, nextId: 2, nextNo: 20000003, tracking: TRACKING, preview: null, ...db,
+      resources: [{ id: 5466, code: "5466", name: "Azhar Mahmood" }], tnas: { 1: SAVED }, nextId: 2, nextNo: 20000003, tracking: TRACKING, preview: null, replan: {
+        assignmentId: 5, workOrderNo: "W/O-000217", tnaNo: "20000002", today: "2026-12-10", deliveryDate: "2026-12-30", version: "abc", projectedFinish: "2027-01-02", lateForDelivery: true,
+        changes: [{ key: "3", lineId: 3, itemNo: 3, after: 2, processName: "Packing", afterName: "Knitting", from: { start: "2026-12-08", end: "2026-12-09" }, to: { start: "2026-12-12", end: "2026-12-14" }, shiftDays: 4 }],
+      }, ...db,
     };
     const pre = Object.entries(session).map(([k, v]) => `sessionStorage.setItem(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join("");
     page = await openPage(`<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="ws-root"></div><script>sessionStorage.clear();${pre}window.__db = ${JSON.stringify(data)};</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1600, height: 1000 });
@@ -332,5 +337,24 @@ describe("Production TNA screen, real page in a real workspace tab with the app'
     await page.click(`[...document.querySelectorAll("[data-tna-sheet] button")].find((b) => b.textContent.trim() === "Export Excel")`);
     await page.waitFor(`(window.__calls || []).some((c) => c[0] === "exportSheet")`, { label: "export" });
     assert.equal((await calls("exportSheet"))[0][0].tnaId, 1);
+  });
+
+  it("9. Re-plan following processes (TNA vs Actual): the preview shows what moves and a delivery warning; Confirm sends the previewed version and reloads", async () => {
+    await boot({}, { "production-tna-open": "1" });
+    await page.click(`[...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.includes("TNA vs Actual"))`);
+    await page.waitFor(`!!document.querySelector('[data-tna-vs-actual] tbody[data-order="W/O-000217"]')`, { label: "tracking table" });
+    const before = (await calls("tracking")).length;
+    await page.click(`[...document.querySelectorAll('[data-tna-vs-actual] tbody[data-order="W/O-000217"] button')].find((b) => b.textContent.trim() === "Re-plan")`);
+    await page.waitFor(`document.querySelectorAll('[data-replan-row]').length === 1`, { label: "preview" });
+    assert.ok((await calls("replanPreview")).every((c) => c[0] === 5));
+    assert.deepEqual(await page.evaluate(`[...document.querySelector('[data-replan-row]').querySelectorAll('td')].map((td) => td.textContent.trim())`),
+      ["3", "Packing", "Knitting", "08 Dec 2026 – 09 Dec 2026", "", "12 Dec 2026 – 14 Dec 2026", "+4 d"]);
+    assert.match(await page.evaluate(`document.querySelector('[data-testid="replan-dialog"]').innerText`), /Projected finish 02 Jan 2027 · order delivery 30 Dec 2026 — past the delivery date/);
+    assert.equal((await calls("replan")).length, 0);
+    await page.waitFor(`(() => { const d = document.querySelector('[data-testid="replan-dialog"]'); return !!d && d.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`, { label: "settled" });
+    await page.click(`document.querySelector('[data-testid="replan-confirm"]')`);
+    await page.waitFor(`!document.querySelector('[data-testid="replan-dialog"]')`, { label: "applied" });
+    assert.deepEqual(await calls("replan"), [[5, "abc"]]);
+    await page.waitFor(`(window.__calls || []).filter((c) => c[0] === "tracking").length > ${before}`, { label: "reloaded" });
   });
 });

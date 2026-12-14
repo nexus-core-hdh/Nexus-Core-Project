@@ -1989,4 +1989,7 @@ export const productionTnaApi = {
     api.put(`${TNA}/assignment-lines/${lineId}/milestone`, body),
   remarks: (assignmentId: number, body: { remarks: string | null }) => api.put(`${TNA}/assignments/${assignmentId}/remarks`, body),
   exportSheet: (q: { tnaId?: number; status?: string; search?: string }) => downloadGetFile(`${TNA}/sheet/export${trackingQuery(q)}`, 'tna-sheet.xlsx'),
+  // Re-plan following processes: preview, then confirm with the previewed version (a 409 carries a fresh preview).
+  replanPreview: (assignmentId: number) => api.post(`${TNA}/assignments/${assignmentId}/replan/preview`, {}),
+  replan: (assignmentId: number, version: string) => api.post(`${TNA}/assignments/${assignmentId}/replan`, { version }),
 };

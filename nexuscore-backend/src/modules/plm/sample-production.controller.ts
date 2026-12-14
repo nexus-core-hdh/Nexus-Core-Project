@@ -50,6 +50,26 @@ export class SampleProductionController {
     res.send(buffer);
   }
 
+  /** TNA Sheet / Gantt Chart: the samples under the register's filters with every process's planned / actual dates. */
+  @Get('tna') @Permissions(SP.read)
+  tna(@Query() q: RegisterQuery, @CurrentUser() u: any) { return this.svc.tna(u, q); }
+
+  /** TNA Sheet as Excel (same filters). */
+  @Get('tna/export') @Permissions(SP.read)
+  async tnaExport(@Query() q: RegisterQuery, @CurrentUser() u: any, @Res() res: any) {
+    const { buffer, contentType, fileName } = await this.exporter.tnaSheet(u, q);
+    res.set({ 'Content-Type': contentType, 'Content-Length': buffer.length, 'Content-Disposition': `attachment; filename="${fileName}"`, 'Cache-Control': 'no-store' });
+    res.send(buffer);
+  }
+
+  /** Re-plan following processes: what would move (nothing written). */
+  @Post('flows/:flowId/replan/preview') @Permissions(SP.read)
+  replanPreview(@Param('flowId') flowId: string, @CurrentUser() u: any) { return this.svc.previewReplan(u, flowId); }
+
+  /** Re-plan following processes: writes the previewed dates (409 when they changed since). */
+  @Post('flows/:flowId/replan') @Permissions(SP.plan)
+  replan(@Param('flowId') flowId: string, @Body() dto: any, @CurrentUser() u: any) { return this.svc.applyReplan(u, flowId, dto ?? {}); }
+
   @Get('flows/:flowId') @Permissions(SP.read)
   detail(@Param('flowId') flowId: string, @CurrentUser() u: any) { return this.svc.detail(u, flowId); }
 

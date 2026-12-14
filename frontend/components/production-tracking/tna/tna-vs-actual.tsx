@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { toast } from "sonner";
-import { AlertTriangle, ExternalLink, Link2, Loader2, PauseCircle, PlayCircle, RefreshCw, Search, Unlink } from "lucide-react";
+import { AlertTriangle, CalendarClock, ExternalLink, Link2, Loader2, PauseCircle, PlayCircle, RefreshCw, Search, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -18,6 +18,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { productionTnaApi } from "@/lib/nexuscore-api";
+import { ReplanDialog, tnaReplanProps } from "@/components/production-tracking/replan-dialog";
 import { cn } from "@/lib/utils";
 import { fmtDate, fmtQty } from "@/lib/production-tracking/types";
 import {
@@ -71,6 +72,7 @@ export function TnaVsActual({ tna, canUpdate, reloadKey, onAssign, onReassign, o
   const [holdReason, setHoldReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [unassign, setUnassign] = useState<TnaTrackingOrder | null>(null);
+  const [replan, setReplan] = useState<TnaTrackingOrder | null>(null);
 
   useEffect(() => { setScope(tna ? "this" : "all"); }, [tna?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { const t = setTimeout(() => setQ(search.trim()), 350); return () => clearTimeout(t); }, [search]);
@@ -203,6 +205,7 @@ export function TnaVsActual({ tna, canUpdate, reloadKey, onAssign, onReassign, o
                       <span className="text-muted-foreground">{o.counts.completed}/{o.counts.total} completed{o.counts.delayed ? ` · ${o.counts.delayed} delayed` : ""}{o.counts.onHold ? ` · ${o.counts.onHold} on hold` : ""}</span>
                       <span className="pt-no-print ml-auto flex items-center gap-1">
                         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => openLifecycle(o)}><ExternalLink className="mr-1 h-3 w-3" />Lifecycle</Button>
+                        <Button size="sm" variant="ghost" className={cn("h-7 px-2 text-xs", o.counts.delayed > 0 && "text-amber-700 hover:text-amber-800")} onClick={() => setReplan(o)} title="Move the not-started processes after a late one (preview first)"><CalendarClock className="mr-1 h-3 w-3" />Re-plan</Button>
                         {canUpdate && <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => onReassign(o)}><RefreshCw className="mr-1 h-3 w-3" />Re-assign</Button>}
                         {canUpdate && <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-destructive hover:text-destructive" onClick={() => setUnassign(o)}><Unlink className="mr-1 h-3 w-3" />Remove</Button>}
                       </span>
@@ -276,6 +279,8 @@ export function TnaVsActual({ tna, canUpdate, reloadKey, onAssign, onReassign, o
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {replan && <ReplanDialog open onOpenChange={(o) => !o && setReplan(null)} {...tnaReplanProps(replan.assignmentId, replan.workOrderNo ?? `Order ${replan.workOrderId}`)} canApply={canUpdate} onApplied={() => void load()} />}
     </div>
   );
 }

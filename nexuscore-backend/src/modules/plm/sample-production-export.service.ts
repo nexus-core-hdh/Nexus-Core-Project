@@ -2,7 +2,9 @@ import { Injectable } from '@nestjs/common';
 import * as ExcelJS from 'exceljs';
 import type { Content, TDocumentDefinitions } from 'pdfmake/interfaces';
 import { PrismaService } from '../../prisma/prisma.service';
-import { SampleProductionService, type RegisterQuery } from './sample-production.service';
+import { SampleProductionService, SAMPLE_TNA_MAX, type RegisterQuery } from './sample-production.service';
+import { buildTnaSheetXlsx, type SheetProcessCell } from './tna-sheet-xlsx';
+import { SAMPLE_OVERALL_LABEL, processKeys, sampleOverall, sampleProcessText, sampleProcessTone, sampleSheetColumns } from './sample-tna.calc';
 
 // Sample Production Tracking exports — Excel and PDF of the Sample Tracking Dashboard for the SAME filters the
 // screen applies (every matching sample, not just the visible page; or the ticked samples / one sample). The
@@ -43,6 +45,7 @@ const STATUS_COLOR: Record<string, string> = {
 };
 const REG_STATUS: Record<string, string> = { ...FLOW_STATUS, delayed: 'Delayed', 'awaiting-receipt': 'Awaiting receipt' };
 
+const date = (iso: string | null | undefined) => (iso ? new Date(`${iso.slice(0, 10)}T00:00:00Z`) : null);
 type ColType = 'text' | 'num' | 'date';
 interface Col { label: string; type?: ColType; width?: number }
 interface Sheet { name: string; title: string; columns: Col[]; rows: unknown[][]; statusCol?: number; freeze?: number }
@@ -67,6 +70,60 @@ export class SampleProductionExportService {
       return { buffer: await this.xlsx(company, title, filters, meta, summary, sheets), contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', fileName: `${base}-${today}.xlsx` };
     }
     return { buffer: await this.pdf(company, title, filters, meta, summary, sheets), contentType: 'application/pdf', fileName: `${base}-${today}.pdf` };
+  }
+
+  /** TNA Sheet (Excel): the samples under the register's filters in the "TNA SHEET MERCH" layout (plm/tna-sheet-xlsx.ts,
+   *  shared with Production TNA) — one row per sample, a column group per process — plus every process's details. */
+  async tnaSheet(user: { id: string; companyId: string }, q: RegisterQuery) {
+    const [data, company] = await Promise.all([this.sp.tna(user as any, q), this.companyName(user.companyId)]);
+    const reg = { truncated: data.truncated };
+    const filters = this.describe(q, reg).join('; ') || 'All samples';
+    const cols = sampleSheetColumns(data.samples);
+    const overall = data.samples.map((x) => sampleOverall(x.processes));
+    const count = (t: string) => overall.filter((o) => o === t).length;
+    const dayNo = (iso: string) => Math.round(Date.parse(`${iso.slice(0, 10)}T00:00:00Z`) / 86_400_000);
+    const details = data.samples.flatMap((x) => x.processes.map((p) => ({ x, p })));
+    const buffer = await buildTnaSheetXlsx({
+      company, sheetName: 'Sample TNA Sheet', title: 'Sample TNA Sheet', filters, today: data.today,
+      truncatedNote: data.truncated ? `Only the first ${SAMPLE_TNA_MAX} samples are included — narrow the filters.` : null,
+      totals: [
+        ['TOTAL SAMPLES:', data.samples.length], ['TOTAL QTY:', data.samples.reduce((n, x) => n + (Number(x.sampleQuantity) || 0), 0)], ['COMPLETED:', count('ready')],
+        ['IN PRODUCTION:', count('in-progress')], ['OVERDUE:', count('overdue')], ['BLOCKED:', count('on-hold')],
+      ],
+      head: [
+        { title: '#', width: 4 }, { title: 'Sample No.', width: 16 }, { title: 'Colorway', width: 14 }, { title: 'Customer', width: 18 }, { title: 'Style', width: 14 },
+        { title: 'Sample Type', width: 16 }, { title: 'Qty', kind: 'qty', width: 8 }, { title: 'Start', kind: 'date', width: 11 }, { title: 'Delivery', kind: 'date', width: 11 }, { title: 'Ver.', width: 5 },
+      ],
+      frozen: 3,
+      overallTitle: 'Sample Status',
+      columns: cols,
+      rows: data.samples.map((x, i) => {
+        const keys = processKeys(x.processes);
+        const cells = new Map<string, SheetProcessCell>();
+        x.processes.forEach((p, k) => cells.set(keys[k], {
+          plannedStart: p.plannedStart, plannedEnd: p.plannedEnd, actualStart: p.actualStart, actualEnd: p.actualEnd,
+          text: sampleProcessText(p), tone: sampleProcessTone(p), note: p.closeReason ? `Closed short: ${p.closeReason}` : null,
+        }));
+        const delays = x.processes.map((p) => p.delayDays);
+        return {
+          values: [i + 1, x.sampleNumber, x.colorway, x.customer, x.style, x.sampleType, x.sampleQuantity, date(x.startDate), date(x.deliveryDate), `V${x.version}`],
+          cells, overall: { text: SAMPLE_OVERALL_LABEL[overall[i]], tone: overall[i] },
+          devDays: delays.length ? Math.max(...delays) : null, daysToDelivery: x.deliveryDate ? dayNo(x.deliveryDate) - dayNo(data.today) : null, remarks: null,
+        };
+      }),
+      details: {
+        headers: ['Sample No.', 'Customer', 'Process', 'Department', 'Previous Order No.', 'Planned Start', 'Planned End', 'Actual Start', 'Actual End',
+          'Planned Dur. (wd)', 'Actual Dur. (wd)', 'Delay (days)', 'Completion %', 'Good Qty', 'Planned Qty', 'Unit', 'Status', 'QC', 'Close Reason'],
+        rows: details.map(({ x, p }) => [
+          x.sampleNumber, x.customer, `${p.itemNo}. ${p.processCode ? `${p.processCode} ` : ''}${p.name}`, p.department, p.previousItemNo,
+          p.plannedStart, p.plannedEnd, p.actualStart, p.actualEnd, p.plannedDuration, p.actualDuration, p.delayDays || null, p.completion,
+          p.good, p.plannedQty, p.unitCode, sampleProcessText(p), p.latestInspection ? (p.latestInspection === 'pass' ? 'Pass' : 'Fail') : p.inspectionRequired ? 'Required' : '', p.closeReason,
+        ]),
+        statusColumn: 17, tones: details.map(({ p }) => sampleProcessTone(p)), dateColumns: [6, 7, 8, 9], numberColumns: [13, 14, 15],
+        widths: [16, 20, 26, 18, 10, 12, 12, 12, 12, 11, 11, 11, 12, 11, 11, 8, 24, 10, 28],
+      },
+    });
+    return { buffer, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', fileName: `sample-tna-sheet-${data.today}.xlsx` };
   }
 
   private async companyName(companyId: string) {

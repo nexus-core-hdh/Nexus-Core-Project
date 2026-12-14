@@ -5,7 +5,8 @@ import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { searchCustomerAccounts } from '../plm/plm-customer-account';
 import { cardOfLegacyCompanySql, companyBranchIds } from '../plm/plm-card-scope';
-import { toDayNumber } from '../plm/sample-flow-schedule';
+import { parsePreviousOrderNo, toDayNumber } from '../plm/sample-flow-schedule';
+import { replanFollowers, replanVersion, type ReplanTask } from '../plm/replan-followers';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { LegacyCompanyContext } from './legacy-company-context.service';
 import { sanitizeRawRow } from './raw-row.util';
@@ -37,6 +38,10 @@ import {
 //                     recorded by hand on the order's process (status + round, Submit / Approved date — migration
 //                     20261213000000_production_tna_milestones). A process WITH production entries refuses it: its
 //                     actuals stay Production Tracking's. Order remarks live on the assignment.
+//   Re-plan           (user decision 2026-12-14) "Re-plan following processes": when a process runs late, the
+//                     not-started processes after it (Previous Order No.) move forward in the Production Plan, keeping
+//                     their working-day durations — only after the user confirms the preview (plm/replan-followers.ts).
+//                     Actual dates and the TNA's own generated dates (history) are never changed.
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const text = (v: unknown) => (v == null || String(v).trim() === '' ? null : String(v).trim());
@@ -579,6 +584,76 @@ export class ProductionTnaService {
       }, tx);
     });
     return { message: 'Remarks saved' };
+  }
+
+  // ─────────────────────────────── Re-plan following processes ───────────────────────────────
+
+  /** The order's processes as the re-plan rule sees them (live Production Plan dates, actuals, plan row link). */
+  private async replanState(assignmentId: number) {
+    const ctx = await this.ctx();
+    const [a] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT w.id, w."workOrderId"::int AS "workOrderId" FROM "WorkOrderTna" w JOIN "MA_WorkOrder" wo ON wo."RecId" = w."workOrderId"
+      WHERE w.id = ${assignmentId} AND wo."CompanyId" = ${ctx.legacyCompanyId} AND w."removedAt" IS NULL`);
+    if (!a) throw new NotFoundException('TNA assignment not found');
+    const report = await this.tracking_({ workOrderId: a.workOrderId });
+    const order = report.orders.find((o) => o.assignmentId === assignmentId);
+    if (!order) throw new NotFoundException('TNA assignment not found');
+    const plans = await this.prisma.$queryRaw<{ id: number; planId: number | null }[]>(Prisma.sql`
+      SELECT l.id, l."planId"::int AS "planId" FROM "WorkOrderTnaLine" l
+      JOIN "MA_WorkOrderPlan" pl ON pl."RecId" = l."planId" AND COALESCE(pl."IsDeleted", 0) = 0
+      WHERE l."assignmentId" = ${assignmentId}`);
+    const planOf = new Map(plans.map((p) => [Number(p.id), p.planId == null ? null : Number(p.planId)]));
+    const tasks: (ReplanTask & { planId: number | null; name: string })[] = order.lines.map((l) => ({
+      key: String(l.id), itemNo: l.itemNo, previousItemNo: parsePreviousOrderNo(l.previousOrderNo),
+      plannedStart: l.plannedStart, plannedEnd: l.plannedEnd, actualStart: l.actualStart, actualEnd: l.actualEnd, completed: l.status === 'completed',
+      editable: l.inPlan && planOf.get(l.id) != null, planId: planOf.get(l.id) ?? null, name: l.processName,
+    }));
+    const workingDays = await this.calendar.workingDays(ctx.companyId);
+    return { ctx, order, tasks, today: report.today, workingDays };
+  }
+
+  private replanResult(st: Awaited<ReturnType<ProductionTnaService['replanState']>>) {
+    const { changes, projectedFinish } = replanFollowers(st.tasks, st.today, st.workingDays);
+    const name = new Map(st.tasks.map((t) => [t.itemNo, t.name]));
+    return {
+      assignmentId: st.order.assignmentId, workOrderNo: st.order.workOrderNo, tnaNo: st.order.tnaNo, today: st.today, deliveryDate: st.order.deliveryDate,
+      version: replanVersion(st.tasks), projectedFinish,
+      lateForDelivery: !!st.order.deliveryDate && !!projectedFinish && projectedFinish > st.order.deliveryDate,
+      changes: changes.map((c) => ({ ...c, lineId: Number(c.key), processName: name.get(c.itemNo) ?? null, afterName: name.get(c.after) ?? null })),
+    };
+  }
+
+  /** What "Re-plan following processes" would move (nothing is written). */
+  async previewReplan(assignmentId: number) {
+    return this.replanResult(await this.replanState(assignmentId));
+  }
+
+  /** Writes the previewed dates into the Work Order's Production Plan. Refused (409) when the dates changed since. */
+  async applyReplan(assignmentId: number, body: { version?: unknown }, userId: string) {
+    const version = text(body?.version);
+    if (!version) throw new BadRequestException('Preview the re-plan first');
+    const userInt = Number(userId) || 1; // the legacy tables' integer user stamp (Production Plan's convention)
+    return this.prisma.$transaction(async (tx) => {
+      const before = await this.replanState(assignmentId);
+      await tx.$queryRaw(Prisma.sql`SELECT 1 FROM "MA_WorkOrder" WHERE "RecId" = ${before.order.workOrderId} FOR UPDATE`);
+      const st = await this.replanState(assignmentId);
+      const result = this.replanResult(st);
+      if (result.version !== version) throw new ConflictException({ message: 'The dates changed since the preview. Review the re-plan again.', preview: result });
+      if (!result.changes.length) return { ...result, applied: 0 };
+      const planOf = new Map(st.tasks.map((t) => [t.key, t.planId]));
+      for (const c of result.changes) {
+        const planId = planOf.get(c.key);
+        if (planId == null) continue;
+        await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderPlan" SET "StartDate" = ${c.to.start}::date, "EndDate" = ${c.to.end}::date, "UpdatedAt" = now(), "UpdatedBy" = ${userInt}
+          WHERE "RecId" = ${planId}`);
+      }
+      await this.audit.record({
+        userId, companyId: st.ctx.companyId, screenKey: AUDIT_SCREEN, entityType: 'WorkOrderTna', entityId: String(assignmentId), action: 'replan',
+        documentNo: st.order.workOrderNo, before: { plan: result.changes.map((c) => ({ process: c.processName, ...c.from })) },
+        after: { plan: result.changes.map((c) => ({ process: c.processName, ...c.to })) },
+      }, tx);
+      return { ...result, applied: result.changes.length };
+    });
   }
 
   // ─────────────────────────────── TNA vs Actual ───────────────────────────────

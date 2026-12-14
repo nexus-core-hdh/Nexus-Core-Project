@@ -202,6 +202,39 @@ describe('Production TNA (test database)', () => {
     assert.ok(r.workingDays.length > 0 && r.workingDays.every((d: number) => d >= 0 && d <= 6), "the company working days come with the report (Gantt shading)");
   });
 
+  test('Re-plan: a late process pushes the not-started followers in the Production Plan (preview, then confirm); actuals and started processes never move', async () => {
+    const o = await trackingOf(wo1.id);
+    const assignmentId = o.assignmentId;
+    const planBefore = await planOf(wo1.id);
+    const prodBefore = await productionCount();
+    const p: any = await asA(() => tna.previewReplan(assignmentId));
+    // Knitting is done, Sewing is running past its end (projected to finish today), Packing hasn't started → only Packing moves.
+    assert.equal(p.changes.length, 1);
+    assert.match(p.changes[0].processName, /^Packing/); assert.match(p.changes[0].afterName, /^Sewing/);
+    const [c] = p.changes;
+    assert.ok(c.to.start > day(0) && c.to.end >= c.to.start && c.shiftDays > 0);
+    assert.deepEqual(await planOf(wo1.id), planBefore, 'the preview writes nothing');
+    await assert.rejects(asA(() => tna.applyReplan(assignmentId, {}, USER)), /Preview the re-plan first/);
+    await assert.rejects(asA(() => tna.applyReplan(assignmentId, { version: 'stale' }, USER)), (e: any) => e.status === 409 && !!e.response?.preview);
+    await assert.rejects(asB(() => tna.previewReplan(assignmentId)), /not found/);
+    await assert.rejects(asB(() => tna.applyReplan(assignmentId, { version: p.version }, USER)), /not found/);
+    const r: any = await asA(() => tna.applyReplan(assignmentId, { version: p.version }, USER));
+    assert.equal(r.applied, 1);
+    const plan = await planOf(wo1.id);
+    const byProc = (rows: any[]) => new Map(rows.map((x) => [x.processId, [x.start, x.end]]));
+    assert.deepEqual(byProc(plan).get(pack), [c.to.start, c.to.end]);
+    assert.deepEqual(byProc(plan).get(knit), byProc(planBefore).get(knit));
+    assert.deepEqual(byProc(plan).get(sew), byProc(planBefore).get(sew), 'a started process keeps its planned dates');
+    assert.equal(await productionCount(), prodBefore, 'no production entry is written or changed');
+    const after = await trackingOf(wo1.id);
+    assert.deepEqual(after.lines.map((l: any) => [l.actualStart, l.actualEnd]), o.lines.map((l: any) => [l.actualStart, l.actualEnd]), 'actual dates never change');
+    assert.equal(after.lines[2].plannedStart, c.to.start, 'the TNA screens read the moved plan');
+    const audits = await prisma.$queryRaw<any[]>`SELECT count(*)::int AS n FROM "AuditLog" WHERE "entityType" = 'WorkOrderTna' AND "entityId" = ${String(assignmentId)} AND action = 'replan'`;
+    assert.equal(audits[0].n, 1);
+    assert.equal((await asA(() => tna.previewReplan(assignmentId))).changes.length, 0, 'nothing left to move');
+    await assert.rejects(asA(() => tna.applyReplan(assignmentId, { version: p.version }, USER)), (e: any) => e.status === 409, 'the same preview can\'t be applied twice');
+  });
+
   test('10. a second order on the same TNA is independent; an existing hand-entered plan is replaced only after confirmation, its quantity kept', async () => {
     wo2 = await asA(() => order());
     await asA(() => plans.save(wo2.id, [{ processId: sew, start: day(1), end: day(2), quantity: 777 }, { processId: extra, start: day(1), end: day(3) }], USER));
@@ -347,7 +380,7 @@ describe('Production TNA (test database)', () => {
   test('12b. permissions: every route declares its production-tna right', () => {
     const want: Record<string, string> = {
       refs: 'read', tracking: 'read', list: 'read', get: 'read', preview: 'read',
-      create: 'create', update: 'update', assign: 'update', unassign: 'update', hold: 'update', milestone: 'update', remarks: 'update', remove: 'delete', exportSheet: 'read',
+      create: 'create', update: 'update', assign: 'update', unassign: 'update', hold: 'update', milestone: 'update', remarks: 'update', remove: 'delete', exportSheet: 'read', replanPreview: 'read', replan: 'update',
     };
     for (const [method, action] of Object.entries(want)) {
       const perms = Reflect.getMetadata(PERMISSIONS_KEY, (ProductionTnaController.prototype as any)[method]);

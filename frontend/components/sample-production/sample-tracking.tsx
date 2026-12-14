@@ -27,8 +27,9 @@ import {
   type FlowDetail, type FlowStatus, type Kpis, type ProcessState, type ProcessView, type RegisterCharts, type RegisterFilters, type RegisterResult, type SampleProductionAccess,
 } from "@/lib/sample-production/api";
 import { loadSampleProductionAccess } from "@/lib/sample-production/nav";
+import { ReplanDialog, sampleReplanProps } from "@/components/production-tracking/replan-dialog";
 import {
-  AlertTriangle, Box, CalendarCheck, CalendarDays, Check, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleDashed, ClipboardCheck, ClipboardList, Clock, Cog,
+  AlertTriangle, Box, CalendarCheck, CalendarClock, CalendarDays, Check, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleDashed, ClipboardCheck, ClipboardList, Clock, Cog,
   Eye, FileDown, FileSpreadsheet, Filter, History as HistoryIcon, Loader2, Lock, PackageCheck, PencilLine, PlayCircle, Printer, RefreshCw, RotateCcw, Search, Send, Shirt, ShieldCheck,
   SlidersHorizontal, Undo2, X, XCircle,
 } from "lucide-react";
@@ -98,7 +99,9 @@ const TYPE_CHIPS = [
 ];
 const typeChip = (name: string | null) => TYPE_CHIPS[[...(name ?? "")].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % TYPE_CHIPS.length];
 
-export function SampleTracking() {
+/** `focus`: a sample chosen on the TNA Sheet / Gantt tab (sample-tracking-tabs.tsx) — shown in the detail panel.
+ *  `reloadKey`: bumped when those tabs changed a flow (Re-plan), so the list reloads. */
+export function SampleTracking({ focus, reloadKey = 0 }: { focus?: { flowId: string; n: number } | null; reloadKey?: number } = {}) {
   const params = useWorkspaceSearchParams();
   const [access, setAccess] = useState<SampleProductionAccess | null>(null);
   const [filters, setFilters] = useState<RegisterFilters>({ page: 1, pageSize: 10 });
@@ -125,7 +128,8 @@ export function SampleTracking() {
     catch (e: any) { setError({ message: errMsg(e), status: e?.status }); }
     finally { setLoading(false); }
   }, [filters]);
-  useEffect(() => { if (access?.read) void load(); }, [access, load]);
+  useEffect(() => { if (access?.read) void load(); }, [access, load, reloadKey]);
+  useEffect(() => { if (focus) setFlowId(focus.flowId); }, [focus?.n]); // eslint-disable-line react-hooks/exhaustive-deps
   // The first sample is shown when nothing was chosen yet.
   useEffect(() => { if (!flowId && data?.rows.length) setFlowId(data.rows[0].flowId); }, [data, flowId]);
 
@@ -342,7 +346,7 @@ export function SampleTracking() {
         </div>
 
         <div className="xl:sticky xl:top-4">
-          {flowId ? <FlowPanel key={flowId} flowId={flowId} access={access} onClose={() => setFlowId(null)} onChanged={() => void load()} />
+          {flowId ? <FlowPanel key={`${flowId}:${reloadKey}`} flowId={flowId} access={access} onClose={() => setFlowId(null)} onChanged={() => void load()} />
             : <div className="rounded-xl border border-dashed bg-card p-10 text-center text-sm text-muted-foreground">Choose a sample to see its production.</div>}
         </div>
       </div>
@@ -483,6 +487,7 @@ function FlowPanel({ flowId, access, onClose, onChanged }: { flowId: string; acc
   const [error, setError] = useState<string | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [tab, setTab] = useState("overview");
+  const [replan, setReplan] = useState(false);
 
   const load = useCallback(async () => {
     try { setD(await sampleProductionApi.detail(flowId)); setError(null); } catch (e: any) { setError(errMsg(e)); }
@@ -551,6 +556,7 @@ function FlowPanel({ flowId, access, onClose, onChanged }: { flowId: string; acc
 
   return (
     <div className="flex flex-col gap-4" data-flow-panel={flowId}>
+      {replan ? <ReplanDialog open onOpenChange={(o) => !o && setReplan(false)} {...sampleReplanProps(flowId, d.card?.sampleNumber ?? "Sample")} canApply={access.plan} onApplied={() => { void load(); onChanged(); }} /> : null}
       <section className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 shadow-sm" aria-label="Sample production detail">
         <div className="flex items-start gap-3">
           <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-slate-900/90 text-white dark:bg-slate-700"><Shirt className="h-9 w-9" /></div>
@@ -565,6 +571,12 @@ function FlowPanel({ flowId, access, onClose, onChanged }: { flowId: string; acc
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {d.flow.status === "active" && ov.status !== "completed" ? (
+              <Button size="sm" variant="outline" className={cn("h-8", ov.delayed && "border-amber-400 text-amber-800 hover:text-amber-900 dark:text-amber-300")} onClick={() => setReplan(true)}
+                title="Move the not-started processes after a late one (preview first)" data-replan-open>
+                <CalendarClock className="mr-1 h-3.5 w-3.5" />Re-plan
+              </Button>
+            ) : null}
             {d.card ? <Button size="icon" variant="ghost" className="h-8 w-8" title="Open Sample Card" aria-label="Open Sample Card" onClick={() => navigateOrOpenTab(router, `/plm/sample-cards?id=${d.card!.id}&mode=edit`)}><Eye className="h-4 w-4" /></Button> : null}
             <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="Close" onClick={onClose}><X className="h-4 w-4" /></Button>
           </div>

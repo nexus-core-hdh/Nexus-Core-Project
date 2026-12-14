@@ -63,9 +63,9 @@ export type ExportFilters = Omit<RegisterFilters, "page" | "pageSize" | "sort" |
 
 /** The server's Excel / PDF of the samples under these filters (or just `flowIds`). A PDF can go to an already-open
  *  tab (opened inside the click so pop-up blockers allow it) for printing; otherwise the file downloads. */
-async function exportFile(f: ExportFilters, format: "xlsx" | "pdf", tab?: Window | null) {
+async function exportFile(f: ExportFilters, format: "xlsx" | "pdf", tab?: Window | null, path = "/export") {
   const token = typeof window !== "undefined" ? localStorage.getItem("auth_token") : null;
-  const res = await fetch(`${API_BASE}${SP}/export${qs({ ...f, format } as Record<string, unknown>)}`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, cache: "no-store" });
+  const res = await fetch(`${API_BASE}${SP}${path}${qs({ ...f, ...(path === "/export" ? { format } : {}) } as Record<string, unknown>)}`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, cache: "no-store" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ message: "Export failed" }));
     throw Object.assign(new Error(err.message || "Export failed"), { status: res.status });
@@ -87,8 +87,24 @@ async function printFile(f: ExportFilters) {
   try { await exportFile(f, "pdf", tab); } catch (e) { tab.close(); throw e; }
 }
 
+/** One process of a sample on the TNA Sheet / Gantt (GET /plm/sample-production/tna). */
+export interface TnaProcess {
+  id: string; itemNo: number; previousItemNo: number | null; processId: string | null; processCode: string | null; name: string; department: string | null;
+  unitCode: string | null; plannedQty: number | null; good: number; pending: number | null; plannedStart: string | null; plannedEnd: string | null;
+  actualStart: string | null; actualEnd: string | null; plannedDuration: number | null; actualDuration: number | null; state: ProcessState;
+  delayed: boolean; delayDays: number; completion: number; latestInspection: "pass" | "fail" | null; inspectionRequired: boolean; closeReason: string | null;
+}
+export type TnaSample = RegisterRow & { processes: TnaProcess[] };
+export interface TnaResult { today: string; workingDays: number[]; truncated: boolean; samples: TnaSample[] }
+export interface ReplanChange { key: string; taskId: string; itemNo: number; after: number; processName: string | null; afterName: string | null; from: { start: string; end: string }; to: { start: string; end: string }; shiftDays: number }
+export interface SampleReplan { flowId: string; today: string; version: string; sampleNumber: string | null; active: boolean; deliveryDate: { from: string | null; to: string | null }; changes: ReplanChange[]; applied?: number }
+
 export const sampleProductionApi = {
   exportFile,
+  tna: (f: ExportFilters) => api.get<TnaResult>(`${SP}/tna${qs(f as Record<string, unknown>)}`),
+  exportTnaSheet: (f: ExportFilters) => exportFile(f, "xlsx", null, "/tna/export"),
+  replanPreview: (flowId: string) => api.post<SampleReplan>(`${SP}/flows/${flowId}/replan/preview`, {}),
+  replan: (flowId: string, version: string) => api.post<SampleReplan>(`${SP}/flows/${flowId}/replan`, { version }),
   printFile,
   access: () => api.get<SampleProductionAccess>(`${SP}/access`),
   register: (f: RegisterFilters) => api.get<RegisterResult>(`${SP}/flows${qs(f as Record<string, unknown>)}`),

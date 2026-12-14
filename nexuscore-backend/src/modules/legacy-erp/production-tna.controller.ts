@@ -11,7 +11,7 @@ import { ProductionTnaExportService } from './production-tna-export.service';
 // permission catalog at startup and granted to the "Full access" role; grantable per role from Roles & Permissions:
 //   production-tna:read    open TNAs, lookups, TNA vs Actual
 //   production-tna:create  new TNA
-//   production-tna:update  edit a TNA, assign it to a Production Order / remove the assignment, On Hold, TNA Sheet milestones / remarks
+//   production-tna:update  edit a TNA, assign it to a Production Order / remove the assignment, On Hold, TNA Sheet milestones / remarks, re-plan
 //   production-tna:delete  delete a TNA (refused while any order uses or used it)
 // Company isolation: every query goes through the caller's legacy company (currentLegacyCompany), so another
 // company's TNA / Work Order answers 404. Static routes come before ':id'.
@@ -86,6 +86,14 @@ export class ProductionTnaController {
   @Put('assignment-lines/:id/milestone') @Permissions(TNA_UPDATE)
   milestone(@Param('id', ParseIntPipe) id: number, @Body() body: Record<string, unknown>, @CurrentUser('id') userId: string) {
     return this.svc.setMilestone(id, body ?? {}, userId);
+  }
+
+  @Post('assignments/:id/replan/preview') @Permissions(TNA_READ)
+  replanPreview(@Param('id', ParseIntPipe) id: number) { return this.svc.previewReplan(id); }
+
+  @Post('assignments/:id/replan') @Permissions(TNA_UPDATE)
+  replan(@Param('id', ParseIntPipe) id: number, @Body() body: { version?: string }, @CurrentUser('id') userId: string) {
+    return this.svc.applyReplan(id, body ?? {}, userId);
   }
 
   @Put('assignments/:id/remarks') @Permissions(TNA_UPDATE)

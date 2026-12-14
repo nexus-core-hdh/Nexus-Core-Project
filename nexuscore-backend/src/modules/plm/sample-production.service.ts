@@ -1,7 +1,11 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CompanyCalendarService } from '../company/company-calendar.service';
+import { replanFollowers, replanVersion, type ReplanTask } from './replan-followers';
+import { fromDayNumber, toDayNumber } from './sample-flow-schedule';
+import { addWorkingDays, isWorkingDay } from './working-days';
 
 import { readFlowColorways } from './sample-flow-colorway';
 import { customerAccountLinkReady, readCustomerAccounts } from './plm-customer-account';
@@ -56,6 +60,8 @@ const rule = <T>(fn: () => T): T => {
   try { return fn(); } catch (e) { if (e instanceof RuleError) throw new BadRequestException(e.message); throw e; }
 };
 
+/** The most samples the TNA Sheet / Gantt Chart load at once (narrow the filters for others). */
+export const SAMPLE_TNA_MAX = 300;
 export const REGISTER_STATUSES = ['not-started', 'in-production', 'completed', 'blocked', 'delayed', 'awaiting-receipt'] as const;
 export type RegisterStatus = (typeof REGISTER_STATUSES)[number];
 
@@ -76,7 +82,10 @@ interface FlowState {
 
 @Injectable()
 export class SampleProductionService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly calendar: CompanyCalendarService;
+  constructor(private readonly prisma: PrismaService, @Optional() calendar?: CompanyCalendarService) {
+    this.calendar = calendar ?? new CompanyCalendarService(prisma);
+  }
 
   private async branches(companyId: string) {
     return (await this.prisma.branch.findMany({ where: { companyId }, select: { id: true } })).map((b) => b.id);
@@ -277,7 +286,8 @@ export class SampleProductionService {
     const ids = Prisma.join(flowIds);
     const tasks = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT t."flowId", t.id, t."itemNo", t."previousItemNo", t.status, t."plannedQty", t."unitCode", t."inspectionRequired",
-             t."plannedStart", t."plannedEnd", t."actualStart", t."actualEnd", t."closeReason", t.explanation, p.name AS "processName", d.name AS "departmentName"
+             t."plannedStart", t."plannedEnd", t."actualStart", t."actualEnd", t."closeReason", t.explanation, p.name AS "processName", d.name AS "departmentName",
+             t."processId", p.code AS "processCode"
       FROM "SampleFlowTask" t LEFT JOIN "ProcessCard" p ON p.id = t."processId" LEFT JOIN "DepartmentCard" d ON d.id = p."departmentId"
       WHERE t."flowId" IN (${ids}) AND t.status <> 'cancelled'`);
     const entries = await this.prisma.$queryRaw<any[]>(Prisma.sql`
@@ -291,6 +301,7 @@ export class SampleProductionService {
       id: t.id, itemNo: t.itemNo, previousItemNo: t.previousItemNo, status: t.status, plannedQty: numOrNull(t.plannedQty), unitCode: t.unitCode,
       inspectionRequired: !!t.inspectionRequired, plannedStart: day(t.plannedStart)!, plannedEnd: day(t.plannedEnd)!, actualStart: day(t.actualStart),
       actualEnd: day(t.actualEnd), closeReason: t.closeReason, processName: t.processName, departmentName: t.departmentName, explanation: t.explanation,
+      processId: t.processId, processCode: t.processCode,
     } as any);
     for (const e of entries) out.get(e.flowId)!.entries.push({ taskId: e.taskId, inputQty: num(e.i), goodQty: num(e.g), rejectedQty: num(e.r), reworkQty: num(e.w), id: '', n: e.n } as any);
     for (const h of handovers) out.get(h.flowId)!.handovers.push({ fromTaskId: h.fromTaskId, toTaskId: h.toTaskId, qty: num(h.qty), status: h.status, receivedQty: numOrNull(h.receivedQty), acceptedQty: numOrNull(h.acceptedQty), rejectedQty: numOrNull(h.rejectedQty) } as any);
@@ -337,6 +348,104 @@ export class SampleProductionService {
       LEFT JOIN "User" u ON u.id = a."actorId"
       WHERE a."flowId" IN (${IDS}) ORDER BY a.at`);
     return { reg, processes, entries, handovers, inspections, audit };
+  }
+
+  /** TNA Sheet / Gantt Chart (user decision 2026-12-14): the register's samples (same filters, up to SAMPLE_TNA_MAX)
+   *  with every process's planned and actual dates, status, delay and completion. Read-only; company-scoped through
+   *  register(). Actuals come from the daily entries / Complete, as everywhere in Sample Production. */
+  async tna(user: User, q: RegisterQuery) {
+    const reg = await this.register(user, { ...q, page: 1, pageSize: 'all' });
+    const rows = reg.rows.slice(0, SAMPLE_TNA_MAX);
+    const today = reg.today ?? localToday();
+    const states = await this.batchStates(rows.map((r) => r.flowId));
+    const workingDays = await this.calendar.workingDays(user.companyId);
+    const span = (a: string | null, b: string | null) => {
+      const x = toDayNumber(a); const y = toDayNumber(b);
+      if (x == null || y == null) return null;
+      let n = 0;
+      for (let d = x + 1; d <= y; d++) if (isWorkingDay(d, workingDays)) n++;
+      return n;
+    };
+    return {
+      today, workingDays, truncated: reg.rows.length > SAMPLE_TNA_MAX,
+      samples: rows.map((r) => {
+        const st = states.get(r.flowId)!;
+        const sums = summarizeTasks(st.tasks, st.entries, st.handovers, st.inspections, today);
+        return {
+          ...r,
+          processes: [...st.tasks].sort((a, b) => a.itemNo - b.itemNo).map((t: any) => {
+            const x = sums.get(t.id)!;
+            const completed = x.state === 'completed';
+            return {
+              id: t.id, itemNo: t.itemNo, previousItemNo: t.previousItemNo, processId: t.processId ?? null, processCode: t.processCode ?? null,
+              name: t.processName ?? t.explanation ?? `Item ${t.itemNo}`, department: t.departmentName ?? null, unitCode: t.unitCode, plannedQty: t.plannedQty,
+              good: x.good, pending: x.pending, plannedStart: t.plannedStart, plannedEnd: t.plannedEnd, actualStart: t.actualStart, actualEnd: t.actualEnd,
+              plannedDuration: span(t.plannedStart, t.plannedEnd), actualDuration: completed ? span(t.actualStart, t.actualEnd) : null,
+              state: x.state, delayed: x.delayed, delayDays: x.delayDays, completion: Math.round(x.progress * 10000) / 100,
+              latestInspection: x.latestInspection, inspectionRequired: !!t.inspectionRequired, closeReason: t.closeReason ?? null,
+            };
+          }),
+        };
+      }),
+    };
+  }
+
+  // ── Re-plan following processes (user decision 2026-12-14: preview, then confirm) ──
+  // A late process pushes the not-started processes after it (Previous Order No.) forward, keeping their working-day
+  // durations (replan-followers.ts); the flow's Delivery follows (first working day after the last end). Actual dates
+  // are never changed; started / completed processes keep their planned dates. Only the active flow.
+
+  private async replanOf(s: FlowState, companyId: string) {
+    const today = localToday();
+    const sums = this.summaries(s, today);
+    const tasks: (ReplanTask & { name: string })[] = s.tasks.map((t) => ({
+      key: t.id, itemNo: t.itemNo, previousItemNo: t.previousItemNo, plannedStart: t.plannedStart, plannedEnd: t.plannedEnd,
+      actualStart: t.actualStart, actualEnd: t.actualEnd, completed: sums.get(t.id)!.state === 'completed', editable: true,
+      name: t.processName ?? t.explanation ?? `Item ${t.itemNo}`,
+    }));
+    const workingDays = await this.calendar.workingDays(companyId);
+    const { changes } = replanFollowers(tasks, today, workingDays);
+    const moved = new Map(changes.map((c) => [c.key, c.to]));
+    const lastEnd = Math.max(...tasks.map((t) => toDayNumber(moved.get(t.key)?.end ?? t.plannedEnd) ?? -Infinity));
+    const deliveryDate = Number.isFinite(lastEnd) ? fromDayNumber(addWorkingDays(lastEnd, 1, workingDays)) : s.flow.deliveryDate;
+    const name = new Map(tasks.map((t) => [t.itemNo, t.name]));
+    return {
+      flowId: s.flow.id, today, version: replanVersion(tasks),
+      deliveryDate: { from: s.flow.deliveryDate, to: changes.length && deliveryDate && (!s.flow.deliveryDate || deliveryDate > s.flow.deliveryDate) ? deliveryDate : s.flow.deliveryDate },
+      changes: changes.map((c) => ({ ...c, taskId: c.key, processName: name.get(c.itemNo) ?? null, afterName: name.get(c.after) ?? null })),
+    };
+  }
+
+  async previewReplan(user: User, flowId: string) {
+    await assertSampleProduction(this.prisma);
+    const [row] = await this.prisma.$queryRaw<{ branchId: string; status: string }[]>(Prisma.sql`SELECT "branchId", status FROM "SampleFlow" WHERE id = ${flowId}`);
+    if (!row || !(await this.branches(user.companyId)).includes(row.branchId)) throw new NotFoundException('Sampling flow not found');
+    const s = await this.loadState(this.prisma, flowId);
+    const sample = await this.prisma.sampleCard.findUnique({ where: { id: s.flow.sampleCardId }, select: { sampleNumber: true } });
+    return { ...(await this.replanOf(s, user.companyId)), sampleNumber: sample?.sampleNumber ?? null, active: row.status === 'active' };
+  }
+
+  async applyReplan(user: User, flowId: string, dto: { version?: unknown }) {
+    await assertSampleProduction(this.prisma);
+    const version = String(dto?.version ?? '').trim();
+    if (!version) throw new BadRequestException('Preview the re-plan first');
+    return this.prisma.$transaction(async (tx) => {
+      const s = await this.lockFlow(tx, flowId, user);
+      const r = await this.replanOf(s, user.companyId);
+      if (r.version !== version) throw new ConflictException({ message: 'The dates changed since the preview. Review the re-plan again.', preview: r });
+      if (!r.changes.length) return { ...r, applied: 0 };
+      for (const c of r.changes) {
+        await tx.$executeRaw(Prisma.sql`UPDATE "SampleFlowTask" SET "plannedStart" = ${c.to.start}::date, "plannedEnd" = ${c.to.end}::date, "updatedAt" = now() WHERE id = ${c.taskId} AND "flowId" = ${flowId}`);
+      }
+      if (r.deliveryDate.to && r.deliveryDate.to !== r.deliveryDate.from) {
+        await tx.$executeRaw(Prisma.sql`UPDATE "SampleFlow" SET "deliveryDate" = ${r.deliveryDate.to}::date, "updatedAt" = now() WHERE id = ${flowId}`);
+      }
+      await this.audit(tx, flowId, null, 'replan', {
+        moved: r.changes.map((c) => ({ process: c.processName, itemNo: c.itemNo, after: c.afterName, from: c.from, to: c.to, shiftDays: c.shiftDays })),
+        deliveryDate: r.deliveryDate,
+      }, user);
+      return { ...r, applied: r.changes.length };
+    });
   }
 
   async detail(user: User, flowId: string) {
