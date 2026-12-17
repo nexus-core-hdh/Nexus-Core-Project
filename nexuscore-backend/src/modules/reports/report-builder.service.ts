@@ -598,6 +598,24 @@ export class ReportBuilderService {
     return this.execute(def.module, { ...def, filters: def.filters as any, columns: def.columns as any, sorting: def.sorting as any }, params, user, limit, def.id);
   }
 
+  /** A saved report's prompt filters (asked when it runs) with their field label and type — what a Scheduled Report
+   *  stores answers for. Fields that no longer exist are left out (running ignores them too). */
+  async prompts(module: string, id: string, user: ReportUser) {
+    const def = await this.get(module, id, user);
+    const filters = ((def.filters as any) ?? []) as ReportFilter[];
+    const asked = filters.filter((f) => f?.prompt);
+    if (!asked.length) return [];
+    const source = await this.resolveSource(def.module, def.dataSource, asked.map((f) => String(f.field)));
+    const byKey = new Map((source?.fields ?? []).map((f) => [f.key, f]));
+    return asked
+      .filter((f) => byKey.has(f.field))
+      .map((f) => ({
+        id: f.id, field: f.field, label: byKey.get(f.field)!.label, type: byKey.get(f.field)!.type,
+        operator: f.operator, operatorLabel: OPERATOR_LABEL[f.operator] ?? f.operator,
+        needsValue: !VALUELESS_OPERATORS.has(f.operator), needsSecondValue: f.operator === 'between',
+      }));
+  }
+
   /** Runs an unsaved definition — the builder's live preview. */
   async preview(module: string, input: ReportDefinitionInput, params: ReportParams, user: ReportUser) {
     // A preview must not require a name or values for prompt filters yet.

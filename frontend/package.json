@@ -57,6 +57,7 @@
     "test:receipt-vat-defaults-browser": "node --test scripts/receipt-vat-defaults.browser.test.mjs",
     "test:po-vat-browser": "node --test scripts/po-vat.browser.test.mjs",
     "test:production-tracking-browser": "node --test scripts/production-tracking.browser.test.mjs",
+    "test:email-schedules-browser": "node --test scripts/email-schedules.browser.test.mjs",
     "test:vat-rules": "node --test scripts/vat-rules.test.mjs"
   },
   "dependencies": {

@@ -19,6 +19,7 @@ export const GENERATED_WORKSPACE_MODULES: WorkspaceModule[] = [
   { path: "/collaboration/documents", Component: dynamic(() => import("@/app/[company]/(auth)/collaboration/documents/page"), { ssr: false }) },
   { path: "/collaboration/feed", Component: dynamic(() => import("@/app/[company]/(auth)/collaboration/feed/page"), { ssr: false }) },
   { path: "/collaboration/work-groups", Component: dynamic(() => import("@/app/[company]/(auth)/collaboration/work-groups/page"), { ssr: false }) },
+  { path: "/communication/email-accounts", Component: dynamic(() => import("@/app/[company]/(auth)/communication/email-accounts/page"), { ssr: false }) },
   { path: "/crm", Component: dynamic(() => import("@/app/[company]/(auth)/crm/page"), { ssr: false }) },
   { path: "/crm/contacts", Component: dynamic(() => import("@/app/[company]/(auth)/crm/contacts/page"), { ssr: false }) },
   { path: "/crm/customers", Component: dynamic(() => import("@/app/[company]/(auth)/crm/customers/page"), { ssr: false }) },
@@ -288,6 +289,7 @@ export const GENERATED_WORKSPACE_MODULES: WorkspaceModule[] = [
   { path: "/production-tracking/orders", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/orders/page"), { ssr: false }) },
   { path: "/production-tracking/tna", Component: dynamic(() => import("@/app/[company]/(auth)/production-tracking/tna/page"), { ssr: false }) },
   { path: "/project-list", Component: dynamic(() => import("@/app/[company]/(auth)/project-list/page"), { ssr: false }) },
+  { path: "/reports/scheduled-reports", Component: dynamic(() => import("@/app/[company]/(auth)/reports/scheduled-reports/page"), { ssr: false }) },
   { path: "/widgets/ecommerce", Component: dynamic(() => import("@/app/[company]/(auth)/widgets/ecommerce/page"), { ssr: false }) },
   { path: "/widgets/fitness", Component: dynamic(() => import("@/app/[company]/(auth)/widgets/fitness/page"), { ssr: false }) },
 ];

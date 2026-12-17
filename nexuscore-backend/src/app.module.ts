@@ -57,6 +57,8 @@ import { GeneralSettingsModule } from './modules/general-settings/general-settin
 import { UploadModule } from './modules/upload/upload.module';
 import { AiAssistantModule } from './modules/ai-assistant/ai-assistant.module';
 import { AuditModule } from './modules/audit/audit.module';
+import { EmailModule } from './modules/email/email.module';
+import { ReportSchedulesModule } from './modules/report-schedules/report-schedules.module';
 
 @Module({
   imports: [
@@ -121,6 +123,8 @@ import { AuditModule } from './modules/audit/audit.module';
 
     // Migrated SQL Server ERP schema (raw SQL via PrismaService, tables not in schema.prisma)
     LegacyErpModule,
+    EmailModule,
+    ReportSchedulesModule,
 
     // Centralized General Settings -> Approval Configuration framework
     ApprovalModule,

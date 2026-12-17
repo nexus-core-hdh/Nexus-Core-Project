@@ -113,6 +113,7 @@ import { ModuleLauncher } from "./module-launcher";
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
 import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
 import { loadSampleProductionAccess, mergeSampleProductionModule } from "@/lib/sample-production/nav";
+import { loadCommunicationAccess, mergeCommunicationModule, NO_COMMUNICATION_ACCESS } from "@/lib/email/nav";
 import { moveToAdministration } from "./administration-screens";
 
 export type NavItem = {
@@ -712,6 +713,8 @@ export function NavMain() {
   React.useEffect(() => { let live = true; void loadProductionTrackingAccess().then((a) => { if (live) setPtRead(a.read); }); return () => { live = false; }; }, []);
   const [spRead, setSpRead] = React.useState(false);
   React.useEffect(() => { let live = true; void loadSampleProductionAccess().then((a) => { if (live) setSpRead(a.read); }); return () => { live = false; }; }, []);
+  const [commAccess, setCommAccess] = React.useState(NO_COMMUNICATION_ACCESS);
+  React.useEffect(() => { let live = true; void loadCommunicationAccess().then((a) => { if (live) setCommAccess(a); }); return () => { live = false; }; }, []);
 
   // Load menu items from API
   React.useEffect(() => {
@@ -845,8 +848,8 @@ export function NavMain() {
     // Production Tracking is merged after the user's sidebar selection (which predates it), so a user
     // allowed to read it always sees it — see lib/production-tracking/nav.ts.
     // Sample Management (PLM) the same way — see lib/sample-production/nav.ts.
-    return mergeSampleProductionModule(mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead), spRead);
-  }, [navItems, customEntityPages, selectedSidebarItems, ptRead, spRead]);
+    return mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead), spRead), commAccess);
+  }, [navItems, customEntityPages, selectedSidebarItems, ptRead, spRead, commAccess]);
 
   // Whether `pathname` falls anywhere inside a group's item tree — used only to give the
   // module trigger button (which opens the ModuleLauncher dialog, it never navigates directly)

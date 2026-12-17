@@ -96,6 +96,20 @@ async function bootstrap() {
     logger.warn(`Requirements permission seed skipped: ${(e as Error).message}`);
   }
 
+  // ── Email accounts: mailbox rights checked inside EmailAccountsService ───────
+  // email-accounts:view has no route of its own (the list adapts to the user's rights), so it is seeded here,
+  // with the other three, and granted to the system "Full access" role like every route permission.
+  try {
+    await app.get(RolesService).seedPermissions([
+      { module: 'email-accounts', action: 'view', description: 'See every email account of the company (never its credential)' },
+      { module: 'email-accounts', action: 'create', description: 'Connect email accounts' },
+      { module: 'email-accounts', action: 'update', description: 'Mailbox administrator: edit, test, set default and grant access on every email account; send from any' },
+      { module: 'email-accounts', action: 'delete', description: 'Disconnect email accounts' },
+    ], { grantToSystemRoles: true });
+  } catch (e) {
+    logger.warn(`Email account permission seed skipped: ${(e as Error).message}`);
+  }
+
   // ── RBAC: permission catalog + coverage ──────────────────────────────────────
   // Every permission a route requires (explicit @Permissions or controller @PermissionModule) is
   // upserted into the existing Permission catalog so administrators can grant it from the

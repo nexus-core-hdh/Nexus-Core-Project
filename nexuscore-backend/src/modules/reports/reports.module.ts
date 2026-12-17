@@ -15,5 +15,7 @@ import { REPORT_BUILDER_CONTROLLERS } from './report-builder.controller';
   imports: [AuditModule, LegacyErpModule, UploadModule, CostingModule],
   controllers: [ReportsController, ...REPORT_BUILDER_CONTROLLERS],
   providers: [ReportsService, ReportBuilderService, ReportExportService],
+  // Scheduled Reports (report-schedules module) generate saved reports through these.
+  exports: [ReportBuilderService, ReportExportService],
 })
 export class ReportsModule {}

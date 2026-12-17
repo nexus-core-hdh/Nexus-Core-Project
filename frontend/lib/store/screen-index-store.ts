@@ -7,6 +7,7 @@ import { transformMenuItem, mergeAdministrationExtras, type NavGroup, type NavIt
 import { mergeFinanceErpModule } from "@/lib/finance-erp/nav";
 import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/lib/production-tracking/nav";
 import { loadSampleProductionAccess, mergeSampleProductionModule } from "@/lib/sample-production/nav";
+import { loadCommunicationAccess, mergeCommunicationModule } from "@/lib/email/nav";
 import { flattenMenuTree, type ScreenEntry } from "@/lib/search/screen-index";
 
 // Matches the normalization `usePermissionCheck`/`usePermission` apply before
@@ -156,7 +157,8 @@ export const useScreenIndexStore = create<ScreenIndexState>((set, get) => ({
       // Production Tracking is also client-merged (no menu-items rows), shown only with production-tracking:read.
       const { read: canReadTracking } = await loadProductionTrackingAccess();
       const { read: canReadSamples } = await loadSampleProductionAccess();
-      const groups = mergeSampleProductionModule(mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking), canReadSamples);
+      const communication = await loadCommunicationAccess();
+      const groups = mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking), canReadSamples), communication);
 
       set({ rawEntries: flattenMenuTree(groups), rawGroups: groups, rawLoaded: true });
     } catch (error) {

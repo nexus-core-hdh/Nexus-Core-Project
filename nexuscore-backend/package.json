@@ -72,7 +72,8 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio",
     "prisma:seed": "ts-node prisma/seed.ts",
-    "fix:fabric-card-yarn-names": "ts-node scripts/fix-fabric-card-yarn-names.ts"
+    "fix:fabric-card-yarn-names": "ts-node scripts/fix-fabric-card-yarn-names.ts",
+    "test:report-schedules": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/report-schedules/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
