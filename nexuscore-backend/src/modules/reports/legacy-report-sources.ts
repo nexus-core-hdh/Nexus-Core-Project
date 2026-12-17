@@ -16,7 +16,7 @@ import type { ReportField, ReportFieldType, SqlReportSource } from './report-sou
 import { RECEIPT_TYPES, DIRECTION_CLASS } from '../legacy-erp/receipt-types.config';
 import { ORDER_TYPES } from '../legacy-erp/order-types.config';
 import { CONTRACT_TYPES } from '../legacy-erp/contract-types.config';
-import { stockOnHandSumSql } from '../legacy-erp/inventory-card.service';
+import { itemBaseUnitNameSql, stockOnHandSumSql, stockUnitPriceSql, stockValueSql } from '../legacy-erp/inventory-card.service';
 import { cardOfLegacyCompanyCondition } from '../plm/plm-card-scope';
 /** The request's legacy company inside a report query (set per transaction by the report builder). */
 const LEGACY_COMPANY = "current_setting('nexus.legacy_company_id')::int";
@@ -108,6 +108,8 @@ const INVENTORY_ITEMS: SqlReportSource = {
     ]),
     ...fields('Stock', [
       ['stockOnHand', 'Stock on Hand (Base Unit)', 'number', Prisma.sql`(${stockOnHandSumSql(Prisma.sql`i."RecId"`, Prisma.raw(LEGACY_COMPANY))})`],
+      ['stockUnitPrice', 'Stock Unit Price (per Base Unit)', 'number', stockUnitPriceSql(Prisma.sql`i."RecId"`, Prisma.raw(LEGACY_COMPANY))],
+      ['stockValue', 'Stock Value', 'number', stockValueSql(Prisma.sql`i."RecId"`, Prisma.raw(LEGACY_COMPANY))],
       ['receiptLines', 'Receipt Lines', 'number', `(SELECT count(*) FROM "IM_ReceiptItem" x JOIN "IM_Receipt" xr ON xr."RecId" = x."InventoryReceiptId" AND xr."IsDeleted" = 0 WHERE x."InventoryId" = i."RecId" AND x."IsDeleted" = 0)`],
       ['lastReceiptDate', 'Last Receipt Date', 'date', `(SELECT max(xr."ReceiptDate") FROM "IM_ReceiptItem" x JOIN "IM_Receipt" xr ON xr."RecId" = x."InventoryReceiptId" AND xr."IsDeleted" = 0 WHERE x."InventoryId" = i."RecId" AND x."IsDeleted" = 0)`],
     ]),
@@ -116,7 +118,12 @@ const INVENTORY_ITEMS: SqlReportSource = {
       ['group.name', 'Group', 'string', `g."GroupName"`],
       ['category.name', 'Category', 'string', `c."CategoryName"`],
     ]),
-    ...fields('Unit', [['unit.code', 'Unit', 'string', `u."UnitCode"`], ['unit.name', 'Unit Name', 'string', `u."UnitName"`]]),
+    // Unit = the item's Base Unit as the Inventory Card screen shows it (unit tab, Main Unit first);
+    // the legacy IM_Item.UnitId link is only a fallback — it is empty on cards made in NexusCore.
+    ...fields('Unit', [
+      ['unit.code', 'Unit', 'string', Prisma.sql`COALESCE(${itemBaseUnitNameSql(Prisma.sql`i."RecId"`)}, u."UnitCode")`],
+      ['unit.name', 'Unit Name', 'string', Prisma.sql`COALESCE(${itemBaseUnitNameSql(Prisma.sql`i."RecId"`)}, u."UnitName")`],
+    ]),
     ...fields('Default Warehouse', [['warehouse.code', 'Warehouse Code', 'string', `w."WarehouseCode"`], ['warehouse.name', 'Warehouse', 'string', `w."WarehouseName"`]]),
     ...fields('Supplier', account('supplier', 'a', 'Supplier')),
   ],

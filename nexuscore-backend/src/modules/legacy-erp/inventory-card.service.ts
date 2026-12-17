@@ -90,7 +90,7 @@ export interface StockValuation {
   stockPriceReceiptDate: string | null;
 }
 
-function stockPriceSql(itemRef: Prisma.Sql, legacyCompanyId: number) {
+export function stockPriceSql(itemRef: Prisma.Sql, legacyCompanyId: number | Prisma.Sql) {
   const inTypes = Prisma.join([...STOCK_IN_RECEIPT_TYPES]);
   return Prisma.sql`
     SELECT ${fromBaseQuantitySql(Prisma.sql`ri."UnitPrice"`, 'pu')} AS "price",
@@ -106,6 +106,27 @@ function stockPriceSql(itemRef: Prisma.Sql, legacyCompanyId: number) {
       AND ${unitConversionIssueSql(Prisma.sql`ri."InventoryId"`, Prisma.sql`ri."UnitId"`, 'pu')} IS NULL
     ORDER BY rec."ReceiptDate" DESC NULLS LAST, rec."RecId" DESC, ri."RecId" DESC
     LIMIT 1`;
+}
+
+/**
+ * Scalar SQL twins of loadStockValuations, for report sources (one value per item row):
+ *  - itemBaseUnitNameSql: the item's Base Unit exactly as itemUnitNameLateral resolves it;
+ *  - stockUnitPriceSql: the per-Base-Unit price from stockPriceSql (null when never priced);
+ *  - stockValueSql: 0 when nothing is in hand, null when in hand but never priced, else
+ *    round(stock × price, 2) — the same rule as loadStockValuations.
+ */
+export function itemBaseUnitNameSql(itemRef: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`(SELECT usi."UnitName" FROM "IM_ItemUnitItemSize" iuis
+      JOIN "MD_UnitSetItem" usi ON usi."RecId" = iuis."UnitItemId"
+      WHERE iuis."InventoryId" = ${itemRef} AND iuis."IsDeleted" = 0
+      ORDER BY iuis."IsMainUnit" DESC NULLS LAST, iuis."RecId" ASC LIMIT 1)`;
+}
+export function stockUnitPriceSql(itemRef: Prisma.Sql, legacyCompanyId: number | Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`(SELECT sp."price" FROM (${stockPriceSql(itemRef, legacyCompanyId)}) sp)`;
+}
+export function stockValueSql(itemRef: Prisma.Sql, legacyCompanyId: number | Prisma.Sql): Prisma.Sql {
+  const qty = Prisma.sql`COALESCE((SELECT sq."qty" FROM (${stockOnHandSumSql(itemRef, legacyCompanyId)}) sq), 0)`;
+  return Prisma.sql`(CASE WHEN ${qty} <= 0 THEN 0 ELSE round((${qty} * ${stockUnitPriceSql(itemRef, legacyCompanyId)})::numeric, 2) END)`;
 }
 
 /** Stock valuation for a batch of items (one query, however many ids) — e.g. one list page. */

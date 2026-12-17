@@ -33,7 +33,7 @@ const INVENTORY: Def[] = [
     name: 'Stock on Hand',
     description: 'Current stock of every inventory card in its base unit (same calculation as the Inventory Card screen).',
     dataSource: 'inventory-items',
-    columns: cols('code', 'name', 'kind', 'group.name', 'unit.code', total('stockOnHand'), 'warehouse.name', 'lastReceiptDate'),
+    columns: cols('code', 'name', 'kind', 'group.name', 'unit.code', total('stockOnHand'), total('stockValue'), 'warehouse.name', 'lastReceiptDate'),
     filters: [ask('name', 'contains')],
     sorting: [asc('code')],
   },
