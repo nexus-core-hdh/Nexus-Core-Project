@@ -33,6 +33,24 @@ import { useWorkspaceTabContext } from "@/components/layout/workspace/workspace-
 import { useServerPaging } from "@/hooks/legacy-erp/use-server-paging";
 import { ListPager } from "@/components/legacy-erp/list-pager";
 import type { PageRequest } from "@/lib/nexuscore-api";
+import { firstImageAttachment } from "@/lib/stored-file";
+import { RecordCardGrid, RecordThumb, RecordViewToggle, useRecordView } from "@/components/shared/record-views";
+
+// The Work Order's picture is its linked Style Card's (list() returns styleCard { styleNumber, title, attachments }).
+const workOrderPicture = (row: any) => firstImageAttachment(row.styleCard?.attachments)?.url;
+const styleLabel = (row: any) => (row.styleCard ? [row.styleCard.styleNumber, row.styleCard.title].filter(Boolean).join(" · ") : "");
+
+// This screen's standard grid: the shared Work Order columns plus the Style picture and Style.
+const listScreenColumns: WorklistTableColumn<any>[] = [
+  { key: "picture", label: "Picture", render: (row: any) => <RecordThumb url={workOrderPicture(row)} alt={styleLabel(row)} /> },
+  workOrderListColumns[0],
+  {
+    key: "style", label: "Style",
+    render: (row: any) => styleLabel(row) || <span className="text-muted-foreground">—</span>,
+    filterable: true, filterValue: (row: any) => row.styleCard?.styleNumber ?? "",
+  },
+  ...workOrderListColumns.slice(1),
+];
 
 // List screen for the new Work Order transaction screen — same List+Detail convention every
 // other Legacy ERP module already uses (fabric-cards-list.tsx, purchase-orders-list.tsx, ...),
@@ -80,6 +98,8 @@ export default function WorkOrderListPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; code: string } | null>(null);
   // Server-side paging + sorting: the API searches/sorts every work order, then returns one page.
   const paging = useServerPaging({ defaultSortBy: "workOrderNo", defaultSortDir: "desc" });
+  const [viewMode, setViewMode] = useRecordView("legacy-work-orders");
+  const cardView = mode !== "lookup" && viewMode === "card";
 
   const load = async (term?: string, req: PageRequest = paging.request) => {
     setLoading(true);
@@ -118,7 +138,7 @@ export default function WorkOrderListPage() {
   const columns: WorklistTableColumn<any>[] = useMemo(
     () => (activeColumns
       ? activeColumns.map((c) => ({ key: c, label: wl.columnLabel(c), render: (row: any) => formatCell(worklistCellValue(row, rowKeyOf(c))) }))
-      : workOrderListColumns),
+      : listScreenColumns),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activeColumns],
   );
@@ -217,6 +237,7 @@ export default function WorkOrderListPage() {
         </div>
         {mode !== "lookup" && (
           <div className="flex items-center gap-2">
+            <RecordViewToggle value={viewMode} onChange={setViewMode} />
             <Button variant="outline" size="sm" onClick={() => navigateOrOpenTab(router, "/legacy-erp/fabric-planning")}>
               <ClipboardList className="h-3.5 w-3.5 mr-2" />Fabric Planning
             </Button>
@@ -230,6 +251,42 @@ export default function WorkOrderListPage() {
         )}
       </div>
 
+      {cardView ? (
+        <div className="space-y-3">
+          <RecordCardGrid
+            loading={loading}
+            empty={
+              <Empty>
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">{searched ? <SearchX /> : <ClipboardList />}</EmptyMedia>
+                  <EmptyTitle>{searched ? "Record not found" : "No work orders yet"}</EmptyTitle>
+                </EmptyHeader>
+                <EmptyContent><Button size="sm" onClick={createNew}><Plus className="h-3.5 w-3.5 mr-2" />Create New</Button></EmptyContent>
+              </Empty>
+            }
+            items={sortedRows.map((row: any) => ({
+              id: row.id,
+              code: row.workOrderNo,
+              title: styleLabel(row) || null,
+              imageUrl: workOrderPicture(row),
+              badge: (
+                <Badge variant={row.isClosed ? "secondary" : "default"} className={row.isClosed ? "text-[11px] font-normal shadow-sm" : "text-[11px] font-normal shadow-sm bg-emerald-600 hover:bg-emerald-600/90 dark:bg-emerald-500"}>
+                  {row.isClosed ? "Closed" : "Open"}
+                </Badge>
+              ),
+              fields: [
+                { label: "Date", value: row.workOrderDate ? new Date(row.workOrderDate).toLocaleDateString() : "" },
+                { label: "Customer", value: row.currentAccountName },
+                { label: "Brand", value: row.uD_Brands },
+                { label: "Quantity", value: row.quantity != null ? Number(row.quantity).toLocaleString() : "" },
+              ],
+              onOpen: () => view(row.id),
+              actions: getRowActions(row),
+            }))}
+          />
+          <div className="overflow-hidden rounded-xl border"><ListPager paging={paging} loading={loading} /></div>
+        </div>
+      ) : (
       <div className="overflow-hidden rounded-xl border shadow-sm">
         <WorklistTable
           columns={columns}
@@ -273,6 +330,7 @@ export default function WorkOrderListPage() {
         />
         <ListPager paging={paging} loading={loading} />
       </div>
+      )}
 
       <WorklistBar
         worklists={wl.worklists}

@@ -17,6 +17,11 @@ import { plmApi } from "@/lib/nexuscore-api";
 import { toast } from "sonner";
 import { Search, RefreshCw, Plus, Eye, Pencil, Trash2, Shirt, SearchX } from "lucide-react";
 import { navigateOrOpenTab } from "@/lib/workspace/navigate";
+import { firstImageAttachment } from "@/lib/stored-file";
+import { RecordCardGrid, RecordThumb, RecordViewToggle, useRecordView } from "@/components/shared/record-views";
+
+// A Sample Card's picture: its first Picture (SampleCard.images), else an image among its Documents.
+const samplePicture = (row: any) => (firstImageAttachment(row.images) ?? firstImageAttachment(row.attachments))?.url;
 
 // Sample Cards List — the REAL SampleCard master (plmApi.sampleCards, backed by the Prisma
 // SampleCard model/table) — Sample Card and Style Card are two separate, independent record
@@ -33,6 +38,7 @@ export default function SampleCardMasterListPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; code: string } | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>("sampleNumber");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const [viewMode, setViewMode] = useRecordView("plm-sample-cards");
 
   const load = async (term?: string) => {
     setLoading(true);
@@ -74,6 +80,12 @@ export default function SampleCardMasterListPage() {
     if (sortKey === key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     else { setSortKey(key); setSortDir("asc"); }
   };
+
+  const actionsFor = (row: any): RowAction[] => [
+    { key: "view", label: "View", icon: Eye, onSelect: () => view(row.id) },
+    { key: "update", label: "Update", icon: Pencil, onSelect: () => update(row.id) },
+    { key: "delete", label: "Delete", icon: Trash2, onSelect: () => setDeleteTarget({ id: row.id, code: row.sampleNumber }), destructive: true, separatorBefore: true },
+  ];
 
   const sortedRows = useMemo(() => {
     const copy = [...rows];
@@ -123,19 +135,55 @@ export default function SampleCardMasterListPage() {
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
         </div>
-        <Button size="sm" onClick={createNew}>
-          <Plus className="h-3.5 w-3.5 mr-2" />Create New
-        </Button>
+        <div className="flex items-center gap-2">
+          <RecordViewToggle value={viewMode} onChange={setViewMode} />
+          <Button size="sm" onClick={createNew}>
+            <Plus className="h-3.5 w-3.5 mr-2" />Create New
+          </Button>
+        </div>
       </div>
 
+      {viewMode === "card" ? (
+        <RecordCardGrid
+          loading={loading}
+          empty={
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon">{searched ? <SearchX /> : <Shirt />}</EmptyMedia>
+                <EmptyTitle>{searched ? "Record not found" : "No sample cards yet"}</EmptyTitle>
+              </EmptyHeader>
+              <EmptyContent><Button size="sm" onClick={createNew}><Plus className="h-3.5 w-3.5 mr-2" />Create New</Button></EmptyContent>
+            </Empty>
+          }
+          items={sortedRows.map((row) => ({
+            id: row.id,
+            code: row.sampleNumber,
+            title: row.title,
+            imageUrl: samplePicture(row),
+            badge: <Badge variant="secondary" className="h-5 text-[11px] font-normal capitalize shadow-sm">{row.status}</Badge>,
+            fields: [
+              { label: "Sample Type", value: row.sampleType?.name },
+              { label: "Customer Style", value: row.customerStyleNo },
+              { label: "Department", value: row.department?.name },
+              { label: "Season", value: row.season },
+              { label: "Linked Style", value: row.styleCard?.styleNumber },
+            ],
+            onOpen: () => view(row.id),
+            actions: actionsFor(row),
+          }))}
+        />
+      ) : (
       <div className="overflow-hidden rounded-xl border shadow-sm">
         <div className="overflow-x-auto">
           <Table>
             <TableHeader>
               <TableRow className="border-b bg-slate-700 hover:bg-slate-700 dark:bg-slate-800 dark:hover:bg-slate-800 [&>th]:text-white">
+                <TableHead className="h-10 w-20 text-[11px] font-semibold uppercase tracking-wide text-white">Picture</TableHead>
                 <TableHead className="h-10 cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-white" onClick={() => toggleSort("sampleNumber")}>Code</TableHead>
                 <TableHead className="h-10 cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-white" onClick={() => toggleSort("title")}>Name</TableHead>
                 <TableHead className="h-10 text-[11px] font-semibold uppercase tracking-wide text-white">Sample Type</TableHead>
+                <TableHead className="h-10 text-[11px] font-semibold uppercase tracking-wide text-white">Customer Style No</TableHead>
+                <TableHead className="h-10 text-[11px] font-semibold uppercase tracking-wide text-white">Department</TableHead>
                 <TableHead className="h-10 cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-white" onClick={() => toggleSort("season")}>Season</TableHead>
                 <TableHead className="h-10 text-[11px] font-semibold uppercase tracking-wide text-white">Status</TableHead>
                 <TableHead className="h-10 text-[11px] font-semibold uppercase tracking-wide text-white">Linked Style</TableHead>
@@ -145,11 +193,11 @@ export default function SampleCardMasterListPage() {
             <TableBody>
               {loading ? (
                 Array.from({ length: 6 }).map((_, i) => (
-                  <TableRow key={i}>{Array.from({ length: 7 }).map((_, j) => <TableCell key={j} className="py-3"><Skeleton className="h-4 w-full" /></TableCell>)}</TableRow>
+                  <TableRow key={i}>{Array.from({ length: 10 }).map((_, j) => <TableCell key={j} className="py-3"><Skeleton className="h-4 w-full" /></TableCell>)}</TableRow>
                 ))
               ) : rows.length === 0 ? (
                 <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={7} className="py-12">
+                  <TableCell colSpan={10} className="py-12">
                     <Empty>
                       <EmptyHeader>
                         <EmptyMedia variant="icon">{searched ? <SearchX /> : <Shirt />}</EmptyMedia>
@@ -165,19 +213,18 @@ export default function SampleCardMasterListPage() {
                   </TableCell>
                 </TableRow>
               ) : sortedRows.map((row) => {
-                const rowActions: RowAction[] = [
-                  { key: "view", label: "View", icon: Eye, onSelect: () => view(row.id) },
-                  { key: "update", label: "Update", icon: Pencil, onSelect: () => update(row.id) },
-                  { key: "delete", label: "Delete", icon: Trash2, onSelect: () => setDeleteTarget({ id: row.id, code: row.sampleNumber }), destructive: true, separatorBefore: true },
-                ];
+                const rowActions = actionsFor(row);
                 return (
                 <RowContextMenu key={row.id} actions={rowActions}>
                 <TableRow className="group cursor-pointer hover:bg-muted/40" onDoubleClick={() => view(row.id)}>
+                  <TableCell className="py-1.5"><RecordThumb url={samplePicture(row)} alt={row.title} /></TableCell>
                   <TableCell className="py-3">
                     <span className="rounded-md bg-muted/60 px-2 py-1 font-mono text-xs">{row.sampleNumber}</span>
                   </TableCell>
                   <TableCell className="py-3">{row.title}</TableCell>
                   <TableCell className="py-3 text-muted-foreground">{row.sampleType?.name || "—"}</TableCell>
+                  <TableCell className="py-3">{row.customerStyleNo || <span className="text-muted-foreground">—</span>}</TableCell>
+                  <TableCell className="py-3">{row.department?.name || <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell className="py-3">{row.season || <span className="text-muted-foreground">—</span>}</TableCell>
                   <TableCell className="py-3">
                     <Badge variant="secondary" className="h-5 text-[11px] font-normal capitalize">{row.status}</Badge>
@@ -194,6 +241,7 @@ export default function SampleCardMasterListPage() {
           </Table>
         </div>
       </div>
+      )}
 
       <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
         <AlertDialogContent>

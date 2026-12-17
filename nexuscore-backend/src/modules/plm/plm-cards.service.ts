@@ -97,6 +97,9 @@ export class PlmCardsService {
           // from a row of this list (bomRouteCode, else this code).
           bomRouteCard: { select: { id: true, name: true, code: true } },
           _count: { select: { sampleCards: true, productCards: true, plmOrders: true } },
+          // Department / Customer names for the list's List and Card views.
+          department: { select: { id: true, name: true, code: true } },
+          customer: { select: { id: true, name: true } },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
@@ -315,6 +318,9 @@ export class PlmCardsService {
         include: {
           sampleType: { select: { id: true, name: true, code: true } },
           styleCard: { select: { id: true, styleNumber: true, title: true } },
+          // Department / Customer names for the list's List and Card views.
+          department: { select: { id: true, name: true, code: true } },
+          customer: { select: { id: true, name: true } },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,

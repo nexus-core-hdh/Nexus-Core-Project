@@ -294,7 +294,10 @@ export class WorkOrderService {
     return runLegacyList(this.prisma, {
       // currentAccountName: display value for a Customized Worklist's "Current Account" column
       // (the raw currentAccountId stays on the row).
-      select: Prisma.sql`${HEADER_SELECT}, (SELECT a."CurrentAccountName" FROM "FI_Account" a WHERE a."RecId" = "MA_WorkOrder"."CurrentAccountId") as "currentAccountName"`,
+      select: Prisma.sql`${HEADER_SELECT}, (SELECT a."CurrentAccountName" FROM "FI_Account" a WHERE a."RecId" = "MA_WorkOrder"."CurrentAccountId") as "currentAccountName",
+        (SELECT json_build_object('styleNumber', sc."styleNumber", 'title', sc."title", 'attachments', sc."attachments")
+           FROM "StyleCard" sc WHERE sc."id" = "MA_WorkOrder"."StyleCardId") as "styleCard"`,
+      // styleCard: the linked Style Card's code, name and attachments (its picture) for the List and Card views.
       from: Prisma.sql`FROM "MA_WorkOrder" WHERE "IsDeleted" = 0 AND "CompanyId" = ${cid} ${searchFilter} ${styleFilter}`,
       sortable: {
         workOrderNo: Prisma.sql`"WorkOrderNo"`, workOrderDate: Prisma.sql`"WorkOrderDate"`,
