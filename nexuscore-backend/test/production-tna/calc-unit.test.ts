@@ -27,7 +27,7 @@ describe('Process Details validation', () => {
     assert.throws(() => cleanTnaLines([]), /at least one process row/);
   });
   test('Previous Order No must name another row; In Use rows cannot follow a disabled row', () => {
-    assert.throws(() => cleanTnaLines([row(1, { previousOrderNo: 'x' })]), /Item No\. of another row/);
+    assert.throws(() => cleanTnaLines([row(1, { previousOrderNo: 'x' })]), /"x" is not an Item No\./);
     assert.throws(() => cleanTnaLines([row(1, { previousOrderNo: '1' })]), /cannot follow itself/);
     assert.throws(() => cleanTnaLines([row(1, { previousOrderNo: '3' })]), /not a row of this TNA/);
     assert.throws(() => cleanTnaLines([row(1, { inUse: false }), row(2, { previousOrderNo: '1' })]), /not In Use/);

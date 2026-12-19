@@ -1,6 +1,6 @@
 import type { NavGroup } from "@/components/layout/sidebar/nav-main";
 import {
-  LayoutDashboard, ListChecks, Route, Factory, PackageSearch, CalendarRange, AlertTriangle, Truck, Timer,
+  LayoutDashboard, ListChecks, Route, Factory, PackageSearch, CalendarRange, AlertTriangle, Truck, Timer, Layers, GanttChartSquare, Rows3, Users,
 } from "lucide-react";
 import { productionTrackingApi } from "@/lib/nexuscore-api";
 
@@ -8,7 +8,8 @@ import { productionTrackingApi } from "@/lib/nexuscore-api";
 // sidebar's groups like the Finance module (mergeFinanceErpModule): there are no backend menu-items
 // rows for it. Shown only to users holding production-tracking:read (useProductionTrackingAccess).
 // All eight report pages are live (Phase 2 reports added 2026-12-09), plus Production TNA (2026-12-12; its own
-// production-tna permissions are checked on the screen and by the API).
+// production-tna permissions are checked on the screen and by the API). Line-wise TNA (2026-12-19): Line-wise TNA,
+// Line-wise Gantt, Production Lines, Production Teams — their line-tna permissions are checked on the screen and by the API.
 export const PRODUCTION_TRACKING_BASE = "/production-tracking";
 
 export const PRODUCTION_TRACKING_NAV_GROUP: NavGroup = {
@@ -16,6 +17,10 @@ export const PRODUCTION_TRACKING_NAV_GROUP: NavGroup = {
   items: [
     { title: "Production Overview", href: `${PRODUCTION_TRACKING_BASE}`, icon: LayoutDashboard },
     { title: "Production TNA", href: `${PRODUCTION_TRACKING_BASE}/tna`, icon: Timer },
+    { title: "Line-wise TNA", href: `${PRODUCTION_TRACKING_BASE}/line-tna`, icon: Layers },
+    { title: "Line-wise Gantt", href: `${PRODUCTION_TRACKING_BASE}/line-gantt`, icon: GanttChartSquare },
+    { title: "Production Lines", href: `${PRODUCTION_TRACKING_BASE}/lines`, icon: Rows3 },
+    { title: "Production Teams", href: `${PRODUCTION_TRACKING_BASE}/teams`, icon: Users },
     { title: "Multi-Order Progress", href: `${PRODUCTION_TRACKING_BASE}/orders`, icon: ListChecks },
     { title: "Order Lifecycle Details", href: `${PRODUCTION_TRACKING_BASE}/lifecycle`, icon: Route },
     { title: "Department-wise Production", href: `${PRODUCTION_TRACKING_BASE}/departments`, icon: Factory },

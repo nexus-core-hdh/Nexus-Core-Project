@@ -31,9 +31,10 @@ import {
 } from "@/components/ui/alert-dialog";
 import { productionTnaApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
-import { remapPreviousOrderNos, type RefOption, type Tna, type TnaAccess, type TnaTrackingOrder } from "@/lib/production-tna/types";
+import { offsetPredecessors, parsePredecessors, remapPreviousOrderNos, syncDependencies, type RefOption, type Tna, type TnaAccess, type TnaTrackingOrder } from "@/lib/production-tna/types";
 import { usePrint } from "../shared";
 import { ProcessGrid, type GridRow } from "./process-grid";
+import { ProcessFlow } from "./process-flow";
 import { TnaLookup, optionLabel } from "./tna-lookup";
 import { OpenTnaDialog } from "./open-tna-dialog";
 import { AssignDialog } from "./assign-dialog";
@@ -53,7 +54,9 @@ const EMPTY_HEADER: Header = { explanation: "", customerAccountId: null, custome
 const OPEN_KEY = "production-tna-open";
 let keySeq = 0;
 const newKey = () => `r${Date.now().toString(36)}${++keySeq}`;
-const blankRow = (): GridRow => ({ key: newKey(), id: null, previousOrderNo: null, sampleTypeId: null, processId: null, activityExplanation: null, durationDays: 0, resourceId: null, capacity: null, explanation: null, specialCode: null, inUse: true });
+const blankRow = (): GridRow => ({ key: newKey(), id: null, previousOrderNo: null, sampleTypeId: null, processId: null, activityExplanation: null, durationDays: 0, resourceId: null, capacity: null, explanation: null, specialCode: null, inUse: true,
+  dependencies: [], dependencyCondition: "AND", parallelGroup: null, durationRule: "fixed", quantityBasis: "allocation", unitId: null, dailyCapacity: null,
+  departmentCardId: null, supervisorEmployeeId: null, teamId: null, mandatory: true });
 
 function headerOf(t: Tna): Header {
   return {
@@ -74,6 +77,12 @@ const payloadOf = (h: Header, rows: GridRow[]) => ({
     id: r.id ?? null, previousOrderNo: r.previousOrderNo || null, sampleTypeId: r.sampleTypeId, processId: r.processId, activityExplanation: r.activityExplanation?.trim() || null,
     durationDays: r.durationDays ?? 0, resourceId: r.resourceId, capacity: r.capacity === null || (r.capacity as unknown) === "" ? null : Number(r.capacity),
     explanation: r.explanation?.trim() || null, specialCode: r.specialCode?.trim() || null, inUse: r.inUse,
+    // Line-wise TNA planning fields (sent every time, so a save never resets them to the defaults).
+    dependencies: syncDependencies(r.previousOrderNo, r.dependencies).map((d) => ({ itemNo: d.itemNo, type: d.type, lagDays: Number(d.lagDays) || 0 })),
+    dependencyCondition: r.dependencyCondition ?? "AND", parallelGroup: r.parallelGroup?.trim() || null, durationRule: r.durationRule ?? "fixed",
+    quantityBasis: r.quantityBasis ?? "allocation", unitId: r.unitId ?? null,
+    dailyCapacity: r.dailyCapacity === null || r.dailyCapacity === undefined || (r.dailyCapacity as unknown) === "" ? null : Number(r.dailyCapacity),
+    departmentCardId: r.departmentCardId ?? null, supervisorEmployeeId: r.supervisorEmployeeId ?? null, teamId: r.teamId ?? null, mandatory: r.mandatory !== false,
   })),
 });
 
@@ -85,16 +94,40 @@ function validate(h: Header, rows: GridRow[]) {
   if (!rows.length) headerErrors.push("Add at least one process row");
   const seen = new Map<number, number>();
   rows.forEach((r, i) => {
-    const prev = r.previousOrderNo ? Number(r.previousOrderNo) : null;
+    const prevs = parsePredecessors(r.previousOrderNo);
+    const badPrev = prevs?.find((p) => p === i + 1 || p < 1 || p > rows.length);
+    const offPrev = prevs?.find((p) => p >= 1 && p <= rows.length && !rows[p - 1].inUse);
+    const rule = r.durationRule ?? "fixed";
     if (!r.processId) rowErrors.set(i, "Process is required");
-    else if (prev != null && (prev === i + 1 || prev < 1 || prev > rows.length)) rowErrors.set(i, `Previous Order No. ${prev} is not another row`);
-    else if (prev != null && r.inUse && !rows[prev - 1].inUse) rowErrors.set(i, `Follows row ${prev}, which is not In Use`);
+    else if (prevs == null) rowErrors.set(i, "Previous Order No. must be row numbers separated by commas (e.g. 5, 6)");
+    else if (badPrev != null) rowErrors.set(i, `Previous Order No. ${badPrev} is not another row`);
+    else if (offPrev != null && r.inUse) rowErrors.set(i, `Follows row ${offPrev}, which is not In Use`);
+    else if (rule === "quantity" && !(Number(r.dailyCapacity) > 0)) rowErrors.set(i, "Qty ÷ process capacity needs a Daily Capacity above 0");
     else if (r.capacity != null && (r.capacity as unknown) !== "" && !(Number(r.capacity) >= 0)) rowErrors.set(i, "Capacity must be 0 or more");
     else if (r.inUse && seen.has(r.processId)) rowErrors.set(i, `This Process is already on row ${seen.get(r.processId)}`);
     if (r.processId && r.inUse && !seen.has(r.processId)) seen.set(r.processId, i + 1);
   });
   if (rows.length && !rows.some((r) => r.inUse)) headerErrors.push("At least one process row must be In Use");
+  // A circular chain (1 → 2 → 3 → 1) can never be scheduled (the server refuses it too).
+  const cycle = findCycle(rows.map((r) => parsePredecessors(r.previousOrderNo) ?? []));
+  if (cycle) headerErrors.push(`Circular dependency: rows ${cycle.join(" → ")}`);
   return { headerErrors, rowErrors };
+}
+
+/** The first circular chain of row numbers, or null. preds[i] = the rows row i + 1 follows. */
+function findCycle(preds: number[][]): number[] | null {
+  const state = new Map<number, 1 | 2>();
+  const path: number[] = [];
+  const visit = (n: number): number[] | null => {
+    if (state.get(n) === 2) return null;
+    if (state.get(n) === 1) return [...path.slice(path.indexOf(n)), n];
+    state.set(n, 1); path.push(n);
+    for (const p of preds[n - 1] ?? []) { if (p >= 1 && p <= preds.length) { const c = visit(p); if (c) return c; } }
+    path.pop(); state.set(n, 2);
+    return null;
+  };
+  for (let n = 1; n <= preds.length; n++) { const c = visit(n); if (c) return c.reverse(); }
+  return null;
 }
 
 function Section({ title, actions, children }: { title: string; actions?: React.ReactNode; children: React.ReactNode }) {
@@ -143,6 +176,7 @@ export function ProductionTnaScreen() {
   const [showErrors, setShowErrors] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [reorder, setReorder] = useState(false);
+  const [processView, setProcessView] = useState<"grid" | "flow">("grid");
   const [tab, setTab] = useState("details");
   const [openDialog, setOpenDialog] = useState<"open" | "copy" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -242,10 +276,7 @@ export function ProductionTnaScreen() {
   const copyFrom = (src: Tna, mode: "replace" | "append") => {
     const base = mode === "append" ? rows.filter((r) => r.processId || r.activityExplanation) : [];
     const offset = base.length;
-    const copied: GridRow[] = src.lines.map((l) => ({
-      ...l, id: null, key: newKey(),
-      previousOrderNo: l.previousOrderNo && /^\d+$/.test(l.previousOrderNo) ? String(Number(l.previousOrderNo) + offset) : l.previousOrderNo,
-    }));
+    const copied: GridRow[] = src.lines.map((l) => offsetPredecessors({ ...l, id: null, key: newKey() }, offset));
     setRows([...base, ...copied]);
     setCopySource(null);
     toast.success(`${copied.length} process row${copied.length === 1 ? "" : "s"} copied from TNA ${src.tnaNo}`);
@@ -427,15 +458,25 @@ export function ProductionTnaScreen() {
 
               <Section
                 title="Process Details"
-                actions={canEditTna ? (
+                actions={(
                   <div className="pt-no-print flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant="outline" onClick={addRow} disabled={reorder}><Plus className="mr-1 h-3.5 w-3.5" />Add Row</Button>
+                    <div className="inline-flex rounded-md border p-0.5" role="group" aria-label="Process view">
+                      {(["grid", "flow"] as const).map((v) => (
+                        <button key={v} type="button" aria-pressed={processView === v} onClick={() => setProcessView(v)}
+                          className={cn("rounded px-2.5 py-1 text-xs font-medium", processView === v ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>
+                          {v === "grid" ? "Grid" : "Process Flow"}
+                        </button>
+                      ))}
+                    </div>
+                    {canEditTna && <>
+                    <Button size="sm" variant="outline" onClick={addRow} disabled={reorder || processView !== "grid"}><Plus className="mr-1 h-3.5 w-3.5" />Add Row</Button>
                     <Button size="sm" variant="outline" onClick={() => setOpenDialog("copy")} disabled={reorder}><Copy className="mr-1 h-3.5 w-3.5" />Copy From Template</Button>
                     <Button size="sm" variant={reorder ? "default" : "outline"} onClick={() => setReorder((v) => !v)} disabled={rows.length < 2} aria-pressed={reorder}>
                       <ArrowUpDown className="mr-1 h-3.5 w-3.5" />{reorder ? "Done" : "Reorder"}
                     </Button>
+                    </>}
                   </div>
-                ) : null}
+                )}
               >
                 {showErrors && (headerErrors.length > 0 || rowErrors.size > 0) && (
                   <ul className="mb-2 space-y-0.5 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive" role="alert">
@@ -445,12 +486,16 @@ export function ProductionTnaScreen() {
                   </ul>
                 )}
                 {reorder && <p className="mb-2 text-xs text-muted-foreground">Move rows with the arrows. Item numbers follow the new order and every Previous Order No. keeps pointing at the same process.</p>}
-                <ProcessGrid
-                  rows={rows} onChange={patchRow} processes={processes} sampleTypes={sampleTypes} lineAverages={averages}
-                  readOnly={readOnly} rowErrors={showRowErrors} reorder={reorder} selected={selected} onSelect={setSelected} onMove={moveRow} onRemove={removeRow}
-                />
+                {processView === "flow" ? (
+                  <ProcessFlow rows={rows} selected={selected} onSelect={(i) => { setSelected(i); setProcessView("grid"); }} />
+                ) : (
+                  <ProcessGrid
+                    rows={rows} onChange={patchRow} processes={processes} sampleTypes={sampleTypes} lineAverages={averages}
+                    readOnly={readOnly} rowErrors={showRowErrors} reorder={reorder} selected={selected} onSelect={setSelected} onMove={moveRow} onRemove={removeRow}
+                  />
+                )}
                 <p className="mt-2 text-[11px] text-muted-foreground">
-                  Previous Order No. = the row a process follows (blank: starts on the TNA start date) · durations are company working days · Actual Duration = average over completed Production Orders using this TNA.
+                  Previous Order No. = the rows a process follows, e.g. 5, 6 (blank: starts on the TNA start date; type / lag / AND-OR in Dependency) · durations are company working days · Actual Duration = average over completed Production Orders using this TNA.
                 </p>
               </Section>
 

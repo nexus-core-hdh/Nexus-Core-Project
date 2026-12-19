@@ -3,11 +3,12 @@
 // Production TNA — a searchable lookup over one of the screen's reference lists (GET production-tna/refs/:kind:
 // customer, style, department, process, resource, sample-type, work-order). Typing searches on the server
 // (debounced); a pick returns the whole option (callers read code / name / extra fields). Clearable.
+// source "line-tna" reads GET line-tna/refs/:kind instead (line, team, employee, department, unit, resource, work-order).
 import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Search, X } from "lucide-react";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { productionTnaApi } from "@/lib/nexuscore-api";
+import { lineTnaApi, productionTnaApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
 import type { RefOption } from "@/lib/production-tna/types";
 
@@ -19,9 +20,10 @@ export function optionLabel(o: { code?: unknown; name?: unknown } | null | undef
 }
 
 export function TnaLookup({
-  kind, value, display, onChange, placeholder, disabled, compact, invalid, renderOption, ariaLabel, allowClear = true,
+  kind, value, display, onChange, placeholder, disabled, compact, invalid, renderOption, ariaLabel, allowClear = true, source = "tna",
 }: {
   kind: string;
+  source?: "tna" | "line-tna";
   value: string | number | null;
   /** What the field shows for the current value. */
   display: string;
@@ -47,13 +49,13 @@ export function TnaLookup({
     const my = ++seq.current;
     setLoading(true);
     const t = setTimeout(() => {
-      productionTnaApi.refs(kind, term.trim() || undefined)
+      (source === "line-tna" ? lineTnaApi : productionTnaApi).refs(kind, term.trim() || undefined)
         .then((rows) => { if (my === seq.current) { setOptions(rows ?? []); setError(null); } })
         .catch((e) => { if (my === seq.current) setError(e?.message ?? "Couldn't load"); })
         .finally(() => { if (my === seq.current) setLoading(false); });
     }, term ? 250 : 0);
     return () => clearTimeout(t);
-  }, [open, term, kind]);
+  }, [open, term, kind, source]);
 
   const height = compact ? "h-7 text-xs" : "h-9 text-sm";
   return (

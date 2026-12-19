@@ -5,7 +5,8 @@ import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { searchCustomerAccounts } from '../plm/plm-customer-account';
 import { cardOfLegacyCompanySql, companyBranchIds } from '../plm/plm-card-scope';
-import { parsePreviousOrderNo, toDayNumber } from '../plm/sample-flow-schedule';
+import { toDayNumber } from '../plm/sample-flow-schedule';
+import { parsePredecessorList, type DepCondition, type Dependency } from './line-tna-schedule';
 import { replanFollowers, replanVersion, type ReplanTask } from '../plm/replan-followers';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { LegacyCompanyContext } from './legacy-company-context.service';
@@ -194,11 +195,21 @@ export class ProductionTnaService {
       SELECT l.id, l."itemNo", l."previousOrderNo", l."sampleTypeId", st.code AS "sampleTypeCode", st.name AS "sampleTypeName",
         l."processId", p."ProcessCode" AS "processCode", p."ProcessName" AS "processName", l."activityExplanation", l."durationDays",
         l."resourceId"::int AS "resourceId", r."ResourceCode" AS "resourceCode", r."Explanation" AS "resourceName",
-        l.capacity, l.explanation, l."specialCode", l."inUse"
+        l.capacity, l.explanation, l."specialCode", l."inUse",
+        l."dependencyCondition", l."parallelGroup", l."durationRule", l."quantityBasis", l."unitId", u."UnitCode" AS "unitCode", u."UnitName" AS "unitName",
+        l."dailyCapacity", l."departmentCardId", dc.code AS "departmentCode", dc.name AS "departmentName",
+        l."supervisorEmployeeId", ec."employeeNumber" AS "supervisorCode", ec.name AS "supervisorName",
+        l."teamId", tm.code AS "teamCode", tm.name AS "teamName", l.mandatory,
+        COALESCE((SELECT json_agg(json_build_object('itemNo', d."predecessorItemNo", 'type', d."depType", 'lagDays', d."lagDays") ORDER BY d."predecessorItemNo")
+          FROM "ProductionTnaDependency" d WHERE d."tnaLineId" = l.id), '[]'::json) AS dependencies
       FROM "ProductionTnaLine" l
       LEFT JOIN "MA_Process" p ON p."RecId" = l."processId"
       LEFT JOIN "MA_Resource" r ON r."RecId" = l."resourceId"
       LEFT JOIN "StyleSampleType" st ON st.id = l."sampleTypeId"
+      LEFT JOIN "MD_UnitSetItem" u ON u."RecId" = l."unitId"
+      LEFT JOIN "DepartmentCard" dc ON dc.id = l."departmentCardId"
+      LEFT JOIN "EmployeeCard" ec ON ec.id = l."supervisorEmployeeId"
+      LEFT JOIN "ProductionTeam" tm ON tm.id = l."teamId"
       WHERE l."tnaId" = ${id} ORDER BY l."itemNo"`);
     const [{ orders, history }] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT count(*) FILTER (WHERE "removedAt" IS NULL)::int AS orders, count(*)::int AS history FROM "WorkOrderTna" WHERE "tnaId" = ${id}`);
@@ -207,7 +218,14 @@ export class ProductionTnaService {
       ...h,
       version: header.updatedAt instanceof Date ? header.updatedAt.toISOString() : String(header.updatedAt),
       assignedOrders: orders, assignmentHistory: history,
-      lines: (sanitizeRawRow(lines) as any[]).map((l) => ({ ...l, capacity: num(l.capacity) })),
+      lines: (sanitizeRawRow(lines) as any[]).map((l) => {
+        // The dependency rows, in Previous Order No.'s own order (a row saved before 2026-12-19 has none: FS + 0).
+        const saved = new Map(((l.dependencies ?? []) as Dependency[]).map((d) => [Number(d.itemNo), d]));
+        let items: number[] = [];
+        try { items = parsePredecessorList(l.previousOrderNo); } catch { items = []; }
+        const deps: Dependency[] = items.map((i) => ({ itemNo: i, type: (saved.get(i)?.type ?? 'FS') as Dependency['type'], lagDays: Number(saved.get(i)?.lagDays ?? 0) }));
+        return { ...l, capacity: num(l.capacity), dailyCapacity: num(l.dailyCapacity), unitId: num(l.unitId), teamId: num(l.teamId), dependencies: deps, deps };
+      }),
     };
   }
 
@@ -269,6 +287,35 @@ export class ProductionTnaService {
       const badS = lines.find((l) => l.sampleTypeId && !okS.has(l.sampleTypeId));
       if (badS) throw new BadRequestException(`Row ${badS.itemNo}: Sample Type not found`);
     }
+    // Line-wise fields: Unit (MD_UnitSetItem), Department / Supervisor (this company's Department / Employee Cards),
+    // Team (this company's Production Team).
+    const unitIds = [...new Set(lines.map((l) => l.unitId).filter((x): x is number => x != null))];
+    if (unitIds.length) {
+      const ok = new Set((await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT "RecId"::int AS id FROM "MD_UnitSetItem" WHERE "RecId" IN (${Prisma.join(unitIds)}) AND COALESCE("IsDeleted", 0) = 0`)).map((r) => Number(r.id)));
+      const bad = lines.find((l) => l.unitId != null && !ok.has(l.unitId));
+      if (bad) throw new BadRequestException(`Row ${bad.itemNo}: Unit not found`);
+    }
+    const branches = await companyBranchIds(this.prisma, ctx.companyId);
+    const depIds = [...new Set(lines.map((l) => l.departmentCardId).filter((x): x is string => !!x))];
+    if (depIds.length) {
+      const ok = new Set((await this.prisma.departmentCard.findMany({ where: { id: { in: depIds }, branchId: { in: branches } }, select: { id: true } })).map((d) => d.id));
+      const bad = lines.find((l) => l.departmentCardId && !ok.has(l.departmentCardId));
+      if (bad) throw new BadRequestException(`Row ${bad.itemNo}: Department not found`);
+    }
+    const empIds = [...new Set(lines.map((l) => l.supervisorEmployeeId).filter((x): x is string => !!x))];
+    if (empIds.length) {
+      const ok = new Set((await this.prisma.employeeCard.findMany({ where: { id: { in: empIds }, branchId: { in: branches } }, select: { id: true } })).map((d) => d.id));
+      const bad = lines.find((l) => l.supervisorEmployeeId && !ok.has(l.supervisorEmployeeId));
+      if (bad) throw new BadRequestException(`Row ${bad.itemNo}: Supervisor not found`);
+    }
+    const teamIds = [...new Set(lines.map((l) => l.teamId).filter((x): x is number => x != null))];
+    if (teamIds.length) {
+      const ok = new Set((await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT id FROM "ProductionTeam" WHERE id IN (${Prisma.join(teamIds)}) AND "companyId" = ${ctx.legacyCompanyId}`)).map((r) => Number(r.id)));
+      const bad = lines.find((l) => l.teamId != null && !ok.has(l.teamId));
+      if (bad) throw new BadRequestException(`Row ${bad.itemNo}: Team not found`);
+    }
     return lines;
   }
 
@@ -277,16 +324,27 @@ export class ProductionTnaService {
     // Item Nos move when rows are reordered: park the kept rows out of the way of the unique (tnaId, itemNo) first.
     await tx.$executeRaw(Prisma.sql`UPDATE "ProductionTnaLine" SET "itemNo" = "itemNo" + 100000 WHERE "tnaId" = ${tnaId}`);
     const kept = new Set<number>();
+    const COLS = Prisma.raw(`"itemNo", "previousOrderNo", "sampleTypeId", "processId", "activityExplanation", "durationDays",
+          "resourceId", capacity, explanation, "specialCode", "inUse", "dependencyCondition", "parallelGroup", "durationRule", "quantityBasis",
+          "unitId", "dailyCapacity", "departmentCardId", "supervisorEmployeeId", "teamId", mandatory`);
     for (const l of lines) {
       const values = Prisma.sql`${l.itemNo}, ${l.previousOrderNo}, ${l.sampleTypeId}, ${l.processId}, ${l.activityExplanation}, ${l.durationDays},
-        ${l.resourceId}, ${l.capacity}, ${l.explanation}, ${l.specialCode}, ${l.inUse}`;
+        ${l.resourceId}, ${l.capacity}, ${l.explanation}, ${l.specialCode}, ${l.inUse}, ${l.dependencyCondition}, ${l.parallelGroup}, ${l.durationRule},
+        ${l.quantityBasis}, ${l.unitId}, ${l.dailyCapacity}, ${l.departmentCardId}, ${l.supervisorEmployeeId}, ${l.teamId}, ${l.mandatory}`;
+      let lineId: number;
       if (l.id != null && existing.has(l.id) && !kept.has(l.id)) {
         kept.add(l.id);
-        await tx.$executeRaw(Prisma.sql`UPDATE "ProductionTnaLine" SET ("itemNo", "previousOrderNo", "sampleTypeId", "processId", "activityExplanation", "durationDays",
-          "resourceId", capacity, explanation, "specialCode", "inUse") = (${values}) WHERE id = ${l.id}`);
+        lineId = l.id;
+        await tx.$executeRaw(Prisma.sql`UPDATE "ProductionTnaLine" SET (${COLS}) = (${values}) WHERE id = ${l.id}`);
       } else {
-        await tx.$executeRaw(Prisma.sql`INSERT INTO "ProductionTnaLine" ("tnaId", "itemNo", "previousOrderNo", "sampleTypeId", "processId", "activityExplanation", "durationDays",
-          "resourceId", capacity, explanation, "specialCode", "inUse") VALUES (${tnaId}, ${values})`);
+        const [row] = await tx.$queryRaw<any[]>(Prisma.sql`INSERT INTO "ProductionTnaLine" ("tnaId", ${COLS}) VALUES (${tnaId}, ${values}) RETURNING id`);
+        lineId = Number(row.id);
+      }
+      // Previous Order No. normalized: one row per predecessor (type + lag), replaced with the row.
+      await tx.$executeRaw(Prisma.sql`DELETE FROM "ProductionTnaDependency" WHERE "tnaLineId" = ${lineId}`);
+      for (const d of l.deps) {
+        await tx.$executeRaw(Prisma.sql`INSERT INTO "ProductionTnaDependency" ("tnaLineId", "predecessorItemNo", "depType", "lagDays")
+          VALUES (${lineId}, ${d.itemNo}, ${d.type}, ${d.lagDays})`);
       }
     }
     const removed = [...existing].filter((id) => !kept.has(id));
@@ -297,7 +355,9 @@ export class ProductionTnaService {
   private async snapshot(tx: Prisma.TransactionClient | PrismaService, id: number) {
     const [h] = await tx.$queryRaw<any[]>(Prisma.sql`SELECT * FROM "ProductionTna" WHERE id = ${id}`);
     const lines = await tx.$queryRaw<any[]>(Prisma.sql`SELECT * FROM "ProductionTnaLine" WHERE "tnaId" = ${id} ORDER BY "itemNo"`);
-    return { ProductionTna: sanitizeRawRow(h), ProductionTnaLine: sanitizeRawRow(lines) };
+    const deps = await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT d.* FROM "ProductionTnaDependency" d JOIN "ProductionTnaLine" l ON l.id = d."tnaLineId" WHERE l."tnaId" = ${id} ORDER BY l."itemNo", d."predecessorItemNo"`);
+    return { ProductionTna: sanitizeRawRow(h), ProductionTnaLine: sanitizeRawRow(lines), ProductionTnaDependency: sanitizeRawRow(deps) };
   }
 
   async create(dto: TnaHeaderInput, userId: string) {
@@ -449,7 +509,10 @@ export class ProductionTnaService {
       if (prev.length && !(preview.currentAssignment && Number(prev[0].id) === Number(preview.currentAssignment.id))) {
         throw new ConflictException('Someone else changed this Production Order\'s TNA meanwhile — reopen and try again.');
       }
-      if (prev.length) await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderTna" SET "removedAt" = now(), "removedBy" = ${userId} WHERE id = ${Number(prev[0].id)}`);
+      if (prev.length) {
+        await this.assertNoLineAllocations(tx, Number(prev[0].id), preview.workOrder.no);
+        await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderTna" SET "removedAt" = now(), "removedBy" = ${userId} WHERE id = ${Number(prev[0].id)}`);
+      }
       // The quantity already planned for a process is kept (a TNA plans dates, not quantities).
       const keptQty = new Map<number, number | null>();
       for (const r of await tx.$queryRaw<any[]>(Prisma.sql`
@@ -471,11 +534,20 @@ export class ProductionTnaService {
       const aid = Number(a.id);
       for (const l of used) {
         const d = dates.get(l.itemNo);
-        await tx.$executeRaw(Prisma.sql`
+        const [ol] = await tx.$queryRaw<any[]>(Prisma.sql`
           INSERT INTO "WorkOrderTnaLine" ("assignmentId", "tnaLineId", "itemNo", "previousOrderNo", "sampleTypeId", "processId", "activityExplanation", "durationDays",
-            "resourceId", capacity, explanation, "specialCode", "plannedStart", "plannedEnd", "planId")
+            "resourceId", capacity, explanation, "specialCode", "plannedStart", "plannedEnd", "planId",
+            "dependencyCondition", "parallelGroup", "durationRule", "quantityBasis", "unitId", "dailyCapacity", "departmentCardId", "supervisorEmployeeId", "teamId", mandatory)
           VALUES (${aid}, ${l.id}, ${l.itemNo}, ${l.previousOrderNo}, ${l.sampleTypeId}, ${l.processId}, ${l.activityExplanation}, ${l.durationDays},
-            ${l.resourceId}, ${l.capacity}, ${l.explanation}, ${l.specialCode}, ${d?.start ?? null}::date, ${d?.end ?? null}::date, ${planIds.get(l.processId) ?? null})`);
+            ${l.resourceId}, ${l.capacity}, ${l.explanation}, ${l.specialCode}, ${d?.start ?? null}::date, ${d?.end ?? null}::date, ${planIds.get(l.processId) ?? null},
+            ${l.dependencyCondition ?? 'AND'}, ${l.parallelGroup ?? null}, ${l.durationRule ?? 'fixed'}, ${l.quantityBasis ?? 'allocation'}, ${l.unitId ?? null},
+            ${l.dailyCapacity ?? null}, ${l.departmentCardId ?? null}, ${l.supervisorEmployeeId ?? null}, ${l.teamId ?? null}, ${l.mandatory !== false})
+          RETURNING id`);
+        // The order keeps its own copy of the dependencies (template edits never change an order's history).
+        for (const dep of (l.deps ?? []) as Dependency[]) {
+          await tx.$executeRaw(Prisma.sql`INSERT INTO "WorkOrderTnaDependency" ("orderLineId", "predecessorItemNo", "depType", "lagDays")
+            VALUES (${Number(ol.id)}, ${dep.itemNo}, ${dep.type}, ${dep.lagDays})`);
+        }
       }
       await this.audit.record({
         userId, companyId: ctx.companyId, screenKey: AUDIT_SCREEN, entityType: 'WorkOrderTna', entityId: String(aid), action: 'assign',
@@ -488,6 +560,17 @@ export class ProductionTnaService {
     return { assignmentId, ...(await this.tracking_({ workOrderId })) };
   }
 
+  /** Line-wise TNA: the order's line allocations are built on this assignment, so it may not be replaced or removed
+   *  while any is live (draft or approved). Cancelled ones are history and don't block. */
+  private async assertNoLineAllocations(tx: Prisma.TransactionClient, assignmentId: number, workOrderNo: string | null) {
+    const exists = await tx.$queryRaw<any[]>(Prisma.sql`SELECT to_regclass('"WorkOrderLineAllocation"') IS NOT NULL AS ok`);
+    if (!exists[0]?.ok) return;
+    const [{ n }] = await tx.$queryRaw<any[]>(Prisma.sql`SELECT count(*)::int AS n FROM "WorkOrderLineAllocation" WHERE "assignmentId" = ${assignmentId} AND status <> 'cancelled'`);
+    if (Number(n) > 0) {
+      throw new ConflictException(`Production Order ${workOrderNo ?? ''} has ${n} line allocation${Number(n) === 1 ? '' : 's'} on this TNA (Line-wise TNA). Cancel them there before changing or removing the TNA.`);
+    }
+  }
+
   /** Ends an order's TNA assignment (kept as history). Its Production Plan stays as it is. */
   async unassign(assignmentId: number, userId: string) {
     const ctx = await this.ctx();
@@ -496,6 +579,7 @@ export class ProductionTnaService {
         SELECT w.id, w."tnaId", w."tnaNo", wo."WorkOrderNo" AS "workOrderNo" FROM "WorkOrderTna" w JOIN "MA_WorkOrder" wo ON wo."RecId" = w."workOrderId"
         WHERE w.id = ${assignmentId} AND wo."CompanyId" = ${ctx.legacyCompanyId} AND w."removedAt" IS NULL FOR UPDATE OF w`);
       if (!a) throw new NotFoundException('Assignment not found');
+      await this.assertNoLineAllocations(tx, assignmentId, a.workOrderNo);
       await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderTna" SET "removedAt" = now(), "removedBy" = ${userId} WHERE id = ${assignmentId}`);
       await this.audit.record({
         userId, companyId: ctx.companyId, screenKey: AUDIT_SCREEN, entityType: 'WorkOrderTna', entityId: String(assignmentId), action: 'unassign',
@@ -603,13 +687,32 @@ export class ProductionTnaService {
       JOIN "MA_WorkOrderPlan" pl ON pl."RecId" = l."planId" AND COALESCE(pl."IsDeleted", 0) = 0
       WHERE l."assignmentId" = ${assignmentId}`);
     const planOf = new Map(plans.map((p) => [Number(p.id), p.planId == null ? null : Number(p.planId)]));
+    const depsOf = await this.orderLineDeps(order.lines.map((l) => ({ id: l.id, previousOrderNo: l.previousOrderNo })));
+    const condOf = new Map((await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT id, "dependencyCondition" AS c FROM "WorkOrderTnaLine" WHERE "assignmentId" = ${assignmentId}`)).map((r) => [Number(r.id), r.c as DepCondition]));
     const tasks: (ReplanTask & { planId: number | null; name: string })[] = order.lines.map((l) => ({
-      key: String(l.id), itemNo: l.itemNo, previousItemNo: parsePreviousOrderNo(l.previousOrderNo),
+      key: String(l.id), itemNo: l.itemNo, previousItemNo: null, deps: depsOf.get(l.id) ?? [], condition: condOf.get(l.id) ?? 'AND',
       plannedStart: l.plannedStart, plannedEnd: l.plannedEnd, actualStart: l.actualStart, actualEnd: l.actualEnd, completed: l.status === 'completed',
       editable: l.inPlan && planOf.get(l.id) != null, planId: planOf.get(l.id) ?? null, name: l.processName,
     }));
     const workingDays = await this.calendar.workingDays(ctx.companyId);
     return { ctx, order, tasks, today: report.today, workingDays };
+  }
+
+  /** An order's process dependencies: its saved rows (type / lag), FS + 0 for a predecessor saved before 2026-12-19. */
+  private async orderLineDeps(lines: { id: number; previousOrderNo: string | null }[]): Promise<Map<number, Dependency[]>> {
+    const out = new Map<number, Dependency[]>();
+    if (!lines.length) return out;
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT "orderLineId" AS id, "predecessorItemNo" AS "itemNo", "depType" AS type, "lagDays" FROM "WorkOrderTnaDependency"
+      WHERE "orderLineId" IN (${Prisma.join(lines.map((l) => l.id))})`);
+    for (const l of lines) {
+      let items: number[] = [];
+      try { items = parsePredecessorList(l.previousOrderNo); } catch { items = []; }
+      const saved = new Map(rows.filter((r) => Number(r.id) === l.id).map((r) => [Number(r.itemNo), r]));
+      out.set(l.id, items.map((i) => ({ itemNo: i, type: (saved.get(i)?.type ?? 'FS') as Dependency['type'], lagDays: Number(saved.get(i)?.lagDays ?? 0) })));
+    }
+    return out;
   }
 
   private replanResult(st: Awaited<ReturnType<ProductionTnaService['replanState']>>) {

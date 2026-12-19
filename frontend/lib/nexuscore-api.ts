@@ -1993,3 +1993,31 @@ export const productionTnaApi = {
   replanPreview: (assignmentId: number) => api.post(`${TNA}/assignments/${assignmentId}/replan/preview`, {}),
   replan: (assignmentId: number, version: string) => api.post(`${TNA}/assignments/${assignmentId}/replan`, { version }),
 };
+
+// Line-wise Production TNA (backend legacy-erp/line-tna.controller.ts): Production Lines (MA_Line), Teams, an order's
+// line allocation (drafts → preview → approve; cancel), and the multi-line Grand Gantt with its Excel / PDF export.
+const LINE_TNA = '/legacy-erp/line-tna';
+export type LineTnaGanttQuery = {
+  workOrderIds?: string; lineIds?: string; processIds?: string; teamIds?: string; departmentIds?: string; employeeId?: string;
+  from?: string; to?: string; criticalOnly?: string;
+};
+export const lineTnaApi = {
+  access: () => api.get<{ read: boolean; create: boolean; update: boolean; delete: boolean; approve: boolean }>(`${LINE_TNA}/access`),
+  refs: (kind: string, search?: string) => api.get<any[]>(`${LINE_TNA}/refs/${kind}${search ? `?search=${encodeURIComponent(search)}` : ''}`),
+  lines: (q: { search?: string; inUse?: string } = {}) => api.get<any[]>(`${LINE_TNA}/lines${trackingQuery(q)}`),
+  line: (id: number) => api.get(`${LINE_TNA}/lines/${id}`),
+  saveLine: (id: number | null, body: unknown) => (id ? api.put(`${LINE_TNA}/lines/${id}`, body) : api.post(`${LINE_TNA}/lines`, body)),
+  removeLine: (id: number) => api.delete(`${LINE_TNA}/lines/${id}`),
+  teams: (q: { search?: string } = {}) => api.get<any[]>(`${LINE_TNA}/teams${trackingQuery(q)}`),
+  saveTeam: (id: number | null, body: unknown) => (id ? api.put(`${LINE_TNA}/teams/${id}`, body) : api.post(`${LINE_TNA}/teams`, body)),
+  removeTeam: (id: number) => api.delete(`${LINE_TNA}/teams/${id}`),
+  order: (workOrderId: number) => api.get(`${LINE_TNA}/orders/${workOrderId}`),
+  saveDrafts: (workOrderId: number, body: { allocations: unknown[]; version?: string }) => api.put(`${LINE_TNA}/orders/${workOrderId}/allocations`, body),
+  preview: (workOrderId: number, body: { allocationIds?: number[] } = {}) => api.post(`${LINE_TNA}/orders/${workOrderId}/preview`, body),
+  // 409 = plan dates change and confirm was not sent, or the allocation changed since the preview: preview again.
+  approve: (workOrderId: number, body: { allocationIds?: number[]; confirm?: boolean; version?: string }) => api.post(`${LINE_TNA}/orders/${workOrderId}/approve`, body),
+  cancel: (allocationId: number, reason?: string) => api.post(`${LINE_TNA}/allocations/${allocationId}/cancel`, { reason }),
+  gantt: (q: LineTnaGanttQuery) => api.get(`${LINE_TNA}/gantt${trackingQuery(q)}`),
+  exportGantt: (q: LineTnaGanttQuery, format: 'xlsx' | 'pdf') =>
+    downloadGetFile(`${LINE_TNA}/gantt/export${trackingQuery({ ...q, format })}`, `line-wise-tna.${format}`),
+};

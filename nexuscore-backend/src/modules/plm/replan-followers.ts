@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { fromDayNumber, toDayNumber } from './sample-flow-schedule';
 import { addWorkingDays, isWorkingDay, nextWorkingDay } from './working-days';
+import { WorkingCalendar, type DepCondition, type Dependency } from '../legacy-erp/line-tna-schedule';
 
 // "Re-plan following processes" (user decision 2026-12-14, confirm first) — shared by Production TNA (the Work Order's
 // Production Plan) and Sample Production (the Sampling Flow's tasks). Pure rule, no I/O:
@@ -24,6 +25,11 @@ export interface ReplanTask {
   completed: boolean;
   /** False when this process's planned dates may not be written (e.g. not in the Production Plan any more). */
   editable: boolean;
+  /** Line-wise TNA (2026-12-19): several predecessors with type / lag. When given, it replaces previousItemNo and
+   *  each predecessor's constraint is that of the scheduler (line-tna-schedule.ts): FS / SS / FF / SF + lag;
+   *  AND = latest, OR = earliest. Omitted → the single Finish-to-Start previousItemNo rule above. */
+  deps?: Dependency[];
+  condition?: DepCondition;
 }
 
 export interface ReplanChange {
@@ -61,6 +67,9 @@ export function replanFollowers(tasks: ReplanTask[], today: string, workingDays:
     }
   }
   const ends = new Map<number, number | null>();
+  const starts = new Map<number, number | null>();
+  let cal: WorkingCalendar | null = null;
+  try { cal = new WorkingCalendar(workingDays); } catch { cal = null; }
   const visiting = new Set<number>();
   const changes: ReplanChange[] = [];
 
@@ -71,6 +80,7 @@ export function replanFollowers(tasks: ReplanTask[], today: string, workingDays:
     const ps = toDayNumber(t.plannedStart);
     const pe = toDayNumber(t.plannedEnd);
     let end: number | null;
+    let projStart: number | null = toDayNumber(t.actualStart) ?? ps;
     if (t.completed) {
       end = toDayNumber(t.actualEnd) ?? pe;
     } else if (t.actualStart) {
@@ -81,15 +91,38 @@ export function replanFollowers(tasks: ReplanTask[], today: string, workingDays:
       const dur = spanWorkingDays(ps, pe, workingDays);
       let start = ps;
       let finish = pe;
-      const pred = t.previousItemNo != null && !cyclic.has(t.itemNo) ? byItem.get(t.previousItemNo) : undefined;
-      const predEnd = pred && pred !== t ? projectedEnd(pred) : null;
-      if (predEnd != null) {
-        const earliest = nextWorkingDay(predEnd + 1, workingDays);
+      let pushedBy: number | null = null;
+      let earliest: number | null = null;
+      if (t.deps && t.deps.length) {
+        // Several predecessors / types (line-wise TNA): the scheduler's constraints on projected dates.
+        const found: { day: number; itemNo: number }[] = [];
+        for (const d of t.deps) {
+          const p = byItem.get(d.itemNo);
+          if (!p || p === t || !cal) continue;
+          const pEnd = projectedEnd(p);
+          const pStart = starts.get(p.itemNo) ?? null;
+          if (pEnd == null) continue;
+          const e = cal.indexOf(pEnd);
+          const st = pStart == null ? e : cal.indexOf(pStart);
+          const idx = d.type === 'FS' ? e + 1 + d.lagDays : d.type === 'SS' ? st + d.lagDays : d.type === 'FF' ? e + d.lagDays - dur : st + d.lagDays - dur;
+          found.push({ day: cal.dayOf(idx), itemNo: p.itemNo });
+        }
+        if (found.length) {
+          const pick = (t.condition ?? 'AND') === 'OR' ? found.reduce((a, b) => (b.day < a.day ? b : a)) : found.reduce((a, b) => (b.day > a.day ? b : a));
+          earliest = nextWorkingDay(pick.day, workingDays);
+          pushedBy = pick.itemNo;
+        }
+      } else {
+        const pred = t.previousItemNo != null && !cyclic.has(t.itemNo) ? byItem.get(t.previousItemNo) : undefined;
+        const predEnd = pred && pred !== t ? projectedEnd(pred) : null;
+        if (predEnd != null) { earliest = nextWorkingDay(predEnd + 1, workingDays); pushedBy = pred!.itemNo; }
+      }
+      if (earliest != null) {
         if (earliest > start && t.editable) {
           start = earliest;
           finish = addWorkingDays(start, dur, workingDays);
           changes.push({
-            key: t.key, itemNo: t.itemNo, after: pred!.itemNo,
+            key: t.key, itemNo: t.itemNo, after: pushedBy!,
             from: { start: t.plannedStart!, end: t.plannedEnd! }, to: { start: fromDayNumber(start), end: fromDayNumber(finish) }, shiftDays: start - ps,
           });
         } else if (earliest > start) {
@@ -100,8 +133,10 @@ export function replanFollowers(tasks: ReplanTask[], today: string, workingDays:
       // Not started although its start has passed: it can't finish before the next working day + its duration.
       if (start < t0) finish = Math.max(finish, addWorkingDays(nextWorkingDay(t0, workingDays), dur, workingDays));
       end = finish;
+      projStart = start < t0 ? nextWorkingDay(t0, workingDays) : start;
     }
     visiting.delete(t.itemNo);
+    starts.set(t.itemNo, projStart);
     ends.set(t.itemNo, end);
     return end;
   };

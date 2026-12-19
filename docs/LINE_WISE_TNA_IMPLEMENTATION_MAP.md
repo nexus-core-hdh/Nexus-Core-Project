@@ -1,0 +1,111 @@
+# Line-wise Production TNA: audit and implementation map
+
+Status: Phase 1 (audit) is complete. Nothing is built or migrated yet, and the decisions in §4 must be made first.
+Audit date: 19 Dec 2026, against the development database and branch `feature/sample-production-tracking`.
+
+## 1. What already exists and will be reused
+
+| Brief entity | Existing implementation | Rows in dev | Reuse |
+|---|---|---|---|
+| TNA Template (Template No, Explanation, Customer, Style, Style Group, Brand, Style Department, In Use) | `ProductionTna`, from migration 20261212 | yes | Upgraded in place; no second template table |
+| Template process grid (Item No, Previous Order No, Sample Type, Process, Activity, Duration, Resource, Capacity, Special Code, In Use) | `ProductionTnaLine` | yes | New columns are added to it. Previous Order No is a single-value `VARCHAR(20)` today (`parsePreviousOrderNo` accepts one number) |
+| Order TNA | `WorkOrderTna` + `WorkOrderTnaLine` (a snapshot of the template, with planned dates and On Hold) | yes | Becomes the order-level TNA; line-wise records hang below it |
+| Order ("Sales Order" in the brief) | `MA_WorkOrder` / `MA_WorkOrderItem`, the Production Order that Production Tracking already uses | yes | Used as the order. The Work Order has no Sales Order link in this schema |
+| Plan per process | `MA_WorkOrderPlan` (WorkOrderItem × Process: Quantity, Start, End, EmployeeId, ResourceId) | 24 | Remains the plan source for Production Tracking; one row per line × process |
+| Actual production | `MA_WorkOrderProduction`, written by Order Manufacturing Entry (OUT = sent, IN = received, Repair flows, quality type) | 15 | The single source of actual production (see decision 2) |
+| Production line master | Legacy `MA_Line` (LineCode, LineName, Department, Workplace) + `MA_LineItem` (resources on the line) | 0, no screen | Reused as the Production Line master; a screen is added |
+| Process master | `MA_Process` + PLM Process Card (sets the process order) | yes | Reused |
+| Resource / machine | `MA_Resource` (Capacity, DailyWorkingTime, WorkDays, shift times) | 1 | Reused for capacity |
+| Department / Employee / Supervisor | PLM `DepartmentCard`, `EmployeeCard` | yes | Supervisor = an Employee Card. **No Team master exists** |
+| Working calendar | `SystemSetting company.workingDays` + `computeSchedule` (`sample-flow-schedule.ts`) | yes | Extended with lag/lead, SS/FF/SF and capacity-based duration |
+| Shifts | `Shift` (global, without a company) | 3 | Reused for the shift field |
+| Holidays | none | — | Not present; see the known limitations |
+| Handover pattern | `SampleHandover` (Sample Production) | 0 | Same rules, in a new table for production orders |
+| Reports | Production Tracking (8 pages), TNA vs Actual, TNA Sheet, Gantt, Excel/PDF export | — | Extended with a Line dimension, not duplicated |
+
+## 2. What is missing (to build)
+
+1. **Dependencies:** a normalized `ProductionTnaDependency` table with predecessor Item No, FS/SS/FF/SF, AND/OR, and lag/lead days.
+   - Previous Order No stays the input field, for example `5, 6`.
+   - It is parsed, validated (self, circular, missing or inactive predecessor) and saved into the table.
+   - The text column is kept in sync for display.
+2. **Template line additions:** parallel group, duration rule (fixed, quantity ÷ capacity), unit, daily capacity, department, supervisor, team, and mandatory/optional.
+3. **Production Lines screen** on `MA_Line` / `MA_LineItem`, plus Teams (no master exists; see decision 3).
+4. **Line allocation:** order × line quantity, optionally colour/size, with history. Over-allocation is blocked inside a transaction.
+5. **Line-wise process instances:**
+   - One record per line × process.
+   - Dependencies are copied within each line only.
+   - Each instance has its own plan dates, capacity, supervisor, team and status.
+   - Each instance is linked to its `MA_WorkOrderPlan` row.
+6. **Scheduling engine:**
+   - Calculates ES/EF, float, the critical path and capacity warnings.
+   - Uses working days and the duration = quantity ÷ daily capacity rule.
+7. **Multi-line Gantt chart:** Order / Line / Department / Process views, planned vs actual bars, dependency arrows, critical path, and day/week/month zoom.
+8. **Daily Production Plan** table and screen, with a duplicate guard and an audit trail.
+9. **Daily Actual workbench:**
+   - Uses the Line, Employee, Shift, Resource, Downtime and Delay reason fields.
+   - Records good, rejected and rework quantities (decision 2).
+10. **Handover** between processes and lines: partial or full, receive, accept or reject, approval.
+11. **Reports A–I:** Production Tracking gains a Line dimension, plus the new pages for line efficiency, delays and team performance.
+12. A **Production TNA** sidebar section and permissions.
+
+## 3. Proposed phases
+
+- **Phase A:**
+  - Template upgrade, Previous Order No dependencies and the flow view.
+  - Production Lines and Teams.
+  - Line allocation and line-wise TNA generation.
+  - Scheduling engine and the multi-line Gantt.
+- **Phase B:** daily plan, daily actual, assignments, handover and reallocation.
+- **Phase C:**
+  - Integrating the Production Tracking reports (A–I).
+  - The dashboard and analytics.
+  - The sidebar section.
+
+Each phase brings an additive migration (new tables and nullable columns only).
+- Before it is approved, the migration lives in `prisma/staged-migrations`.
+- On approval, it is applied to dev after a `pg_dump` backup.
+- No existing row is rewritten.
+
+Rollback means dropping the new tables and columns, because existing data is untouched.
+
+## 4. Decisions needed
+
+1. **Production Line master:** reuse the legacy `MA_Line`, or create a new table.
+2. **Where actual production lives:**
+   - **Option A:** extend Order Manufacturing Entry (`MA_WorkOrderProduction`) with a line-wise detail record. Existing reports keep working.
+   - **Option B:** a separate line-wise production table.
+   - Today's model is Sent / Received plus a quality type; the brief asks for Good / Rejected / Rework.
+3. **Team:** a new Team master (name, supervisor, members), or a free-text team name.
+4. **Phase order and scope** (§3).
+
+## 5. Known limitations (as found)
+
+- There is no holiday calendar.
+  - Scheduling uses the company's working days.
+  - A holiday master would be a separate addition.
+- `Shift` has no company, so it is shared by all companies.
+- Machine and employee availability are limited to `MA_Resource` working days, shift and capacity.
+  - Leave and downtime calendars do not exist.
+
+## 6. Status
+
+**Decisions (2026-12-19):** reuse `MA_Line`; extend Order Manufacturing Entry (option A); new Team master; phases A, B, C in order.
+
+**Phase A: complete.** Migration `20261219000000_line_wise_tna` (additive).
+
+| Function | Screen | Code |
+|---|---|---|
+| Several predecessors, type, lag / lead, AND / OR, parallel groups, duration rules, Process Flow view | Production Tracking → Production TNA | `line-tna-schedule.ts`, `production-tna.calc.ts`, `components/production-tracking/tna/` |
+| Line and team masters | Production Lines, Production Teams | `line-tna.service.ts`, `components/production-tracking/line-tna/` |
+| Allocation drafts, schedule preview, approval, cancellation | Line-wise TNA | same |
+| Multi-line Gantt chart, Excel and PDF export | Line-wise Gantt | `line-tna-export.service.ts`, `grand-gantt.tsx` |
+
+- Permissions: module `line-tna` with read, create, update, delete and approve. The catalog picks them up at backend startup and grants them to the system "Full access" role; other roles need them granted.
+- Tests: `npm run test:line-tna` (backend), `npm run test:line-tna-browser` (frontend).
+
+**Limits until Phase B:**
+- Actual progress on the Gantt chart is the whole order's figure, not the line's.
+- An approved allocation cannot be cancelled or moved once the order has production entries for its processes.
+
+**Phases B and C: not started.**

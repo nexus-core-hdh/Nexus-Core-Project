@@ -95,6 +95,9 @@ import { ProductionTrackingReportsService } from './production-tracking-reports.
 import { ProductionTnaController } from './production-tna.controller';
 import { ProductionTnaService } from './production-tna.service';
 import { ProductionTnaExportService } from './production-tna-export.service';
+import { LineTnaController } from './line-tna.controller';
+import { LineTnaService } from './line-tna.service';
+import { LineTnaExportService } from './line-tna-export.service';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
@@ -184,6 +187,7 @@ import { AuditModule } from '../audit/audit.module';
     CuttingCardController,
     ProductionTrackingController,
     ProductionTnaController,
+    LineTnaController,
     OrderManufacturingController,
     WorkOrderController,
     FabricPlanningController,
@@ -249,6 +253,8 @@ import { AuditModule } from '../audit/audit.module';
     ProductionTrackingReportsService,
     ProductionTnaService,
     ProductionTnaExportService,
+    LineTnaService,
+    LineTnaExportService,
     CompanyCalendarService,
     WorkOrderHistoryService,
     InventoryReceiptGatePassService,

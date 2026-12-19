@@ -17,7 +17,11 @@
 //       In Progress  — something done, not completed
 //       Not Started  — nothing done yet (`due` when its planned start has come)
 //     Delay Days, Completion % are Production Tracking's own figures for the stage (same rules everywhere).
-import { computeSchedule, parsePreviousOrderNo, toDayNumber } from '../plm/sample-flow-schedule';
+import { toDayNumber } from '../plm/sample-flow-schedule';
+import {
+  DEP_CONDITIONS, DURATION_RULES, formatPredecessors, resolveDependencies, scheduleNetwork, validateGraph,
+  type DepCondition, type Dependency, type DurationRule,
+} from './line-tna-schedule';
 import { isWorkingDay } from '../plm/working-days';
 import { daysBetween, type Stage } from './production-tracking.calc';
 
@@ -36,7 +40,23 @@ export interface TnaLineInput {
   explanation?: string | null;
   specialCode?: string | null;
   inUse?: boolean | null;
+  // Line-wise TNA (2026-12-19, line-tna-schedule.ts):
+  /** Type / lag per predecessor named in Previous Order No. (omitted → FS + 0). */
+  dependencies?: { itemNo?: unknown; type?: unknown; lagDays?: unknown }[] | null;
+  dependencyCondition?: string | null;
+  parallelGroup?: string | null;
+  durationRule?: string | null;
+  quantityBasis?: string | null;
+  unitId?: number | string | null;
+  dailyCapacity?: number | string | null;
+  departmentCardId?: string | null;
+  supervisorEmployeeId?: string | null;
+  teamId?: number | string | null;
+  mandatory?: boolean | null;
 }
+
+export const QUANTITY_BASES = ['allocation', 'manual'] as const;
+export type QuantityBasis = (typeof QUANTITY_BASES)[number];
 
 export interface CleanTnaLine {
   id: number | null;
@@ -51,6 +71,17 @@ export interface CleanTnaLine {
   explanation: string | null;
   specialCode: string | null;
   inUse: boolean;
+  deps: Dependency[];
+  dependencyCondition: DepCondition;
+  parallelGroup: string | null;
+  durationRule: DurationRule;
+  quantityBasis: QuantityBasis;
+  unitId: number | null;
+  dailyCapacity: number | null;
+  departmentCardId: string | null;
+  supervisorEmployeeId: string | null;
+  teamId: number | null;
+  mandatory: boolean;
 }
 
 export const MAX_TNA_LINES = 200;
@@ -88,14 +119,29 @@ export function cleanTnaLines(input: unknown): CleanTnaLine[] {
       capacity = Number(r.capacity);
       if (!Number.isFinite(capacity) || capacity < 0 || capacity > 1e12) throw new Error(`${at}: Capacity must be 0 or more`);
     }
-    const prev = txt(r.previousOrderNo, 20, 'Previous Order No.', at);
-    const p = parsePreviousOrderNo(prev);
-    if (Number.isNaN(p)) throw new Error(`${at}: Previous Order No. must be the Item No. of another row`);
+    const deps = resolveDependencies(txt(r.previousOrderNo, 100, 'Previous Order No.', at), r.dependencies, at);
+    const cond = String(r.dependencyCondition ?? 'AND').toUpperCase() as DepCondition;
+    if (!DEP_CONDITIONS.includes(cond)) throw new Error(`${at}: Dependency Condition must be AND or OR`);
+    const rule = String(r.durationRule ?? 'fixed').toLowerCase() as DurationRule;
+    if (!DURATION_RULES.includes(rule)) throw new Error(`${at}: Duration Rule must be fixed, quantity or line`);
+    const basis = String(r.quantityBasis ?? 'allocation').toLowerCase() as QuantityBasis;
+    if (!QUANTITY_BASES.includes(basis)) throw new Error(`${at}: Quantity Basis must be allocation or manual`);
+    let dailyCapacity: number | null = null;
+    if (r.dailyCapacity != null && String(r.dailyCapacity).trim() !== '') {
+      dailyCapacity = Number(r.dailyCapacity);
+      if (!Number.isFinite(dailyCapacity) || dailyCapacity < 0 || dailyCapacity > 1e12) throw new Error(`${at}: Daily Capacity must be 0 or more`);
+    }
+    if (rule === 'quantity' && !(dailyCapacity && dailyCapacity > 0)) throw new Error(`${at}: a quantity-based duration needs a Daily Capacity`);
+    const unitId = posInt(r.unitId);
+    if (Number.isNaN(unitId)) throw new Error(`${at}: Unit is not valid`);
+    const teamId = posInt(r.teamId);
+    if (Number.isNaN(teamId)) throw new Error(`${at}: Team is not valid`);
+    const parallelGroup = txt(r.parallelGroup, 20, 'Parallel Group', at);
     const id = posInt(r.id);
     return {
       id: id != null && !Number.isNaN(id) ? id : null,
       itemNo: i + 1,
-      previousOrderNo: prev,
+      previousOrderNo: deps.length ? formatPredecessors(deps.map((d) => d.itemNo)) : null,
       sampleTypeId: txt(r.sampleTypeId, 64, 'Sample Type', at),
       processId,
       activityExplanation: txt(r.activityExplanation, 200, 'Activity Explanation', at),
@@ -105,18 +151,23 @@ export function cleanTnaLines(input: unknown): CleanTnaLine[] {
       explanation: txt(r.explanation, 500, 'Explanation', at),
       specialCode: txt(r.specialCode, 50, 'Special Code', at),
       inUse: r.inUse !== false,
+      deps,
+      dependencyCondition: cond,
+      parallelGroup,
+      durationRule: rule,
+      quantityBasis: basis,
+      unitId,
+      dailyCapacity,
+      departmentCardId: txt(r.departmentCardId, 64, 'Department', at),
+      supervisorEmployeeId: txt(r.supervisorEmployeeId, 64, 'Supervisor', at),
+      teamId,
+      mandatory: r.mandatory !== false,
     };
   });
-  const byItem = new Map(lines.map((l) => [l.itemNo, l]));
+  // Self / unknown / inactive predecessors, circular chains, parallel-group members following each other.
+  validateGraph(lines.map((l) => ({ itemNo: l.itemNo, inUse: l.inUse, deps: l.deps, parallelGroup: l.parallelGroup })));
   const seenProcess = new Map<number, number>();
   for (const l of lines) {
-    const p = parsePreviousOrderNo(l.previousOrderNo);
-    if (p != null) {
-      if (p === l.itemNo) throw new Error(`Row ${l.itemNo}: a row cannot follow itself`);
-      const pred = byItem.get(p);
-      if (!pred) throw new Error(`Row ${l.itemNo}: Previous Order No. ${p} is not a row of this TNA`);
-      if (l.inUse && !pred.inUse) throw new Error(`Row ${l.itemNo}: it follows row ${p}, which is not In Use`);
-    }
     if (l.inUse) {
       const other = seenProcess.get(l.processId);
       if (other) throw new Error(`Row ${l.itemNo}: this Process is already on row ${other} — a Production Plan holds each Process once`);
@@ -124,21 +175,27 @@ export function cleanTnaLines(input: unknown): CleanTnaLine[] {
     }
   }
   if (!lines.some((l) => l.inUse)) throw new Error('At least one process row must be In Use');
-  // Cycles (and any other dependency error) — the same scheduler that dates the order.
-  const { errors } = computeSchedule(lines.filter((l) => l.inUse).map((l) => ({ key: String(l.itemNo), itemNo: l.itemNo, previousOrderNo: l.previousOrderNo, duration: l.durationDays })), '2000-01-03');
-  if (errors.length) throw new Error(errors[0]);
   return lines;
 }
 
-/** Planned Start / End of each In Use line from the TNA Start Date (sample-flow-schedule rule, working days). */
-export function scheduleTna(lines: Pick<CleanTnaLine, 'itemNo' | 'previousOrderNo' | 'durationDays' | 'inUse'>[], startDate: string, workingDays: readonly number[]) {
+/**
+ * Planned Start / End of each In Use line from the TNA Start Date (order level, before line allocation): the
+ * dependency engine (line-tna-schedule.ts) with each row's Duration. A row with a single Finish-to-Start predecessor
+ * dates exactly as before (the Sampling Flow rule). Quantity / line-capacity durations apply per production line.
+ */
+export function scheduleTna(
+  lines: (Pick<CleanTnaLine, 'itemNo' | 'durationDays' | 'inUse'> & { deps?: Dependency[]; dependencyCondition?: DepCondition })[],
+  startDate: string, workingDays: readonly number[],
+) {
   const used = lines.filter((l) => l.inUse);
-  const res = computeSchedule(used.map((l) => ({ key: String(l.itemNo), itemNo: l.itemNo, previousOrderNo: l.previousOrderNo, duration: l.durationDays })), startDate, workingDays);
-  const byItem = new Map(res.tasks.map((t) => [t.itemNo, t]));
+  const res = scheduleNetwork(used.map((l) => ({
+    key: String(l.itemNo), itemNo: l.itemNo, span: l.durationDays, deps: l.deps ?? [], condition: l.dependencyCondition ?? 'AND',
+  })), startDate, workingDays);
+  const byItem = new Map(res.nodes.map((t) => [t.itemNo, t]));
   return {
-    errors: res.errors.length ? res.errors : res.tasks.filter((t) => t.error).map((t) => `Row ${t.itemNo}: ${t.error}`),
-    finishDate: res.tasks.reduce<string | null>((m, t) => (t.end && (!m || t.end > m) ? t.end : m), null),
-    dates: new Map(used.map((l) => [l.itemNo, { start: byItem.get(l.itemNo)?.start ?? null, end: byItem.get(l.itemNo)?.end ?? null }])),
+    errors: res.errors,
+    finishDate: res.finish,
+    dates: new Map(used.map((l) => [l.itemNo, { start: byItem.get(l.itemNo)?.earliestStart ?? null, end: byItem.get(l.itemNo)?.earliestFinish ?? null }])),
   };
 }
 

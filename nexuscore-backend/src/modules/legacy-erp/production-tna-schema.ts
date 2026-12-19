@@ -7,13 +7,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 // deliberately NOT in schema.prisma (like Sample Production's): read and written with raw SQL, only once they exist.
 // Until then the Production TNA screen answers 503 with this message and Production Tracking works exactly as before.
 
-export const PRODUCTION_TNA_MIGRATION = '20261212000000_production_tna, 20261213000000_production_tna_milestones';
+export const PRODUCTION_TNA_MIGRATION = '20261212000000_production_tna, 20261213000000_production_tna_milestones, 20261219000000_line_wise_tna';
 export const PRODUCTION_TNA_MISSING =
-  `Production TNA isn't available yet: this database doesn't have its tables (migrations ${PRODUCTION_TNA_MIGRATION} are not both applied). Ask an administrator to apply it.`;
+  `Production TNA isn't available yet: this database doesn't have its tables (migrations ${PRODUCTION_TNA_MIGRATION} are not all applied). Ask an administrator to apply it.`;
 
-const TABLES = ['ProductionTna', 'ProductionTnaLine', 'WorkOrderTna', 'WorkOrderTnaLine'];
+const TABLES = ['ProductionTna', 'ProductionTnaLine', 'WorkOrderTna', 'WorkOrderTnaLine', 'ProductionTnaDependency', 'WorkOrderTnaDependency', 'ProductionTeam'];
 /** Columns of the second migration (milestones), checked as table.column. */
-const COLUMNS = ['WorkOrderTnaLine.milestoneStatus', 'WorkOrderTna.remarks'];
+const COLUMNS = ['WorkOrderTnaLine.milestoneStatus', 'WorkOrderTna.remarks', 'ProductionTnaLine.dependencyCondition', 'WorkOrderTnaLine.dependencyCondition'];
 type Db = Pick<PrismaService, '$queryRaw'>;
 let ready = false;
 let checkedAt = 0;

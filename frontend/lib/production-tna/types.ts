@@ -37,6 +37,66 @@ export interface TnaLine {
   explanation: string | null;
   specialCode: string | null;
   inUse: boolean;
+  // Line-wise TNA (2026-12-19; backend line-tna-schedule.ts). Optional so older payloads still type-check.
+  /** Type / lag per predecessor named in Previous Order No. (a predecessor without one = FS + 0). */
+  dependencies?: TnaDependency[];
+  dependencyCondition?: DepCondition;
+  parallelGroup?: string | null;
+  durationRule?: DurationRule;
+  quantityBasis?: QuantityBasis;
+  unitId?: number | null;
+  unitCode?: string | null;
+  unitName?: string | null;
+  dailyCapacity?: number | null;
+  departmentCardId?: string | null;
+  departmentCode?: string | null;
+  departmentName?: string | null;
+  supervisorEmployeeId?: string | null;
+  supervisorCode?: string | null;
+  supervisorName?: string | null;
+  teamId?: number | null;
+  teamCode?: string | null;
+  teamName?: string | null;
+  mandatory?: boolean;
+}
+
+// ── Dependencies (same lists as the backend's line-tna-schedule.ts) ──
+export const DEP_TYPES = ["FS", "SS", "FF", "SF"] as const;
+export type DepType = (typeof DEP_TYPES)[number];
+export const DEP_TYPE_LABEL: Record<DepType, string> = {
+  FS: "Finish → Start", SS: "Start → Start", FF: "Finish → Finish", SF: "Start → Finish",
+};
+export const DEP_CONDITIONS = ["AND", "OR"] as const;
+export type DepCondition = (typeof DEP_CONDITIONS)[number];
+export const DURATION_RULES = ["fixed", "quantity", "line"] as const;
+export type DurationRule = (typeof DURATION_RULES)[number];
+export const DURATION_RULE_LABEL: Record<DurationRule, string> = {
+  fixed: "Fixed days", quantity: "Qty ÷ process capacity", line: "Qty ÷ line capacity",
+};
+export const QUANTITY_BASES = ["allocation", "manual"] as const;
+export type QuantityBasis = (typeof QUANTITY_BASES)[number];
+export interface TnaDependency { itemNo: number; type: DepType; lagDays: number }
+
+/** "5, 6" → [5, 6]; null when the text is not a list of row numbers (the server gives the exact message). */
+export function parsePredecessors(text: string | null | undefined): number[] | null {
+  const v = String(text ?? "").trim();
+  if (!v) return [];
+  const parts = v.split(/[,\s]+/).filter(Boolean);
+  if (!parts.every((p) => /^\d+$/.test(p))) return null;
+  return [...new Set(parts.map(Number))];
+}
+export const formatPredecessors = (items: number[]) => (items.length ? items.join(", ") : null);
+
+/** The row's dependency details for exactly the predecessors in its text (new ones FS + 0, removed ones dropped). */
+export function syncDependencies(previousOrderNo: string | null, deps: TnaDependency[] | undefined): TnaDependency[] {
+  const items = parsePredecessors(previousOrderNo) ?? [];
+  const by = new Map((deps ?? []).map((d) => [d.itemNo, d]));
+  return items.map((i) => by.get(i) ?? { itemNo: i, type: "FS", lagDays: 0 });
+}
+export function describeDependencies(deps: TnaDependency[] | undefined, condition: DepCondition | undefined) {
+  if (!deps?.length) return "Start date";
+  const one = (d: TnaDependency) => `${d.itemNo} ${d.type}${d.lagDays ? (d.lagDays > 0 ? `+${d.lagDays}` : d.lagDays) : ""}`;
+  return deps.map(one).join(deps.length > 1 ? ` ${condition ?? "AND"} ` : "");
 }
 
 export interface Tna {
@@ -148,17 +208,26 @@ export interface AssignPreview {
 
 /** Previous Order No. after rows move: `order[i]` = the OLD item no now at position i + 1. Numbers of rows that
  *  were removed are cleared (returned in `cleared`). Free text that is not an item no is kept as is. */
-export function remapPreviousOrderNos<T extends { previousOrderNo: string | null }>(rows: T[], oldItemNos: number[]): { rows: T[]; cleared: number[] } {
+export function remapPreviousOrderNos<T extends { previousOrderNo: string | null; dependencies?: TnaDependency[] }>(rows: T[], oldItemNos: number[]): { rows: T[]; cleared: number[] } {
   const newOf = new Map(oldItemNos.map((old, i) => [old, i + 1]));
   const cleared: number[] = [];
   const out = rows.map((r, i) => {
-    const v = String(r.previousOrderNo ?? "").trim();
-    if (!/^\d+$/.test(v)) return r;
-    const n = newOf.get(Number(v));
-    if (n == null) { cleared.push(i + 1); return { ...r, previousOrderNo: null }; }
-    return n === Number(v) ? r : { ...r, previousOrderNo: String(n) };
+    const items = parsePredecessors(r.previousOrderNo);
+    if (!items?.length) return r;
+    const kept = items.filter((n) => newOf.has(n));
+    if (kept.length < items.length) cleared.push(i + 1);
+    const text = formatPredecessors(kept.map((n) => newOf.get(n)!));
+    const deps = (r.dependencies ?? []).filter((d) => newOf.has(d.itemNo)).map((d) => ({ ...d, itemNo: newOf.get(d.itemNo)! }));
+    const same = text === r.previousOrderNo && deps.length === (r.dependencies?.length ?? 0) && deps.every((d, k) => d.itemNo === r.dependencies![k].itemNo);
+    return same ? r : { ...r, previousOrderNo: text, dependencies: deps };
   });
   return { rows: out, cleared };
+}
+/** Shifts every predecessor by `offset` (rows copied after `offset` existing rows). */
+export function offsetPredecessors<T extends { previousOrderNo: string | null; dependencies?: TnaDependency[] }>(r: T, offset: number): T {
+  const items = parsePredecessors(r.previousOrderNo);
+  if (!offset || !items?.length) return r;
+  return { ...r, previousOrderNo: formatPredecessors(items.map((n) => n + offset)), dependencies: (r.dependencies ?? []).map((d) => ({ ...d, itemNo: d.itemNo + offset })) };
 }
 
 // ── TNA Sheet: merchandising milestones (backend production-tna.calc.ts — same lists and rules) ──────────────────────

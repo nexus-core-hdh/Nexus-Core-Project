@@ -5,11 +5,15 @@
 // moved rows, so every row keeps following the same process. Process = the ERP's process master (MA_Process),
 // Sample Type = Style Sample Types, Resource = Resource Cards (MA_Resource). "Actual Duration" is read-only: the
 // average actual duration of that process over the Production Orders using this TNA where it is completed.
+// Line-wise planning (2026-12-19): Previous Order No. may name several rows ("5, 6"); Dependency = type / lag per
+// predecessor + AND / OR + parallel group; Duration Rule (fixed days, qty ÷ process daily capacity, qty ÷ line
+// capacity); Planning = quantity basis, unit, department, supervisor, team; Mandatory = may not be skipped on a line.
 import { ArrowDown, ArrowUp, GripVertical, Trash2 } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { cn } from "@/lib/utils";
-import type { RefOption, TnaLine } from "@/lib/production-tna/types";
+import { DURATION_RULES, DURATION_RULE_LABEL, syncDependencies, type DurationRule, type RefOption, type TnaLine } from "@/lib/production-tna/types";
 import { TnaLookup, optionLabel } from "./tna-lookup";
+import { DependencyCell, PlanningCell } from "./process-planning";
 
 export type GridRow = TnaLine & { key: string };
 
@@ -34,17 +38,22 @@ export function ProcessGrid({
 }) {
   return (
     <div className="pt-scroll max-h-[min(60vh,560px)] overflow-auto rounded-lg border" data-pt-grid data-tna-grid>
-      <table className="w-full min-w-[1280px] border-separate border-spacing-0 text-xs">
+      <table className="w-full min-w-[1840px] border-separate border-spacing-0 text-xs">
         <thead>
           <tr>
             <th className={cn(th, "w-10 text-center")}>#</th>
             <th className={cn(th, "w-20 text-center")}>Previous<br />Order No.</th>
+            <th className={cn(th, "w-36 text-left")} title="Type and lag per predecessor, AND / OR, parallel group">Dependency</th>
             <th className={cn(th, "w-28 text-left")}>Sample<br />Type</th>
             <th className={cn(th, "w-32 text-left")}>Sample Type<br />Explanation</th>
             <th className={cn(th, "w-52 text-left")}>Process <span className="text-destructive">*</span></th>
             <th className={cn(th, "w-48 text-left")}>Activity Explanation</th>
             <th className={cn(th, "w-20 text-center")}>Duration<br />(Days)</th>
             <th className={cn(th, "w-20 text-center")} title="Average actual duration over the Production Orders using this TNA where the process is completed">Actual<br />Duration</th>
+            <th className={cn(th, "w-36 text-left")}>Duration<br />Rule</th>
+            <th className={cn(th, "w-24 text-right")} title="Pieces (or the unit) per working day — used by the Qty ÷ process capacity rule">Daily<br />Capacity</th>
+            <th className={cn(th, "w-40 text-left")}>Planning</th>
+            <th className={cn(th, "w-20 text-center")} title="A mandatory process cannot be skipped on a production line">Mandatory</th>
             <th className={cn(th, "w-28 text-left")}>Resource</th>
             <th className={cn(th, "w-40 text-left")}>Resource Explanation</th>
             <th className={cn(th, "w-24 text-right")}>Capacity</th>
@@ -77,8 +86,12 @@ export function ProcessGrid({
                 </td>
                 <td>
                   <input className={cn(cellInput, "text-center tabular-nums")} value={r.previousOrderNo ?? ""} disabled={readOnly} inputMode="numeric"
-                    aria-label={`Row ${i + 1} Previous Order No.`} onChange={(e) => onChange(i, { previousOrderNo: e.target.value.replace(/[^\d]/g, "").slice(0, 4) || null })} />
+                    aria-label={`Row ${i + 1} Previous Order No.`} onChange={(e) => {
+                      const text = e.target.value.replace(/[^\d,\s]/g, "").slice(0, 100) || null;
+                      onChange(i, { previousOrderNo: text, dependencies: syncDependencies(text, r.dependencies) });
+                    }} />
                 </td>
+                <td><DependencyCell row={r} rowNo={i + 1} rowCount={rows.length} readOnly={readOnly} onChange={(patch) => onChange(i, patch)} /></td>
                 <td>
                   <select className={cn(cellInput, "pr-0")} value={r.sampleTypeId ?? ""} disabled={readOnly} aria-label={`Row ${i + 1} Sample Type`}
                     onChange={(e) => {
@@ -117,6 +130,22 @@ export function ProcessGrid({
                 </td>
                 <td className="text-center tabular-nums text-muted-foreground" data-actual-duration>{avg == null ? "—" : avg}</td>
                 <td>
+                  <select className={cn(cellInput, "pr-0")} value={r.durationRule ?? "fixed"} disabled={readOnly} aria-label={`Row ${i + 1} Duration Rule`}
+                    onChange={(e) => onChange(i, { durationRule: e.target.value as DurationRule })}>
+                    {DURATION_RULES.map((d) => <option key={d} value={d}>{DURATION_RULE_LABEL[d]}</option>)}
+                  </select>
+                </td>
+                <td>
+                  <input className={cn(cellInput, "text-right tabular-nums", r.durationRule === "quantity" && !(Number(r.dailyCapacity) > 0) && "border-amber-400")}
+                    value={r.dailyCapacity ?? ""} disabled={readOnly} inputMode="decimal" aria-label={`Row ${i + 1} Daily Capacity`}
+                    placeholder={r.durationRule === "line" ? "line" : ""}
+                    onChange={(e) => { const v = e.target.value.replace(/[^\d.]/g, ""); onChange(i, { dailyCapacity: v === "" ? null : (v as unknown as number) }); }} />
+                </td>
+                <td><PlanningCell row={r} rowNo={i + 1} readOnly={readOnly} onChange={(patch) => onChange(i, patch)} /></td>
+                <td className="text-center">
+                  <Checkbox checked={r.mandatory !== false} disabled={readOnly} aria-label={`Row ${i + 1} Mandatory`} onCheckedChange={(v) => onChange(i, { mandatory: v === true })} />
+                </td>
+                <td>
                   <TnaLookup kind="resource" compact value={r.resourceId} display={r.resourceCode ?? ""} disabled={readOnly} ariaLabel={`Row ${i + 1} Resource`}
                     onChange={(o) => onChange(i, { resourceId: o ? Number(o.id) : null, resourceCode: (o?.code as string) ?? null, resourceName: (o?.name as string) ?? null })} />
                 </td>
@@ -153,7 +182,7 @@ export function ProcessGrid({
             );
           })}
           {!rows.length && (
-            <tr><td colSpan={15} className="px-3 py-10 text-center text-xs text-muted-foreground">No process rows yet — use <b>Add Row</b> or <b>Copy From Template</b>.</td></tr>
+            <tr><td colSpan={20} className="px-3 py-10 text-center text-xs text-muted-foreground">No process rows yet — use <b>Add Row</b> or <b>Copy From Template</b>.</td></tr>
           )}
         </tbody>
       </table>
