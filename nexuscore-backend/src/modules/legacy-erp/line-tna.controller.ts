@@ -46,6 +46,8 @@ export class LineTnaController {
     return {
       read: granted.has('line-tna:read'), create: granted.has('line-tna:create'), update: granted.has('line-tna:update'),
       delete: granted.has('line-tna:delete'), approve: granted.has('line-tna:approve'),
+      // Posting a daily actual writes an Order Manufacturing Entry, so it also needs that screen's right.
+      postProduction: granted.has('order-manufacturing:update'),
     };
   }
 

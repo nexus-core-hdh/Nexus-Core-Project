@@ -1,5 +1,5 @@
-// Line-wise Production TNA: the REAL pages (Production Lines, Teams, Line-wise TNA, Grand Gantt, and the dependency
-// editor / Process Flow of the Production TNA template) in the REAL workspace tab system with the app's CSS, in
+// Line-wise Production TNA: the REAL pages (Production Lines, Teams, Line-wise TNA, Grand Gantt, the dependency
+// editor / Process Flow of the Production TNA template, and Phase B: Line Daily Production, Line Handovers, Reallocate) in the REAL workspace tab system with the app's CSS, in
 // React.StrictMode. The REAL lib/nexuscore-api.ts runs; only window.fetch is replaced by an in-memory backend shaped
 // like legacy-erp/line-tna.controller.ts (window.__srv), recording every request in window.__req.
 //   Run: node --test scripts/line-tna.browser.test.mjs      Screenshots: LT_SHOT_DIR=<folder>
@@ -13,7 +13,7 @@ import { compileAppCss } from "./grid-scroll-probe.mjs";
 
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const B = "/production-tracking";
-const SCREENS = ["lines", "teams", "line-tna", "line-gantt", "tna"];
+const SCREENS = ["lines", "teams", "line-tna", "line-gantt", "tna", "line-daily", "line-handovers"];
 
 const STUBS = {
   "next/navigation": `
@@ -60,7 +60,8 @@ const workspace = () => {
   const sum = (x) => x.reduce((t, a) => t + a.quantity, 0);
   const approved = sum(live.filter((a) => a.status === "approved"));
   return { today: "2026-12-19", workOrder: s.workOrder, assignment: s.assignment, processes: s.processes, allocations: s.allocations,
-    totals: { orderQty: s.workOrder.orderQty, allocated: sum(live), approved, draft: sum(live) - approved, remaining: s.workOrder.orderQty - sum(live) }, version: "v" + s.ver };
+    totals: { orderQty: s.workOrder.orderQty, allocated: sum(live), approved, draft: sum(live) - approved, remaining: s.workOrder.orderQty - sum(live) }, version: "v" + s.ver,
+    reallocations: s.reallocations || [], dailyReady: true };
 };
 const preview = () => {
   const s = window.__state;
@@ -98,6 +99,31 @@ window.__srv = (method, full, body) => {
   }
   if ((x = m(/allocations\/(\d+)\/cancel$/))) { const a = s.allocations.find((y) => y.id === Number(x[1])); a.status = "cancelled"; a.cancelReason = body.reason; a.cancelledAt = "2026-12-19"; s.ver++; return { message: "Cancelled" }; }
   if (p === L + "/gantt") return s.gantt;
+  // Phase B
+  if ((x = m(/allocations\/(\d+)\/reallocate$/))) {
+    const a = s.allocations.find((y) => y.id === Number(x[1])), to = line(body.toLineId);
+    a.quantity -= body.quantity; s.ver++;
+    s.allocations.push({ ...a, id: 300, lineId: to.id, lineCode: to.code, lineName: to.name, quantity: body.quantity, status: "draft", startedQty: 0, actualEntries: 0, handovers: 0, plannedStart: body.plannedStart });
+    s.reallocations = [{ id: 1, fromAllocationId: a.id, toAllocationId: 300, fromLine: a.lineCode, toLine: to.code, quantity: body.quantity, fromQtyBefore: a.quantity + body.quantity, startedQty: a.startedQty, reason: body.reason, createdAt: "2026-12-21" }];
+    return { moved: body.quantity, sourceLeft: a.quantity, notes: ["The moved quantity is a draft on the new line."], workspace: workspace() };
+  }
+  if (p === L + "/daily/board") return s.board;
+  if (m(/daily\/processes\/\d+$/)) return s.proc;
+  if (p === L + "/daily/plans" && method === "PUT") return { changed: body.entries.length };
+  if (p === L + "/daily/plans/generate") return { created: body.lineProcessIds.length * 3, skipped: [] };
+  if (p === L + "/daily/actuals" && method === "POST") {
+    if (s.actualFail) { s.actualFail = false; return err(400, "Production date can't be in the future"); }
+    return { id: 77, replayed: false, warnings: ["Line L1 Sewing: good + rejected (2,100) is more than its planned 2,000."], context: s.proc };
+  }
+  if (m(/daily\/actuals\/\d+\/delete$/)) return { message: "Deleted", context: s.proc };
+  if (m(/daily\/actuals\/\d+$/) && method === "PUT") return { id: 1, warnings: [], context: s.proc };
+  if (p === L + "/handovers" && method === "GET") return s.handovers.filter((h) => !qs.get("status") || h.status === qs.get("status"));
+  if (p === L + "/handovers" && method === "POST") return { id: 90, ...body, status: "issued" };
+  if ((x = m(/handovers\/(\d+)\/(receive|cancel)$/))) {
+    const h = s.handovers.find((y) => y.id === Number(x[1]));
+    Object.assign(h, x[2] === "receive" ? { status: "received", acceptedQty: body.acceptedQty, rejectedQty: body.rejectedQty, receivedDate: body.receivedDate } : { status: "cancelled", cancelReason: body.reason });
+    return h;
+  }
   // the TNA template screen
   if (p === T + "/access") return { read: true, create: true, update: true, delete: true };
   if (p === T + "/refs/process") return [1, 2, 3].map((id) => ({ id, code: "P" + id, name: "Process " + id }));
@@ -118,7 +144,26 @@ const ln = (id, extra = {}) => ({ id, code: `L${id}`, name: `Line ${id}`, explan
 const proc = (itemNo, name, extra = {}) => ({ id: itemNo, itemNo, processId: itemNo, processCode: null, processName: name, activityExplanation: null, durationDays: 3, durationRule: "fixed", quantityBasis: "allocation", unitId: null, unitCode: null, dailyCapacity: null, mandatory: true, dependencyCondition: "AND", parallelGroup: null, previousOrderNo: null, deps: [], ...extra });
 const g = (id, wo, lineId, itemNo, start, end, extra = {}) => ({ id, allocationId: wo * 10 + lineId, itemNo, processId: itemNo, processCode: null, processName: `Process ${itemNo}`, workOrderId: wo, workOrderNo: `WO-${wo}`, deliveryDate: "2027-01-02", lineId, lineCode: `L${lineId}`, lineName: `Line ${lineId}`, lineQty: 1000, color: null, size: null, lotNo: null, plannedQty: 1000, unitCode: null, durationRule: "fixed", durationDays: 2, dailyCapacity: null, plannedStart: start, plannedEnd: end, latestStart: start, latestFinish: end, floatDays: 0, critical: false, departmentCardId: null, departmentName: null, supervisorEmployeeId: null, supervisorName: null, teamId: null, teamName: null, dependencyCondition: "AND", deps: [], status: "planned", delayDays: 0, windowDays: 3, orderActual: null, ...extra });
 const tl = (id, prev, deps, extra = {}) => ({ id, itemNo: id, previousOrderNo: prev, sampleTypeId: null, processId: id, processName: `Process ${id}`, activityExplanation: null, durationDays: 2, resourceId: null, capacity: null, explanation: null, specialCode: null, inUse: true, dependencies: deps, dependencyCondition: "AND", parallelGroup: null, durationRule: "fixed", quantityBasis: "allocation", unitId: null, dailyCapacity: null, departmentCardId: null, supervisorEmployeeId: null, teamId: null, mandatory: true, ...extra });
-const ALL = { read: true, create: true, update: true, delete: true, approve: true };
+const ALL = { read: true, create: true, update: true, delete: true, approve: true, postProduction: true };
+const lpInfo = (id, lineId, itemNo, name, extra = {}) => ({ id, allocationId: 40 + lineId, itemNo, processId: itemNo, processCode: null, processName: name, plannedQty: 2000, unitId: null, unitCode: null, durationRule: "line", dailyCapacity: 500,
+  plannedStart: "2026-12-18", plannedEnd: "2026-12-23", critical: false, floatDays: 0, workOrderId: 10, workOrderNo: "WO-10", lineId, lineCode: `L${lineId}`, lineName: `Line ${lineId}`, lineQty: 2000,
+  color: null, size: null, lotNo: null, allocationStatus: "approved", supervisorEmployeeId: null, supervisorName: null, teamId: null, teamName: null, orderLocked: false, ...extra });
+const progress = (extra = {}) => ({ good: 900, rejected: 10, rework: 5, downtimeMinutes: 30, entries: 2, firstDate: "2026-12-18", lastDate: "2026-12-20", handedOver: 300, receivedAccepted: 0, receivedRejected: 0, awaitingReceipt: 0, ...extra });
+const brow = (id, lineId, itemNo, name, extra = {}) => ({ ...lpInfo(id, lineId, itemNo, name), status: "in-progress", dayPlan: 500, dayPlanRows: 1, dayShiftRows: 0, planToDate: 1500, hasPlan: true,
+  day: { good: 450, rejected: 5, rework: 0, downtimeMinutes: 0, entries: 1 }, goodToDate: 900, total: progress(), balance: 1100, percent: 45, handoverable: 600, inWindow: true, ...extra });
+const hov = (id, status, extra = {}) => ({ id, workOrderId: 10, workOrderNo: "WO-10", fromLineProcessId: 1, toLineProcessId: 2, fromLine: "L1", fromProcess: "Cutting", fromItemNo: 1, toLine: "L1", toProcess: "Sewing", toItemNo: 2,
+  qty: 300, handoverDate: "2026-12-20", remarks: null, status, receivedDate: null, receivedQty: null, acceptedQty: null, rejectedQty: null, receiveRemarks: null, cancelReason: null, ...extra });
+const DAILY = {
+  board: { date: "2026-12-21", today: "2026-12-21", summary: { processes: 2, dayPlan: 500, dayGood: 450, dayRejected: 5, dayRework: 0, delayed: 0, lines: 1 },
+    rows: [brow(1, 1, 1, "Cutting"), brow(2, 1, 2, "Sewing", { hasPlan: false, dayPlan: null, dayPlanRows: 0, planToDate: null, day: { good: 0, rejected: 0, rework: 0, downtimeMinutes: 0, entries: 0 }, status: "due" })] },
+  proc: { today: "2026-12-21", process: lpInfo(1, 1, 1, "Cutting"), colors: [{ color: "NAVY", sizes: ["M", "L"] }], shifts: [{ id: "s1", name: "Morning", startTime: "06:00", endTime: "14:00" }],
+    plans: [{ id: 1, planDate: "2026-12-18", shiftId: null, shiftName: null, plannedQty: 500, remarks: null, source: "generated" }],
+    actuals: [{ id: 5, productionId: 55, actualDate: "2026-12-18", shiftId: null, shiftName: null, employeeId: null, employeeName: null, resourceId: null, resourceCode: null, rejectedQty: 10, reworkQty: 5, downtimeMinutes: 30,
+      delayReason: "Power cut", remarks: null, deletedAt: null, deleteReason: null, productionDeleted: false, documentNo: null, factoryName: null, qualityName: null, weight: null, sizes: { M: 500, L: 400 }, color: "NAVY", good: 900, live: true }],
+    handovers: [hov(11, "issued")], successors: [{ id: 2, itemNo: 2, processName: "Sewing", lineCode: "L1", lineId: 1 }, { id: 3, itemNo: 2, processName: "Sewing", lineCode: "L2", lineId: 2 }],
+    progress: progress(), status: "in-progress", handoverable: 600, planTotal: 500 },
+  handovers: [hov(11, "issued"), hov(12, "received", { acceptedQty: 280, rejectedQty: 20, receivedDate: "2026-12-20" })],
+};
 const fixture = (over = {}) => ({
   access: ALL, ver: 1, lines: [ln(1, { allocations: 1 }), ln(2, { dailyCapacity: null })], teams: [],
   workOrder: { id: 10, no: "WO-10", customer: "Acme", style: { code: "ST-1", name: "Polo" }, orderDate: "2026-12-01", deliveryDate: "2027-01-20", orderQty: 20000, orderQtySource: "items", closed: false },
@@ -130,6 +175,7 @@ const fixture = (over = {}) => ({
     orders: [{ id: 10, no: "WO-10", deliveryDate: "2027-01-02", finish: "2026-12-22" }], range: { from: "2026-12-14", to: "2026-12-22" }, summary: { processes: 3, critical: 2, delayed: 1, completed: 1, lines: 2, orders: 1 } },
   tna: { id: 1, tnaNo: "T1", explanation: "Basic", customerAccountId: null, styleCardId: null, styleGroup: null, brand: null, styleDepartmentId: null, inUse: true, version: "t1", assignedOrders: 0, assignmentHistory: 0, updatedAt: "2026-12-19",
     lines: [tl(1, null, []), tl(2, "1", [{ itemNo: 1, type: "SS", lagDays: 2 }], { parallelGroup: "A", durationRule: "quantity", dailyCapacity: 500, mandatory: false }), tl(3, "1", [{ itemNo: 1, type: "FS", lagDays: 0 }])] },
+  ...DAILY,
   ...over,
 });
 
@@ -168,6 +214,8 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     await page.click(opt);
     await page.waitFor(`!document.querySelector('[cmdk-item]')`, { timeout: 5000, label: "lookup closed" });
   };
+  /** Clicks once dialog animations have finished (a click during the zoom-in lands beside the target). */
+  const tap = async (expr) => { await settled(); await page.click(expr); };
   const toast = (kind, re) => page.waitFor(`(window.__toasts || []).some(([k, m]) => k === ${JSON.stringify(kind)} && ${re}.test(m))`, { timeout: 5000, label: `toast ${re}` });
 
   it("1. allocation: defaults to the open quantity; saves, previews, approves after confirming; cancels with a reason", async () => {
@@ -317,5 +365,115 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     assert.equal(u.body.lines[2].dependencyCondition, "OR");
     const l2 = u.body.lines[1];
     assert.deepEqual([l2.dependencies, l2.parallelGroup, l2.durationRule, l2.dailyCapacity, l2.mandatory], [[{ itemNo: 1, type: "SS", lagDays: 2 }], "A", "quantity", 500, false]);
+  });
+
+  it("7. Line Daily Production: the day's plan edited in place, Generate for unplanned rows, an actual posted (same key on retry) with its warning", async () => {
+    await boot(`${B}/line-daily`, fixture());
+    await page.waitFor(`document.querySelectorAll('[data-board-row]').length === 2`, { timeout: 20000, label: "board" });
+    assert.match((await reqs("GET", "daily/board"))[0].path, /date=\d{4}-\d{2}-\d{2}/);
+    await shot("line-daily.png");
+    // The day's plan: typed and committed on Enter / blur.
+    await set("Day plan L1 Sewing", "480");
+    // React's onBlur listens to focusout.
+    await page.evaluate(`${label("Day plan L1 Sewing")}.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))`);
+    await page.waitFor(`window.__req.some((r) => r.method === 'PUT' && r.path.endsWith('/daily/plans'))`, { timeout: 5000, label: "plan saved" });
+    const [plan] = await reqs("PUT", "daily/plans$");
+    assert.deepEqual(plan.body.entries, [{ lineProcessId: 2, planDate: plan.body.entries[0].planDate, plannedQty: 480 }]);
+    await press("Generate plans (1)");
+    await toast("success", "/3 day plans created/");
+    assert.deepEqual((await reqs("POST", "plans/generate$"))[0].body, { lineProcessIds: [2] }, "only the process without a plan");
+    // Enter Actual: the only colour is chosen; good per size; a refused post keeps the dialog and its key.
+    await tap(`[...document.querySelectorAll('[data-board-row="L1/WO-10/1"] button')].find((b) => b.textContent.includes('Actual'))`);
+    await page.waitFor(`!!document.querySelector('[data-actual-dialog]')`, { timeout: 5000, label: "actual dialog" });
+    assert.equal(await page.evaluate(`${label("Colour")}.value`), "NAVY");
+    await page.evaluate("window.__state.actualFail = true");
+    await set("Good M", "600"); await set("Good L", "400"); await set("Rejected", "12"); await set("Shift", "s1");
+    await set("Downtime minutes", "20"); await set("Delay reason", "Needle change");
+    await pick("Employee", "Employee One");
+    await shot("line-actual.png");
+    await press("Post actual");
+    await toast("error", "/can't be in the future/");
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-actual-dialog]')`), true, "the form stays open");
+    await press("Post actual");
+    await toast("success", "/Actual posted — good 1,000/");
+    await toast("warning", "/more than its planned 2,000/");
+    const posts = await reqs("POST", "daily/actuals$");
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].body.requestKey, posts[1].body.requestKey, "a retry sends the same idempotency key");
+    assert.deepEqual([posts[1].body.lineProcessId, posts[1].body.color, posts[1].body.sizes, posts[1].body.rejectedQty, posts[1].body.shiftId, posts[1].body.employeeId, posts[1].body.downtimeMinutes, posts[1].body.delayReason],
+      [1, "NAVY", { M: 600, L: 400 }, 12, "s1", "e1", 20, "Needle change"]);
+  });
+
+  it("8. process panel: delete needs a reason; hand over to a following process; receive (over-quantity refused in the form); no posting without the Order Manufacturing right", async () => {
+    await boot(`${B}/line-daily`, fixture());
+    await page.waitFor(`document.querySelectorAll('[data-board-row]').length === 2`, { timeout: 20000, label: "board" });
+    await tap(`[...document.querySelectorAll('[data-board-row="L1/WO-10/1"] button')].find((b) => b.textContent.trim() === 'Open')`);
+    await page.waitFor(`!!document.querySelector('[data-actual-row="5"]')`, { timeout: 5000, label: "panel" });
+    await tap(label("Delete actual"));
+    await page.waitFor(`!!${label("Delete reason")}`, { label: "delete dialog" });
+    assert.equal(await page.evaluate(`${btn("Delete")}.disabled`), true, "a reason is required");
+    await set("Delete reason", "Wrong line");
+    await press("Delete");
+    await toast("success", "/deleted/");
+    assert.equal((await reqs("POST", "actuals/5/delete$"))[0].body.reason, "Wrong line");
+    await page.waitFor(`!document.querySelector('[role="dialog"] textarea')`, { label: "delete dialog closed" });
+    await settled();
+    await tap(`[...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.startsWith('Handovers'))`);
+    await page.waitFor(`!!document.querySelector('[data-issue-handover]')`, { label: "handover tab" });
+    assert.equal(await page.evaluate(`${label("Handover quantity")}.value`), "600", "defaults to what is left to hand over");
+    await set("Receiving process", "3"); await set("Handover quantity", "250");
+    await shot("line-handover-issue.png");
+    await press("Hand over");
+    await toast("success", "/Handed over 250/");
+    const [h] = await reqs("POST", "/handovers$");
+    assert.deepEqual([h.body.fromLineProcessId, h.body.toLineProcessId, h.body.qty], [1, 3, 250]);
+    assert.ok(h.body.requestKey);
+    await tap(`[...document.querySelectorAll('[data-handover-row="11"] button')].find((b) => b.textContent.includes('Receive'))`);
+    await page.waitFor(`!!document.querySelector('[data-receive-dialog]')`, { label: "receive dialog" });
+    await set("Accepted quantity", "290"); await set("Rejected quantity", "20");
+    assert.equal(await page.evaluate(`${btn("Receive")}.disabled`), true, "accepted + rejected over the handed-over 300");
+    await set("Accepted quantity", "280");
+    await press("Receive");
+    await toast("success", "/Received 300/");
+    assert.deepEqual((await reqs("POST", "handovers/11/receive$"))[0].body.acceptedQty, 280);
+    await page.close(); page = null;
+    await boot(`${B}/line-daily`, fixture({ access: { ...ALL, postProduction: false } }));
+    await page.waitFor(`document.querySelectorAll('[data-board-row]').length === 2`, { timeout: 20000, label: "board" });
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-daily-board] button')].some((b) => b.textContent.includes('Actual'))`), false, "no Actual button without order-manufacturing:update");
+  });
+
+  it("9. Reallocate: only the unstarted quantity is offered; the moved quantity comes back as a draft; history shown; Cancel hidden once started", async () => {
+    const a = { id: 41, lineId: 1, lineCode: "L1", lineName: "Line 1", quantity: 2000, color: null, size: null, lotNo: null, plannedStart: "2026-12-18", targetEnd: null, skipItemNos: [], manualQty: {}, status: "approved", remarks: null, plannedFinish: "2026-12-23", startedQty: 910, actualEntries: 2, handovers: 1 };
+    await boot(`${B}/line-tna?wo=10`, fixture({ allocations: [a] }));
+    await page.waitFor(`!!document.querySelector('[data-allocation-status="approved"]')`, { timeout: 20000, label: "approved" });
+    assert.match(await page.evaluate(`document.querySelector('[data-started]').textContent`), /Produced 910/);
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-allocation-status="approved"] button')].some((b) => b.textContent.trim() === 'Cancel')`), false);
+    await press("Reallocate");
+    await page.waitFor(`!!document.querySelector('[data-reallocate-dialog]')`, { label: "dialog" });
+    assert.equal(await page.evaluate(`${label("Quantity to move")}.value`), "1090");
+    await pick("Reallocate to line", "L2");
+    await set("Quantity to move", "800"); await set("Reallocation reason", "L1 overloaded");
+    await shot("line-reallocate.png");
+    await press("Reallocate");
+    await page.waitFor(`!!document.querySelector('[data-draft-row]') && !!document.querySelector('[data-reallocations]')`, { timeout: 8000, label: "draft + history" });
+    const [r] = await reqs("POST", "reallocate$");
+    assert.deepEqual([r.body.toLineId, r.body.quantity, r.body.reason], [2, 800, "L1 overloaded"]);
+    assert.equal(await page.evaluate(`${label("Line row 1 Quantity")}.value`), "800");
+  });
+
+  it("10. Line Handovers register: waiting ones by default, filters go to the server, cancel needs a reason", async () => {
+    await boot(`${B}/line-handovers`, fixture());
+    await page.waitFor(`document.querySelectorAll('[data-handover-row]').length === 1`, { timeout: 20000, label: "waiting handovers" });
+    assert.match((await reqs("GET", "/handovers"))[0].path, /status=issued/);
+    await set("Status filter", "");
+    await page.waitFor(`document.querySelectorAll('[data-handover-row]').length === 2`, { timeout: 5000, label: "all statuses" });
+    await shot("line-handovers.png");
+    await tap(`[...document.querySelectorAll('[data-handover-row="11"] button')].find((b) => b.textContent.trim() === 'Cancel')`);
+    await page.waitFor(`!!${label("Cancel handover reason")}`, { label: "cancel dialog" });
+    assert.equal(await page.evaluate(`${btn("Cancel handover")}.disabled`), true);
+    await set("Cancel handover reason", "Wrong process");
+    await press("Cancel handover");
+    await toast("success", "/cancelled/");
+    assert.equal((await reqs("POST", "handovers/11/cancel$"))[0].body.reason, "Wrong process");
   });
 });

@@ -2002,7 +2002,7 @@ export type LineTnaGanttQuery = {
   from?: string; to?: string; criticalOnly?: string;
 };
 export const lineTnaApi = {
-  access: () => api.get<{ read: boolean; create: boolean; update: boolean; delete: boolean; approve: boolean }>(`${LINE_TNA}/access`),
+  access: () => api.get<{ read: boolean; create: boolean; update: boolean; delete: boolean; approve: boolean; postProduction: boolean }>(`${LINE_TNA}/access`),
   refs: (kind: string, search?: string) => api.get<any[]>(`${LINE_TNA}/refs/${kind}${search ? `?search=${encodeURIComponent(search)}` : ''}`),
   lines: (q: { search?: string; inUse?: string } = {}) => api.get<any[]>(`${LINE_TNA}/lines${trackingQuery(q)}`),
   line: (id: number) => api.get(`${LINE_TNA}/lines/${id}`),
@@ -2017,6 +2017,19 @@ export const lineTnaApi = {
   // 409 = plan dates change and confirm was not sent, or the allocation changed since the preview: preview again.
   approve: (workOrderId: number, body: { allocationIds?: number[]; confirm?: boolean; version?: string }) => api.post(`${LINE_TNA}/orders/${workOrderId}/approve`, body),
   cancel: (allocationId: number, reason?: string) => api.post(`${LINE_TNA}/allocations/${allocationId}/cancel`, { reason }),
+  // Phase B — daily plan / actual / handover / reallocation (line-tna-daily.controller.ts).
+  reallocate: (allocationId: number, body: { toLineId: number; quantity: number; plannedStart: string; reason: string }) => api.post(`${LINE_TNA}/allocations/${allocationId}/reallocate`, body),
+  dailyBoard: (q: { date?: string; lineId?: number; workOrderId?: number }) => api.get(`${LINE_TNA}/daily/board${trackingQuery(q)}`),
+  dailyProcess: (lineProcessId: number) => api.get(`${LINE_TNA}/daily/processes/${lineProcessId}`),
+  savePlans: (entries: { lineProcessId: number; planDate: string; shiftId?: string | null; plannedQty: number | null; remarks?: string | null }[]) => api.put(`${LINE_TNA}/daily/plans`, { entries }),
+  generatePlans: (lineProcessIds: number[]) => api.post(`${LINE_TNA}/daily/plans/generate`, { lineProcessIds }),
+  postActual: (body: Record<string, unknown>) => api.post(`${LINE_TNA}/daily/actuals`, body),
+  updateActual: (id: number, body: Record<string, unknown>) => api.put(`${LINE_TNA}/daily/actuals/${id}`, body),
+  deleteActual: (id: number, reason: string) => api.post(`${LINE_TNA}/daily/actuals/${id}/delete`, { reason }),
+  handovers: (q: { workOrderId?: number; lineId?: number; status?: string } = {}) => api.get<any[]>(`${LINE_TNA}/handovers${trackingQuery(q)}`),
+  issueHandover: (body: { fromLineProcessId: number; toLineProcessId: number; qty: number; handoverDate: string; remarks?: string | null; requestKey?: string }) => api.post(`${LINE_TNA}/handovers`, body),
+  receiveHandover: (id: number, body: { acceptedQty: number; rejectedQty: number; receivedDate: string; remarks?: string | null }) => api.post(`${LINE_TNA}/handovers/${id}/receive`, body),
+  cancelHandover: (id: number, reason: string) => api.post(`${LINE_TNA}/handovers/${id}/cancel`, { reason }),
   gantt: (q: LineTnaGanttQuery) => api.get(`${LINE_TNA}/gantt${trackingQuery(q)}`),
   exportGantt: (q: LineTnaGanttQuery, format: 'xlsx' | 'pdf') =>
     downloadGetFile(`${LINE_TNA}/gantt/export${trackingQuery({ ...q, format })}`, `line-wise-tna.${format}`),

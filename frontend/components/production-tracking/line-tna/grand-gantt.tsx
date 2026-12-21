@@ -310,7 +310,7 @@ export function LineGanttScreen() {
           <span className="inline-flex items-center gap-1"><span className="h-2.5 w-4 rounded-sm bg-slate-300/50 ring-1 ring-slate-300" />Float (latest finish)</span>
           <span className="inline-flex items-center gap-1"><span className="h-3 w-px bg-primary" />Today</span>
           <span className="inline-flex items-center gap-1"><span className="h-3 border-l-2 border-dashed border-orange-500" />Delivery date</span>
-          <span>Actual progress = Production Tracking&apos;s order-level figure (line-wise actuals come with Phase B).</span>
+          <span>Progress shading = the line&apos;s own daily actuals (a process in its own unit, e.g. kg, shows the order-level figure).</span>
         </div>
       )}
     </div>
@@ -338,14 +338,17 @@ function GanttBar({ r, x, dayW }: { r: GanttRow; x: (d: string) => number; dayW:
   const left = x(r.plannedStart);
   const w = Math.max(dayW, x(r.plannedEnd) + dayW - left);
   const floatEnd = r.latestFinish && r.latestFinish > r.plannedEnd ? x(r.latestFinish) + dayW : null;
-  const pct = r.orderActual?.percent;
+  // The line's own daily actuals (Phase B); a process planned in its own unit has no line % and shows the order's figure.
+  const pct = r.lineActual?.percent ?? (r.lineActual?.entries ? null : r.orderActual?.percent);
+  const la = r.lineActual;
   const title = [
     `${r.processName} — ${r.workOrderNo} · line ${r.lineCode}`,
     `Planned ${fmtDate(r.plannedStart)} – ${fmtDate(r.plannedEnd)} (${r.windowDays} days)`,
     r.plannedQty != null ? `Qty ${fmtNum(r.plannedQty)}${r.unitCode ? ` ${r.unitCode}` : ""}` : null,
     r.latestFinish ? `Latest finish ${fmtDate(r.latestFinish)} · float ${r.floatDays} d${r.critical ? " · critical" : ""}` : null,
     `Status ${GANTT_STATUS_LABEL[r.status]}${r.delayDays ? ` (${r.delayDays} working days late)` : ""}`,
-    r.orderActual ? `Order actual: ${fmtNum(r.orderActual.completed)}${r.orderActual.planned != null ? ` / ${fmtNum(r.orderActual.planned)}` : ""}${r.orderActual.unit ? ` ${r.orderActual.unit}` : ""}${pct != null ? ` (${Math.round(pct)}%)` : ""}${r.orderActual.start ? ` · started ${fmtDate(r.orderActual.start)}` : ""}` : null,
+    la?.entries ? `Line actual: good ${fmtNum(la.good)}${r.plannedQty != null && la.percent != null ? ` / ${fmtNum(r.plannedQty)} (${la.percent}%)` : ""} · rejected ${fmtNum(la.rejected)} · rework ${fmtNum(la.rework)}${la.start ? ` · ${fmtDate(la.start)} – ${fmtDate(la.last)}` : ""}` : "Line actual: none yet",
+    r.orderActual ? `Order actual (all lines): ${fmtNum(r.orderActual.completed)}${r.orderActual.planned != null ? ` / ${fmtNum(r.orderActual.planned)}` : ""}${r.orderActual.unit ? ` ${r.orderActual.unit}` : ""}${pct != null ? ` (${Math.round(pct)}%)` : ""}${r.orderActual.start ? ` · started ${fmtDate(r.orderActual.start)}` : ""}` : null,
     r.supervisorName ? `Supervisor ${r.supervisorName}` : null, r.teamName ? `Team ${r.teamName}` : null,
   ].filter(Boolean).join("\n");
   return (

@@ -7,7 +7,11 @@ import { Lock } from "lucide-react";
 import { lineTnaApi } from "@/lib/nexuscore-api";
 import type { DepCondition, DurationRule, TnaDependency } from "@/lib/production-tna/types";
 
-export interface LineTnaAccess { read: boolean; create: boolean; update: boolean; delete: boolean; approve: boolean }
+export interface LineTnaAccess {
+  read: boolean; create: boolean; update: boolean; delete: boolean; approve: boolean;
+  /** order-manufacturing:update — a daily actual IS an Order Manufacturing Entry. */
+  postProduction?: boolean;
+}
 
 export interface ProductionLine {
   id: number; code: string; name: string; explanation: string | null; inUse: boolean;
@@ -32,6 +36,12 @@ export interface Allocation {
   teamId: number | null; teamName: string | null; plannedStart: string | null; targetEnd: string | null; skipItemNos: number[];
   manualQty: Record<string, number>; status: "draft" | "approved" | "cancelled"; remarks: string | null; approvedAt: string | null;
   cancelledAt: string | null; cancelReason: string | null; plannedFinish: string | null;
+  /** Phase B: produced on this line so far (good + rejected, most of any piece-based process), live actuals and handovers. */
+  startedQty?: number; actualEntries?: number; handovers?: number;
+}
+export interface Reallocation {
+  id: number; fromAllocationId: number; toAllocationId: number | null; fromLine: string; toLine: string; quantity: number;
+  fromQtyBefore: number; startedQty: number; reason: string; createdAt: string;
 }
 export interface Workspace {
   today: string;
@@ -41,6 +51,8 @@ export interface Workspace {
   allocations: Allocation[];
   totals: { orderQty: number; allocated: number; approved: number; draft: number; remaining: number };
   version: string;
+  reallocations?: Reallocation[];
+  dailyReady?: boolean;
 }
 export interface PreviewProcess {
   itemNo: number; processId: number; processCode: string | null; processName: string; plannedQty: number | null; unitCode: string | null;
@@ -69,6 +81,8 @@ export interface GanttRow {
   supervisorName: string | null; teamId: number | null; teamName: string | null; dependencyCondition: DepCondition; deps: TnaDependency[];
   status: GanttStatus; delayDays: number; windowDays: number;
   orderActual: { start: string | null; end: string | null; completed: number; planned: number | null; unit: string | null; percent: number | null } | null;
+  /** Phase B: this line's own daily actuals. */
+  lineActual?: { good: number; rejected: number; rework: number; entries: number; start: string | null; last: string | null; percent: number | null; handedOver: number };
 }
 export interface GanttData {
   today: string; workingDays: number[]; truncated: boolean; rows: GanttRow[];
@@ -116,3 +130,47 @@ export function NoAccess({ what }: { what: string }) {
     </div>
   );
 }
+
+// ─────────────── Phase B: daily plan / actual / handover ───────────────
+
+export interface LineProgress {
+  good: number; rejected: number; rework: number; downtimeMinutes: number; entries: number; firstDate: string | null; lastDate: string | null;
+  handedOver: number; receivedAccepted: number; receivedRejected: number; awaitingReceipt: number;
+}
+export interface LineProcessInfo {
+  id: number; allocationId: number; itemNo: number; processId: number; processCode: string | null; processName: string | null;
+  plannedQty: number | null; unitId: number | null; unitCode: string | null; durationRule: DurationRule; dailyCapacity: number | null;
+  plannedStart: string; plannedEnd: string; critical: boolean; floatDays: number; workOrderId: number; workOrderNo: string;
+  lineId: number; lineCode: string; lineName: string; lineQty: number; color: string | null; size: string | null; lotNo: string | null;
+  allocationStatus: string; supervisorEmployeeId: string | null; supervisorName: string | null; teamId: number | null; teamName: string | null; orderLocked: boolean;
+}
+export interface BoardRow extends LineProcessInfo {
+  status: GanttStatus; dayPlan: number | null; dayPlanRows: number; dayShiftRows: number; planToDate: number | null; hasPlan: boolean;
+  day: { good: number; rejected: number; rework: number; downtimeMinutes: number; entries: number };
+  goodToDate: number; total: LineProgress; balance: number | null; percent: number | null; handoverable: number; inWindow: boolean;
+}
+export interface Board {
+  date: string; today: string; rows: BoardRow[];
+  summary: { processes: number; dayPlan: number; dayGood: number; dayRejected: number; dayRework: number; delayed: number; lines: number };
+}
+export interface DailyPlanRow { id: number; planDate: string; shiftId: string | null; shiftName: string | null; plannedQty: number; remarks: string | null; source: "manual" | "generated" }
+export interface ActualRow {
+  id: number; productionId: number; actualDate: string; shiftId: string | null; shiftName: string | null; employeeId: string | null; employeeName: string | null;
+  resourceId: number | null; resourceCode: string | null; rejectedQty: number; reworkQty: number; downtimeMinutes: number; delayReason: string | null; remarks: string | null;
+  deletedAt: string | null; deleteReason: string | null; productionDeleted: boolean; documentNo: string | null; factoryName: string | null; qualityName: string | null;
+  weight: number | null; sizes: Record<string, number>; color: string | null; good: number; live: boolean;
+}
+export interface HandoverRow {
+  id: number; workOrderId: number; workOrderNo: string; fromLineProcessId: number; toLineProcessId: number; fromLine: string; fromProcess: string | null; fromItemNo: number;
+  toLine: string; toProcess: string | null; toItemNo: number; qty: number; handoverDate: string; remarks: string | null; status: "issued" | "received" | "cancelled";
+  receivedDate: string | null; receivedQty: number | null; acceptedQty: number | null; rejectedQty: number | null; receiveRemarks: string | null; cancelReason: string | null;
+}
+export interface ProcessContext {
+  today: string; process: LineProcessInfo; colors: { color: string; sizes: string[] }[]; shifts: { id: string; name: string; startTime: string; endTime: string }[];
+  plans: DailyPlanRow[]; actuals: ActualRow[]; handovers: HandoverRow[];
+  successors: { id: number; itemNo: number; processName: string | null; lineCode: string; lineId: number }[];
+  progress: LineProgress; status: GanttStatus; handoverable: number; planTotal: number;
+}
+export const HANDOVER_STATUS_LABEL: Record<HandoverRow["status"], string> = { issued: "Waiting receipt", received: "Received", cancelled: "Cancelled" };
+/** A fresh idempotency key for one submit (a retried request with the same key writes nothing twice). */
+export const requestKey = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;

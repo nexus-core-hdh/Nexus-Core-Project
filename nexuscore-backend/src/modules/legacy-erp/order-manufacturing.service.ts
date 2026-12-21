@@ -656,6 +656,150 @@ export class OrderManufacturingService {
     return this.getEntries(workOrderId, processId, canonicalColor, dto.mode);
   }
 
+  // ── Line-wise TNA daily actuals (decision 2026-12-19: actuals extend Order Manufacturing Entry) ─────────────
+  // A line's daily actual IS a Manufacturing IN entry. These helpers write the same MA_WorkOrderProduction (+ variant)
+  // rows saveEntries writes, with the same column mapping and the same rules (Work Order open, process on the Route,
+  // a Production Colour of the order, size quantities ≥ 0, a Document No unique per Factory / Process / Colour / IN),
+  // inside the CALLER's transaction so the line's detail row (line-tna-daily.service.ts) and the production row are
+  // written together or not at all. saveEntries is unchanged; such entries show on this screen like any other.
+
+  /** The order / process / colour a receipt is written for, validated; throws when the order is closed or locked. */
+  async receiptTarget(workOrderId: number, processId: number, color: string, opts: { newEntry: boolean }) {
+    await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order');
+    await this.assertOpen(workOrderId);
+    const head = await this.header(workOrderId, processId);
+    if (!head.process) throw new BadRequestException('A valid Process is required.');
+    if (opts.newEntry) {
+      const allowed = await this.allowedProcesses(workOrderId);
+      if (allowed.restricted && !allowed.processes.some((p) => p.id === processId)) {
+        throw new BadRequestException(`Process "${[head.process.code, head.process.name].filter(Boolean).join(' ')}" is not on this Work Order's Route (${allowed.route?.name ?? ''}), so no manufacturing entry can be recorded for it.`);
+      }
+    }
+    const items = await this.workOrderSvc.listItems(workOrderId);
+    const primaryItemId = items[0]?.id;
+    if (primaryItemId == null) throw new BadRequestException('This Work Order has no Style Info line yet.');
+    const variants = await this.workOrderSvc.listItemVariants(primaryItemId);
+    const variantBySize = new Map<string, number>();
+    let canonicalColor: string | null = null;
+    for (const v of variants as any[]) {
+      const [c, s] = String(v.explanation || '').split(COLOR_SIZE_SEP);
+      if (!c?.trim() || !s?.trim() || ck(c) !== ck(color || '')) continue;
+      canonicalColor = canonicalColor ?? c.trim();
+      if (!variantBySize.has(s.trim())) variantBySize.set(s.trim(), Number(v.id));
+    }
+    if (!canonicalColor) throw new BadRequestException(`"${color}" is not a Production Color of this Work Order.`);
+    return { workOrderId, workOrderNo: head.workOrder.workOrderNo, process: head.process, primaryItemId: Number(primaryItemId), color: canonicalColor, sizes: [...variantBySize.keys()], variantBySize };
+  }
+
+  /** The order's Production Colours and their sizes (primary Style Info line), for the line actual form. */
+  async colorSizes(workOrderId: number) {
+    const items = await this.workOrderSvc.listItems(workOrderId);
+    if (items[0]?.id == null) return [] as { color: string; sizes: string[] }[];
+    const out = new Map<string, { color: string; sizes: string[] }>();
+    for (const v of (await this.workOrderSvc.listItemVariants(items[0].id)) as any[]) {
+      const [c, s] = String(v.explanation || '').split(COLOR_SIZE_SEP);
+      if (!c?.trim() || !s?.trim()) continue;
+      const e = out.get(ck(c)) ?? { color: c.trim(), sizes: [] };
+      if (!e.sizes.includes(s.trim())) e.sizes.push(s.trim());
+      out.set(ck(c), e);
+    }
+    return [...out.values()];
+  }
+
+  /** Writes (id = null) or rewrites one Manufacturing IN row of `target`; returns its RecId. Audited like saveEntries. */
+  async writeReceipt(
+    tx: Prisma.TransactionClient,
+    target: Awaited<ReturnType<OrderManufacturingService['receiptTarget']>>,
+    e: { id: number | null; factoryId: number | null; date: string; documentNo: string | null; qualityTypeId: number | null; weight: number | null; explanation: string | null; resourceId: number | null; sizes: Record<string, number> },
+    audit: { userId: string; companyId: string },
+  ): Promise<number> {
+    const def = MODES.in;
+    const sizes: Record<string, number> = {};
+    for (const [s, q] of Object.entries(e.sizes)) {
+      if (!target.variantBySize.has(s)) throw new BadRequestException(`Size "${s}" is not a size of ${target.color} on this Work Order.`);
+      sizes[s] = Number(q) || 0;
+    }
+    assertAllNonNegative({ Weight: e.weight, ...Object.fromEntries(Object.entries(sizes).map(([s, q]) => [`Quantity (${s})`, q])) });
+    const quality = await this.qualityTypes();
+    const qualityMap = new Map(quality.map((q) => [q.id, q]));
+    if (e.qualityTypeId != null && !qualityMap.has(e.qualityTypeId)) throw new BadRequestException('Unknown Type (Quality Type).');
+    const accounts = await this.accountNames([e.factoryId]);
+    if (e.factoryId != null) {
+      await assertRefsSameCompany(this.prisma, [['FI_Account', e.factoryId, 'Factory']]);
+      if (!accounts.has(e.factoryId)) throw new BadRequestException('Unknown Factory.');
+    }
+    if (e.documentNo) {
+      const dup = await tx.$queryRaw<any[]>(Prisma.sql`
+        SELECT 1 FROM "MA_WorkOrderProduction" p JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+        WHERE it."WorkOrderId" = ${target.workOrderId} AND p."IsDeleted" = 0 AND p."ProcessId" = ${target.process.id} AND p."InOut" = ${def.inOut}
+          AND COALESCE(p."IsRepair", 0) = ${def.isRepair} AND lower(p."DocumentNo") = lower(${e.documentNo})
+          AND p."CurrentAccountId" IS NOT DISTINCT FROM ${e.factoryId}::bigint AND p."RecId" <> ${e.id ?? 0}
+          AND EXISTS (SELECT 1 FROM "MA_WorkOrderProductionVariant" v JOIN "MA_WorkOrderItemVariant" iv ON iv."RecId" = v."WorkOrderItemVariantId"
+            WHERE v."WorkOrderProductionId" = p."RecId" AND COALESCE(v."IsDeleted", 0) = 0 AND lower(trim(split_part(iv."Explanation", ${COLOR_SIZE_SEP}, 1))) = lower(${target.color}))
+        LIMIT 1`);
+      if (dup.length) throw new BadRequestException(`Document No "${e.documentNo}" already exists for this Factory in ${def.label} (${target.color}).`);
+    }
+    const userInt = Number(audit.userId) || 1;
+    const total = Object.values(sizes).reduce((a, b) => a + b, 0);
+    const norm: NormalizedEntry = {
+      id: e.id, factoryId: e.factoryId, date: e.date, explanation: e.explanation, additionalInformation: null, partyNo: null,
+      documentNo: e.documentNo, qualityTypeId: e.qualityTypeId, weight: e.weight, sizes,
+    };
+    const ctx = { workOrderNo: target.workOrderNo, process: target.process, color: target.color, modeLabel: def.label, sizes: target.sizes };
+    const record = (action: string, id: number, before?: unknown, after?: unknown) => this.audit.record({
+      userId: audit.userId, companyId: audit.companyId, screenKey: ORDER_MANUFACTURING_SCREEN_KEY, entityType: 'MA_WorkOrderProduction', entityId: String(id), action,
+      documentNo: e.documentNo ?? target.workOrderNo, parentEntityType: 'MA_WorkOrder', parentEntityId: String(target.workOrderId), parentDocumentNo: target.workOrderNo,
+      ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}),
+    }, tx);
+    if (e.id == null) {
+      const [row] = await tx.$queryRaw<any[]>(Prisma.sql`
+        INSERT INTO "MA_WorkOrderProduction"
+          ("WorkOrderItemId","ProductionType","ProcessId","CurrentAccountId","DocumentNo","InOut","IsRepair","ProductionSubType","ProductionDate","Quantity","Weight","Explanation","ResourceId","InsertedAt","InsertedBy","IsDeleted","UUID")
+        VALUES (${target.primaryItemId}, ${PRODUCTION_TYPE_MANUFACTURING}, ${target.process.id}, ${e.factoryId}, ${e.documentNo}, ${def.inOut}, ${def.isRepair}, ${e.qualityTypeId}, ${e.date}::date, ${total}, ${e.weight}, ${e.explanation}, ${e.resourceId}, now(), ${userInt}, 0, gen_random_uuid())
+        RETURNING "RecId" as id`);
+      const id = Number(row.id);
+      for (const [idx, s] of target.sizes.entries()) {
+        if (sizes[s] == null) continue;
+        await tx.$executeRaw(Prisma.sql`INSERT INTO "MA_WorkOrderProductionVariant" ("WorkOrderProductionId","WorkOrderItemVariantId","SubNo","Quantity","InsertedAt","InsertedBy","IsDeleted","UUID") VALUES (${id}, ${target.variantBySize.get(s)!}, ${idx + 1}, ${sizes[s]}, now(), ${userInt}, 0, gen_random_uuid())`);
+      }
+      await record(AUDIT_ACTIONS.CREATE, id, undefined, { 'Manufacturing Entry': this.snapshot({ ...norm, id }, ctx, accounts, qualityMap) });
+      return id;
+    }
+    const [before] = await this.loadEntries(target.workOrderId, target.process.id, target.color, 'in', [e.id]);
+    if (!before) throw new NotFoundException('The manufacturing entry of this actual was deleted or changed colour in Order Manufacturing Entry.');
+    const beforeAccounts = await this.accountNames([before.factoryId, e.factoryId]);
+    await tx.$executeRaw(Prisma.sql`
+      UPDATE "MA_WorkOrderProduction" SET "CurrentAccountId" = ${e.factoryId}, "DocumentNo" = ${e.documentNo}, "ProductionSubType" = ${e.qualityTypeId},
+        "ProductionDate" = ${e.date}::date, "Quantity" = ${total}, "Weight" = ${e.weight}, "Explanation" = ${e.explanation}, "ResourceId" = ${e.resourceId},
+        "UpdatedAt" = now(), "UpdatedBy" = ${userInt}
+      WHERE "RecId" = ${e.id} AND "IsDeleted" = 0`);
+    for (const [idx, s] of target.sizes.entries()) {
+      const q = sizes[s] ?? 0;
+      const vid = before.variantIdBySize[s];
+      if (vid != null) await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderProductionVariant" SET "Quantity" = ${q}, "UpdatedAt" = now(), "UpdatedBy" = ${userInt} WHERE "RecId" = ${vid}`);
+      else if (q) await tx.$executeRaw(Prisma.sql`INSERT INTO "MA_WorkOrderProductionVariant" ("WorkOrderProductionId","WorkOrderItemVariantId","SubNo","Quantity","InsertedAt","InsertedBy","IsDeleted","UUID") VALUES (${e.id}, ${target.variantBySize.get(s)!}, ${idx + 1}, ${q}, now(), ${userInt}, 0, gen_random_uuid())`);
+    }
+    await record(AUDIT_ACTIONS.UPDATE, e.id, { 'Manufacturing Entry': this.snapshot(before, ctx, beforeAccounts, qualityMap) }, { 'Manufacturing Entry': this.snapshot(norm, ctx, beforeAccounts, qualityMap) });
+    return e.id;
+  }
+
+  /** Soft-deletes one Manufacturing entry (and its size rows) the way saveEntries does; audited. */
+  async deleteReceipt(tx: Prisma.TransactionClient, workOrderId: number, productionId: number, audit: { userId: string; companyId: string }) {
+    const userInt = Number(audit.userId) || 1;
+    const [row] = await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT p."RecId", p."DocumentNo", p."Quantity" FROM "MA_WorkOrderProduction" p JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+      WHERE p."RecId" = ${productionId} AND it."WorkOrderId" = ${workOrderId} AND p."IsDeleted" = 0 FOR UPDATE OF p`);
+    if (!row) return false; // already deleted (e.g. in Order Manufacturing Entry)
+    await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderProductionVariant" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "WorkOrderProductionId" = ${productionId} AND COALESCE("IsDeleted", 0) = 0`);
+    await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderProduction" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "RecId" = ${productionId}`);
+    await this.audit.record({
+      userId: audit.userId, companyId: audit.companyId, screenKey: ORDER_MANUFACTURING_SCREEN_KEY, entityType: 'MA_WorkOrderProduction', entityId: String(productionId),
+      action: AUDIT_ACTIONS.DELETE, documentNo: row.DocumentNo ?? null, parentEntityType: 'MA_WorkOrder', parentEntityId: String(workOrderId),
+      before: { 'Manufacturing Entry': { Quantity: Number(row.Quantity) || 0, 'Document No': row.DocumentNo ?? null, Source: 'Line-wise daily actual' } },
+    }, tx);
+    return true;
+  }
+
   // ── Price Contract: SM_ServicePriceList rows linked to the Work Order's own Style Info line(s) ──
   // SM_ServicePriceList already has WorkOrderItemId / CurrAccId (Factory) / Price / ForexId /
   // StartDate / EndDate / Quantity / Explanation. No Price Contract screen/service existed anywhere

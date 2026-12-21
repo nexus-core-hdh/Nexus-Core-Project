@@ -38,7 +38,10 @@ export class LineTnaExportService {
       { key: 'unit', header: 'Unit', width: 8 }, { key: 'plannedStart', header: 'Planned Start', width: 13 }, { key: 'plannedEnd', header: 'Planned End', width: 13 },
       { key: 'floatDays', header: 'Float (days)', width: 10 }, { key: 'critical', header: 'Critical', width: 9 }, { key: 'status', header: 'Status', width: 12 },
       { key: 'delayDays', header: 'Delay (days)', width: 10 }, { key: 'department', header: 'Department', width: 16 }, { key: 'supervisor', header: 'Supervisor', width: 16 },
-      { key: 'team', header: 'Team', width: 14 }, { key: 'actualStart', header: 'Order Actual Start', width: 14 }, { key: 'actualEnd', header: 'Order Actual End', width: 14 },
+      { key: 'team', header: 'Team', width: 14 },
+      { key: 'lineGood', header: 'Line Good', width: 11 }, { key: 'lineRejected', header: 'Line Rejected', width: 11 }, { key: 'lineRework', header: 'Line Rework', width: 11 },
+      { key: 'linePercent', header: 'Line %', width: 8 }, { key: 'lineStart', header: 'Line Actual Start', width: 14 }, { key: 'lineLast', header: 'Line Last Entry', width: 14 },
+      { key: 'actualStart', header: 'Order Actual Start', width: 14 }, { key: 'actualEnd', header: 'Order Actual End', width: 14 },
     ];
   }
 
@@ -49,6 +52,8 @@ export class LineTnaExportService {
       plannedQty: r.plannedQty, unit: r.unitCode ?? (r.plannedQty != null ? 'Pcs' : ''), plannedStart: r.plannedStart, plannedEnd: r.plannedEnd,
       floatDays: r.floatDays, critical: r.critical ? 'Yes' : '', status: STATUS_LABEL[r.status] ?? r.status, delayDays: r.delayDays || '',
       department: r.departmentName ?? '', supervisor: r.supervisorName ?? '', team: r.teamName ?? '',
+      lineGood: r.lineActual?.entries ? r.lineActual.good : '', lineRejected: r.lineActual?.entries ? r.lineActual.rejected : '', lineRework: r.lineActual?.entries ? r.lineActual.rework : '',
+      linePercent: r.lineActual?.percent ?? '', lineStart: r.lineActual?.start ?? '', lineLast: r.lineActual?.last ?? '',
       actualStart: r.orderActual?.start ?? '', actualEnd: r.orderActual?.end ?? '',
     };
   }
@@ -126,7 +131,7 @@ export class LineTnaExportService {
     const content: Content[] = [
       { text: 'Line-wise Production TNA — Grand Chart', fontSize: 13, bold: true, margin: [0, 0, 0, 4] },
       { text: `${g.summary.orders} order(s) · ${g.summary.lines} line(s) · ${g.summary.processes} processes · ${g.summary.critical} critical · ${g.summary.delayed} delayed · today ${fmtDay(g.today)}`, fontSize: 8, color: '#475569', margin: [0, 0, 0, 2] },
-      { text: 'Bars: planned dates per line (grey planned, amber due, blue in progress, green completed, red delayed; red outline = critical path). Actuals are Production Tracking\'s order-level figures.', fontSize: 7, color: '#64748B', margin: [0, 0, 0, 6] },
+      { text: 'Bars: planned dates per line (grey planned, amber due, blue in progress, green completed, red delayed; red outline = critical path). Status follows each line\'s own daily actuals (order-level figures only where a process has its own unit).', fontSize: 7, color: '#64748B', margin: [0, 0, 0, 6] },
       ...(g.truncated ? [{ text: `Only the first ${g.rows.length} processes are shown — narrow the filters.`, color: '#B45309', fontSize: 8, margin: [0, 0, 0, 4] } as Content] : []),
       { table: { headerRows: 1, widths: [48, 30, 18, 80, 40, 50, 42, 42, 22, 40, BAR_W], body }, layout: 'lightHorizontalLines' },
     ];

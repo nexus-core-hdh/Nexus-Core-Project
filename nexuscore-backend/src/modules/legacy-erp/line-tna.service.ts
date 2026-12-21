@@ -16,6 +16,7 @@ import {
   WorkingCalendar, parsePredecessorList, processSpan, scheduleNetwork, skipProcesses,
   type DepCondition, type Dependency, type DurationRule, type ScheduleNode,
 } from './line-tna-schedule';
+import { allocationStarted, emptyProgress, lineDailyReady, lineProgress, lineStatus } from './line-tna-progress';
 
 // Line-wise Production TNA, Phase A (user decisions 2026-12-19, memory line-wise-tna-decisions;
 // docs/LINE_WISE_TNA_IMPLEMENTATION_MAP.md). Migration 20261219000000_line_wise_tna (raw SQL, like Production TNA).
@@ -35,9 +36,11 @@ import {
 //                      over all approved lines (earliest start … latest end) after the user confirms. Quantities in the
 //                      plan are never changed here (a TNA plans dates, the 2026-12-12 rule).
 //   Cancel             a draft is removed; an approved allocation is kept as history (status cancelled) and only while
-//                      the order has no production entry for its processes (reallocation of started work = Phase B).
-//   Gantt              approved line processes, filtered server-side. Actuals are Production Tracking's ORDER-level
-//                      figures (Order Manufacturing Entry has no line until Phase B) and are labelled as such.
+//                      nothing was produced on it: no daily actual or handover of its own (Phase B), and no Order
+//                      Manufacturing Entry for its processes that no line claims (it can't be told which line made
+//                      those). Started work moves with Reallocate (line-tna-daily.service.ts).
+//   Gantt              approved line processes, filtered server-side. Actuals are the line's own daily actuals (Phase B);
+//                      Production Tracking's ORDER-level figures are shown beside them, labelled as such.
 // Every query is scoped to the caller's legacy company; another company's records answer 404.
 
 const AUDIT_SCREEN = '/production-tna/line-wise';
@@ -457,6 +460,16 @@ export class LineTnaService {
     const snap = snaps[0];
     const processes = assignment ? await this.orderProcesses(Number(assignment.id)) : [];
     const allocations = await this.allocations(workOrderId, assignment ? Number(assignment.id) : null);
+    const daily = await lineDailyReady(this.prisma);
+    for (const a of allocations as any[]) {
+      const s = a.status === 'approved' && daily ? await allocationStarted(this.prisma, Number(a.id)) : { started: 0, entries: 0, handovers: 0 };
+      a.startedQty = s.started; a.actualEntries = s.entries; a.handovers = s.handovers;
+    }
+    const reallocations = daily ? sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT r.id, r."fromAllocationId", r."toAllocationId", fl."LineCode" AS "fromLine", tl."LineCode" AS "toLine", r.quantity::float AS quantity,
+        r."fromQtyBefore"::float AS "fromQtyBefore", r."startedQty"::float AS "startedQty", r.reason, r."createdBy", r."createdAt"
+      FROM "WorkOrderLineReallocation" r JOIN "WorkOrderLineAllocation" fa ON fa.id = r."fromAllocationId" JOIN "MA_Line" fl ON fl."RecId" = fa."lineId"
+      JOIN "MA_Line" tl ON tl."RecId" = r."toLineId" WHERE r."workOrderId" = ${workOrderId} ORDER BY r."createdAt" DESC`)) : [];
     const live = allocations.filter((a) => a.status !== 'cancelled');
     const allocated = live.reduce((t, a) => t + Number(a.quantity), 0);
     const approved = live.filter((a) => a.status === 'approved').reduce((t, a) => t + Number(a.quantity), 0);
@@ -467,7 +480,7 @@ export class LineTnaService {
         id: workOrderId, no: snap?.workOrderNo ?? null, customer: snap?.customer?.name ?? null, style: snap?.style ?? null,
         orderDate: snap?.orderDate ?? null, deliveryDate: snap?.deliveryDate ?? null, orderQty, orderQtySource: snap?.orderQtySource ?? 'none', closed: !!snap?.closed,
       },
-      assignment, processes, allocations,
+      assignment, processes, allocations, reallocations, dailyReady: daily,
       totals: { orderQty, allocated, approved, draft: allocated - approved, remaining: Math.max(0, Math.round((orderQty - allocated) * 10000) / 10000) },
       version: this.versionOf(allocations),
     };
@@ -760,6 +773,15 @@ export class LineTnaService {
     }
   }
 
+  /** Plan dates follow the lines that remain approved; with none left the plan keeps its dates. Quantities are never touched. */
+  async refreshPlanSpan(tx: Prisma.TransactionClient, workOrderId: number, userInt: number) {
+    const remaining = sanitizeRawRow(await tx.$queryRaw<any[]>(Prisma.sql`
+      SELECT lp."processId", to_char(min(lp."plannedStart"), 'YYYY-MM-DD') AS start, to_char(max(lp."plannedEnd"), 'YYYY-MM-DD') AS "end"
+      FROM "WorkOrderLineProcess" lp JOIN "WorkOrderLineAllocation" x ON x.id = lp."allocationId" AND x.status = 'approved'
+      WHERE x."workOrderId" = ${workOrderId} GROUP BY lp."processId"`)) as any[];
+    await this.applyPlanSpan(tx, workOrderId, remaining.map((r) => ({ processId: Number(r.processId), after: { start: r.start, end: r.end } })), userInt);
+  }
+
   /** Removes a draft, or cancels an approved allocation (kept as history) while none of its processes has production. */
   async cancel(allocationId: number, body: { reason?: string | null }, userId: string) {
     const ctx = await this.ctx();
@@ -779,22 +801,24 @@ export class LineTnaService {
       } else {
         if (!reason) throw new BadRequestException('Enter the reason for cancelling this approved line allocation');
         if (reason.length > 500) throw new BadRequestException('Reason is at most 500 characters');
+        const daily = await lineDailyReady(tx);
+        const own = await allocationStarted(tx, allocationId);
+        if (own.entries > 0 || own.handovers > 0) {
+          throw new ConflictException(`Line ${a.lineCode} has ${own.entries} daily actual${own.entries === 1 ? '' : 's'}${own.handovers ? ` and ${own.handovers} handover${own.handovers === 1 ? '' : 's'}` : ''} — a started line allocation is moved with Reallocate, not cancelled.`);
+        }
+        // Order Manufacturing Entry rows for these processes that no line's daily actual claims: which line made them is unknown.
         const started = await tx.$queryRaw<any[]>(Prisma.sql`
           SELECT DISTINCT pr."ProcessName" AS name FROM "MA_WorkOrderProduction" p
           JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId" JOIN "MA_Process" pr ON pr."RecId" = p."ProcessId"
           WHERE it."WorkOrderId" = ${workOrderId} AND p."IsDeleted" = 0
-            AND p."ProcessId" IN (SELECT "processId" FROM "WorkOrderLineProcess" WHERE "allocationId" = ${allocationId})`);
+            AND p."ProcessId" IN (SELECT "processId" FROM "WorkOrderLineProcess" WHERE "allocationId" = ${allocationId})
+            ${daily ? Prisma.sql`AND NOT EXISTS (SELECT 1 FROM "WorkOrderLineActual" x WHERE x."productionId" = p."RecId" AND x."deletedAt" IS NULL)` : Prisma.empty}`);
         if (started.length) {
-          throw new ConflictException(`The order already has production entries for ${started.map((s) => s.name).join(', ')} — a started line allocation is moved with reallocation (Phase B), not cancelled.`);
+          throw new ConflictException(`The order has Order Manufacturing Entries for ${started.map((s) => s.name).join(', ')} that are not linked to a line, so it can't be told whether line ${a.lineCode} made them — the allocation is moved with Reallocate, not cancelled.`);
         }
         await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderLineAllocation" SET status = 'cancelled', "cancelledBy" = ${userId}, "cancelledAt" = now(), "cancelReason" = ${reason},
           "updatedBy" = ${userId}, "updatedAt" = clock_timestamp() WHERE id = ${allocationId}`);
-        // Plan dates follow the lines that remain approved; with none left the plan keeps its dates.
-        const remaining = sanitizeRawRow(await tx.$queryRaw<any[]>(Prisma.sql`
-          SELECT lp."processId", to_char(min(lp."plannedStart"), 'YYYY-MM-DD') AS start, to_char(max(lp."plannedEnd"), 'YYYY-MM-DD') AS "end"
-          FROM "WorkOrderLineProcess" lp JOIN "WorkOrderLineAllocation" x ON x.id = lp."allocationId" AND x.status = 'approved'
-          WHERE x."workOrderId" = ${workOrderId} GROUP BY lp."processId"`)) as any[];
-        await this.applyPlanSpan(tx, workOrderId, remaining.map((r) => ({ processId: Number(r.processId), after: { start: r.start, end: r.end } })), userInt);
+        await this.refreshPlanSpan(tx, workOrderId, userInt);
       }
       await this.audit.record({
         userId, companyId: ctx.companyId, screenKey: AUDIT_SCREEN, entityType: 'WorkOrderLineAllocation', entityId: String(allocationId),
@@ -824,7 +848,7 @@ export class LineTnaService {
       SELECT lp.id, lp."allocationId", lp."itemNo", lp."processId", p."ProcessCode" AS "processCode", p."ProcessName" AS "processName",
         a."workOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo", to_char(wo."DeliveryDate", 'YYYY-MM-DD') AS "deliveryDate",
         a."lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName", a.quantity::float AS "lineQty", a.color, a.size, a."lotNo",
-        lp."plannedQty"::float AS "plannedQty", u."UnitCode" AS "unitCode", lp."durationRule", lp."durationDays", lp."dailyCapacity"::float AS "dailyCapacity",
+        lp."plannedQty"::float AS "plannedQty", lp."unitId", u."UnitCode" AS "unitCode", lp."durationRule", lp."durationDays", lp."dailyCapacity"::float AS "dailyCapacity",
         to_char(lp."plannedStart", 'YYYY-MM-DD') AS "plannedStart", to_char(lp."plannedEnd", 'YYYY-MM-DD') AS "plannedEnd",
         to_char(lp."latestStart", 'YYYY-MM-DD') AS "latestStart", to_char(lp."latestFinish", 'YYYY-MM-DD') AS "latestFinish", lp."floatDays", lp.critical,
         lp."departmentCardId", dc.name AS "departmentName", lp."supervisorEmployeeId", ec.name AS "supervisorName", lp."teamId", t.name AS "teamName",
@@ -850,17 +874,28 @@ export class LineTnaService {
     const workingDays = await this.calendar.workingDays(ctx.companyId);
     const cal = new WorkingCalendar(workingDays);
     const t0 = cal.indexOfDate(today)!;
+    const progress = await lineProgress(this.prisma, list.map((r) => Number(r.id)));
     const out = list.map((r) => {
       const stage = snapBy.get(Number(r.workOrderId))?.stages.find((s: any) => s.key === `process:${r.processId}`);
-      const completed = stage?.status === 'completed';
       const endIdx = cal.indexOfDate(r.plannedEnd)!;
       const startIdx = cal.indexOfDate(r.plannedStart)!;
-      const status = completed ? 'completed' : today > r.plannedEnd ? 'delayed' : today >= r.plannedStart ? (stage?.actualStart ? 'in-progress' : 'due') : 'planned';
+      const g = progress.get(Number(r.id)) ?? emptyProgress();
+      // A line process measured in pieces is judged by its own daily actuals; one planned in its own unit (kg …) has no
+      // line figure to compare, so it falls back to the order's Production Tracking stage, as before Phase B.
+      const measured = r.unitId == null ? (r.plannedQty == null ? null : Number(r.plannedQty)) : null;
+      const status = measured != null
+        ? lineStatus({ plannedQty: measured, plannedStart: r.plannedStart, plannedEnd: r.plannedEnd }, g, today)
+        : stage?.status === 'completed' ? 'completed' : today > r.plannedEnd ? 'delayed' : today >= r.plannedStart ? ((stage?.actualStart || g.entries) ? 'in-progress' : 'due') : 'planned';
+      const { unitId: _u, ...row } = r;
       return {
-        ...r, deps: (r.deps ?? []) as Dependency[], status,
+        ...row, deps: (r.deps ?? []) as Dependency[], status,
         delayDays: status === 'delayed' ? Math.max(0, t0 - endIdx) : 0,
-        // Production Tracking's figures for the whole order (Order Manufacturing Entry has no line before Phase B).
-        orderActual: stage ? { start: stage.actualStart ?? null, end: completed ? stage.actualEnd ?? null : null, completed: stage.completed ?? 0, planned: stage.planned ?? null, unit: stage.unit ?? null, percent: stage.percent ?? null } : null,
+        lineActual: {
+          good: g.good, rejected: g.rejected, rework: g.rework, entries: g.entries, start: g.firstDate, last: g.lastDate,
+          percent: measured ? Math.min(100, Math.round((g.good / measured) * 1000) / 10) : null, handedOver: g.handedOver,
+        },
+        // Production Tracking's figures for the whole order (every line, and entries not linked to a line).
+        orderActual: stage ? { start: stage.actualStart ?? null, end: stage.status === 'completed' ? stage.actualEnd ?? null : null, completed: stage.completed ?? 0, planned: stage.planned ?? null, unit: stage.unit ?? null, percent: stage.percent ?? null } : null,
         windowDays: endIdx - startIdx + 1,
       };
     });

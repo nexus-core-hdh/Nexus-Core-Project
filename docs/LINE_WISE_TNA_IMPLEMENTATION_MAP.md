@@ -104,8 +104,37 @@ Rollback means dropping the new tables and columns, because existing data is unt
 - Permissions: module `line-tna` with read, create, update, delete and approve. The catalog picks them up at backend startup and grants them to the system "Full access" role; other roles need them granted.
 - Tests: `npm run test:line-tna` (backend), `npm run test:line-tna-browser` (frontend).
 
-**Limits until Phase B:**
-- Actual progress on the Gantt chart is the whole order's figure, not the line's.
-- An approved allocation cannot be cancelled or moved once the order has production entries for its processes.
+**Limits that Phase A had** (both lifted by Phase B):
+- Actual progress on the Gantt chart was the whole order's figure, not the line's.
+- An approved allocation could not be cancelled or moved once the order had production entries for its processes.
 
-**Phases B and C: not started.**
+**Phase B: complete (2026-12-21).** Migration `20261221000000_line_tna_daily` (additive: four new tables, no existing row changed). It was applied to dev after a `pg_dump` backup.
+
+| Function | Screen | Code |
+|---|---|---|
+| Daily plan per line process, day and shift; generate plans for empty working days (never overwrites) | Line Daily Production | `line-tna-daily.service.ts`, `daily-screen.tsx` |
+| Daily actual (good by size, rejected, rework, downtime, shift, employee, machine, delay reason) | Line Daily Production → Actual | same, plus `order-manufacturing.service.ts` (`receiptTarget`, `writeReceipt`, `deleteReceipt`) |
+| Handover from one line process to its successor; receive (accepted / rejected) or cancel | Line Handovers, Line Daily Production → Handovers | `line-tna-daily.service.ts`, `handover-screen.tsx`, `handover-dialogs.tsx` |
+| Reallocation of an approved allocation's unstarted quantity to another line, with history | Line-wise TNA → Reallocate | `line-tna-daily.service.ts`, `allocation-screen.tsx` |
+| Line-level progress and status on the Gantt chart and in its exports | Line-wise Gantt | `line-tna-progress.ts`, `line-tna.service.ts`, `line-tna-export.service.ts` |
+
+Rules:
+- A daily actual **is** an Order Manufacturing Entry: it writes the normal `MA_WorkOrderProduction` received row and its size rows, plus one linked `WorkOrderLineActual` detail row. Production Tracking keeps counting the same rows; nothing is posted twice. Good quantity is always read live from the size rows, so an edit made in Order Manufacturing Entry flows through.
+- Posting, correcting and deleting run in one transaction with a row lock and an idempotency key (a retried request does not post twice). A future date, a colour or size outside the allocation, a closed order and a process outside the order's route are refused.
+- A deleted actual needs a reason; it soft-deletes the production row. Good cannot drop below what was already handed over.
+- A handover goes only to a line process of the same order whose dependency names the giver; quantity ≤ good − already handed over. Received accepted + rejected ≤ handed-over quantity (database CHECK too).
+- Reallocation moves at most quantity − started quantity, to another In Use line. History quantities are never changed; the target is a draft that still needs approval. A full move cancels the source (refused when it has handovers). Cross-line dependencies are not created automatically.
+- Cancelling an allocation with its own actuals or handovers is refused (use Reallocate).
+
+Permissions:
+- Read: `line-tna:read`. Plans and handovers: `line-tna:update`. Reallocate: `line-tna:approve`.
+- Posting or changing an actual also needs `order-manufacturing:update`, because it is an Order Manufacturing Entry. Deleting one needs `line-tna:delete` plus `order-manufacturing:update`.
+
+Tests: `npm run test:line-tna` (backend, now both `line-tna-db.test.ts` and `line-tna-daily.test.ts`), `npm run test:line-tna-browser` (frontend, 10 tests).
+
+**Limits after Phase B:**
+- A shift is optional; `Shift` stays shared by all companies (§5).
+- Line progress counts piece-based processes only; a process measured in another unit shows the order's stage status on the Gantt chart.
+- Daily plan generation splits the remaining quantity over empty working days; it does not model machine leave or downtime calendars (they do not exist).
+
+**Phase C: not started.**

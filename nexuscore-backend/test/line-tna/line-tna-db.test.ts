@@ -296,7 +296,7 @@ describe('Line-wise Production TNA (test database)', () => {
     // Production started on Sewing → L1 can no longer be cancelled.
     await wo.entry(sew, 500, '2027-01-11');
     const l1 = after.allocations.find((a: any) => a.lineId === lines.L1)!;
-    await assert.rejects(asA(() => lt.cancel(Number(l1.id), { reason: 'x' }, USER)), /production entries/);
+    await assert.rejects(asA(() => lt.cancel(Number(l1.id), { reason: 'x' }, USER)), /Order Manufacturing Entries for .* not linked to a line/);
     await assert.rejects(asB(() => lt.workspace(wo.id)), /not found/i);
   });
 

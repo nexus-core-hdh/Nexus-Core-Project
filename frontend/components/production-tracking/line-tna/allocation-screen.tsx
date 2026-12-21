@@ -8,12 +8,14 @@
 //      FS / SS / FF / SF + lag, AND / OR, critical path) and lists errors, warnings (delivery date, target date,
 //      capacity conflicts with other orders on the line) and the Production Plan dates that will change;
 //   4. Approve — after the user confirms those plan changes; the line's process records are generated.
-// An approved allocation is cancelled with a reason (kept as history) while the order has no production entry for
-// its processes. Totals never exceed the order quantity (checked by the server). Backend: line-tna.service.ts.
+// An approved allocation is cancelled with a reason (kept as history) while nothing was produced on it; once a line has
+// daily actuals its unstarted quantity moves to another line with Reallocate (a new draft there, approved the normal
+// way; history kept). Totals never exceed the order quantity (checked by the server). Backend: line-tna.service.ts,
+// line-tna-daily.service.ts (reallocation).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
-  AlertTriangle, CalendarClock, CheckCircle2, ClipboardList, Eye, GanttChartSquare, Layers, Loader2, Plus, RefreshCw, Save, Trash2, XCircle,
+  AlertTriangle, ArrowRightLeft, CalendarClock, CheckCircle2, ClipboardList, Eye, GanttChartSquare, Layers, Loader2, Plus, RefreshCw, Save, Trash2, XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -83,7 +85,9 @@ export function LineTnaScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [baseline, setBaseline] = useState("[]");
-  const [busy, setBusy] = useState<null | "save" | "preview" | "approve" | "cancel">(null);
+  const [busy, setBusy] = useState<null | "save" | "preview" | "approve" | "cancel" | "reallocate">(null);
+  const [moving, setMoving] = useState<Allocation | null>(null);
+  const [move, setMove] = useState({ toLineId: null as number | null, toLineLabel: "", quantity: "", plannedStart: "", reason: "" });
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelling, setCancelling] = useState<Allocation | null>(null);
@@ -217,6 +221,28 @@ export function LineTnaScreen() {
       toast.error(e?.message ?? "Couldn't cancel");
     } finally { setBusy(null); }
   };
+  const openMove = (a: Allocation) => {
+    const movable = Math.max(0, Math.round((a.quantity - (a.startedQty ?? 0)) * 10000) / 10000);
+    setMoving(a);
+    setMove({ toLineId: null, toLineLabel: "", quantity: String(movable), plannedStart: ws?.today ?? "", reason: "" });
+  };
+  const onReallocate = async () => {
+    if (!moving || busy || !ws) return;
+    const quantity = Number(move.quantity);
+    if (!move.toLineId) { toast.error("Choose the line to move the quantity to"); return; }
+    if (!(quantity > 0)) { toast.error("Enter the quantity to move"); return; }
+    if (!move.plannedStart) { toast.error("Enter the planned start on the new line"); return; }
+    if (!move.reason.trim()) { toast.error("Enter the reason"); return; }
+    setBusy("reallocate");
+    try {
+      const r: any = await lineTnaApi.reallocate(moving.id, { toLineId: move.toLineId, quantity, plannedStart: move.plannedStart, reason: move.reason.trim() });
+      applyWs(r.workspace as Workspace);
+      setPreview(null); setMoving(null);
+      toast.success(`${fmtNum(quantity)} moved from line ${moving.lineCode} to ${move.toLineLabel.split(" — ")[0]}`, { description: (r.notes ?? []).join(" ") || undefined });
+    } catch (e: any) {
+      toast.error(e?.message ?? "Couldn't reallocate");
+    } finally { setBusy(null); }
+  };
   const pickOrder = (id: number | null) => {
     if (dirty && !window.confirm("Discard the unsaved line allocation changes?")) return;
     setWs(null); setDrafts([]); setBaseline("[]"); setPreview(null); setWorkOrderId(id);
@@ -344,13 +370,23 @@ export function LineTnaScreen() {
                   <tbody>
                     {approved.map((a) => (
                       <tr key={a.id} className="bg-emerald-50/40 dark:bg-emerald-950/10 [&>td]:border-b [&>td]:px-2 [&>td]:py-1.5" data-allocation-status="approved">
-                        <td><span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">Approved</span></td>
+                        <td>
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">Approved</span>
+                          {(a.startedQty ?? 0) > 0 && <div className="mt-0.5 text-[10px] text-muted-foreground" data-started={a.startedQty}>Produced {fmtNum(a.startedQty)}</div>}
+                        </td>
                         <td className="font-medium">{a.lineCode} — {a.lineName}</td><td className="text-right tabular-nums">{fmtNum(a.quantity)}</td>
                         <td>{a.color ?? ""}</td><td>{a.size ?? ""}</td><td>{a.lotNo ?? ""}</td>
                         <td>{fmtDate(a.plannedStart)}</td><td>{fmtDate(a.targetEnd)}</td><td>{a.supervisorName ?? "—"}</td><td>{a.teamName ?? "—"}</td>
                         <td>{a.skipItemNos.length ? `${a.skipItemNos.length} skipped` : "All"}</td><td className="truncate" title={a.remarks ?? undefined}>{a.remarks ?? ""}</td>
                         <td className={cn("tabular-nums", a.plannedFinish && ws.workOrder.deliveryDate && a.plannedFinish > ws.workOrder.deliveryDate && "font-medium text-destructive")}>{fmtDate(a.plannedFinish)}</td>
-                        <td>{access?.delete && <Button size="sm" variant="ghost" className="h-7 text-destructive" onClick={() => { setCancelling(a); setCancelReason(""); }}><XCircle className="mr-1 h-3.5 w-3.5" />Cancel</Button>}</td>
+                        <td className="whitespace-nowrap">
+                          {access?.approve && ws.dailyReady && !ws.workOrder.closed && (
+                            <Button size="sm" variant="ghost" className="h-7" disabled={dirty || (a.startedQty ?? 0) >= a.quantity}
+                              title={dirty ? "Save or discard the draft changes first" : (a.startedQty ?? 0) >= a.quantity ? "Everything on this line is already produced" : "Move unstarted quantity to another line"}
+                              onClick={() => openMove(a)}><ArrowRightLeft className="mr-1 h-3.5 w-3.5" />Reallocate</Button>
+                          )}
+                          {access?.delete && !(a.actualEntries || a.handovers) && <Button size="sm" variant="ghost" className="h-7 text-destructive" onClick={() => { setCancelling(a); setCancelReason(""); }}><XCircle className="mr-1 h-3.5 w-3.5" />Cancel</Button>}
+                        </td>
                       </tr>
                     ))}
                     {drafts.map((d, i) => (
@@ -427,6 +463,14 @@ export function LineTnaScreen() {
                   </tbody>
                 </table>
               </div>
+              {(ws.reallocations?.length ?? 0) > 0 && (
+                <details className="mt-3 text-xs" data-reallocations>
+                  <summary className="cursor-pointer text-muted-foreground">{ws.reallocations!.length} reallocation{ws.reallocations!.length === 1 ? "" : "s"} (history)</summary>
+                  <ul className="mt-1 space-y-0.5 pl-4">
+                    {ws.reallocations!.map((r) => <li key={r.id}>{fmtDate(r.createdAt)} · {fmtNum(r.quantity)} from {r.fromLine} (had {fmtNum(r.fromQtyBefore)}, produced {fmtNum(r.startedQty)}) to {r.toLine} — {r.reason}</li>)}
+                  </ul>
+                </details>
+              )}
               {cancelled.length > 0 && (
                 <details className="mt-3 text-xs">
                   <summary className="cursor-pointer text-muted-foreground">{cancelled.length} cancelled allocation{cancelled.length === 1 ? "" : "s"} (history)</summary>
@@ -485,13 +529,43 @@ export function LineTnaScreen() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Cancel line {cancelling?.lineCode} allocation?</DialogTitle>
-            <DialogDescription>It is kept as history. Not possible once the order has production entries for its processes. The Production Plan dates follow the lines that stay approved.</DialogDescription>
+            <DialogDescription>It is kept as history. Not possible once the line has production (use Reallocate then). The Production Plan dates follow the lines that stay approved.</DialogDescription>
           </DialogHeader>
           <label className="text-sm"><span className="mb-1 block text-xs font-medium">Reason <span className="text-destructive">*</span></span>
             <Textarea value={cancelReason} maxLength={500} onChange={(e) => setCancelReason(e.target.value)} aria-label="Cancel reason" /></label>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCancelling(null)} disabled={!!busy}>Back</Button>
             <Button variant="destructive" onClick={() => void onCancel()} disabled={!!busy || !cancelReason.trim()}>{busy === "cancel" && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Cancel allocation</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!moving} onOpenChange={(o) => { if (!o && !busy) setMoving(null); }}>
+        <DialogContent className="sm:max-w-md" data-reallocate-dialog>
+          <DialogHeader>
+            <DialogTitle>Reallocate from line {moving?.lineCode}</DialogTitle>
+            <DialogDescription>
+              Only quantity not yet produced on this line can move ({fmtNum(moving ? Math.max(0, moving.quantity - (moving.startedQty ?? 0)) : 0)} of {fmtNum(moving?.quantity)}).
+              It becomes a draft on the new line — preview and approve it there. Daily actuals stay where they were recorded.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <div className="text-sm"><span className="mb-1 block text-xs font-medium">To line <span className="text-destructive">*</span></span>
+              <TnaLookup source="line-tna" kind="line" value={move.toLineId} display={move.toLineLabel} ariaLabel="Reallocate to line"
+                onChange={(o) => setMove((m) => ({ ...m, toLineId: o ? Number(o.id) : null, toLineLabel: o ? `${o.code} — ${o.name}` : "" }))} /></div>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="text-sm"><span className="mb-1 block text-xs font-medium">Quantity <span className="text-destructive">*</span></span>
+                <Input type="number" min={0} step="any" value={move.quantity} onChange={(e) => setMove((m) => ({ ...m, quantity: e.target.value }))} aria-label="Quantity to move" /></label>
+              <label className="text-sm"><span className="mb-1 block text-xs font-medium">Planned start <span className="text-destructive">*</span></span>
+                <Input type="date" value={move.plannedStart} onChange={(e) => setMove((m) => ({ ...m, plannedStart: e.target.value }))} aria-label="Planned start on the new line" /></label>
+            </div>
+            <label className="text-sm"><span className="mb-1 block text-xs font-medium">Reason <span className="text-destructive">*</span></span>
+              <Textarea value={move.reason} maxLength={500} onChange={(e) => setMove((m) => ({ ...m, reason: e.target.value }))} aria-label="Reallocation reason" /></label>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMoving(null)} disabled={!!busy}>Back</Button>
+            <Button onClick={() => void onReallocate()} disabled={!!busy || !move.toLineId || !move.reason.trim() || !(Number(move.quantity) > 0)}>
+              {busy === "reallocate" && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Reallocate
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
