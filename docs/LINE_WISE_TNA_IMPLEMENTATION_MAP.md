@@ -172,6 +172,15 @@ Permissions: everything needs `line-tna:read`. The order reports show their line
 
 Tests: `npm run test:line-tna` (backend, now 41 tests including `line-tna-reports.test.ts`), `npm run test:line-tna-browser` (12 tests), `npm run test:production-tracking-browser` (14 tests).
 
+**Line column in Order Manufacturing Entry (2026-12-21):** on Manufacturing IN, a Line column lists the order's approved lines for that process and colour. Picking one links the SAME entry to the line (one `WorkOrderLineActual` row per entry, written in the save's transaction), so an entry is made once, here or in Line Daily Production.
+- The line is optional; a single approved line is preselected on new rows.
+- Clearing it unlinks the entry; picking a line again brings the same link back.
+- Existing unlinked entries get a line the same way.
+- An allocation limited to one size accepts only that size.
+- A save that would leave a line process with less good output than it already handed over is refused.
+- The line is part of the entry's audit snapshot.
+- Rejected and rework still come from Line Daily Production.
+
 **Limits after Phase C:**
 - The report and dashboard queries read at most 3,000 line processes (5,000 entries for Process Detail). When a result is cut, the screen says so.
 - Planned vs Actual covers at most 92 days; the other reports at most 366 days.

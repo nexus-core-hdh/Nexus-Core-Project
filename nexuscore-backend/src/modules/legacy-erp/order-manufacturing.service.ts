@@ -9,6 +9,7 @@ import { sanitizeRawRow } from './raw-row.util';
 import { assertOwnedRow, assertRefsSameCompany } from './legacy-company-scope';
 import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 import { assertAllNonNegative } from './numeric-guards.util';
+import { lineDailyReady, lineProgress } from './line-tna-progress';
 
 // Order Manufacturing Entry — MenuItem.href, same screenKey convention every audited screen uses.
 export const ORDER_MANUFACTURING_SCREEN_KEY = '/legacy-erp/order-manufacturing-entry';
@@ -51,6 +52,9 @@ export interface EntryRowDto {
   qualityTypeId?: number | null;
   weight?: number | null;
   sizes?: Record<string, number>;
+  /** Manufacturing IN only: the line process (Line-wise TNA) this receipt was produced on. Left out = unchanged;
+   *  null = not linked to a line. */
+  lineProcessId?: number | null;
 }
 export interface SaveEntriesDto {
   workOrderId: number;
@@ -478,6 +482,7 @@ export class OrderManufacturingService {
     if (!row) throw new NotFoundException(`"${color}" is not a Production Color of this Work Order.`);
     const entries = await this.loadEntries(workOrderId, processId, row.color, m);
     const names = await this.accountNames(entries.map((e) => e.factoryId));
+    const lines = m === 'in' ? await this.lineContext(workOrderId, processId, row.color, entries.map((e) => e.id!)) : null;
     return {
       ...head,
       mode: m,
@@ -487,9 +492,15 @@ export class OrderManufacturingService {
       materialColumns: model.materialColumns,
       colorCells: row.cells,
       qualityTypes: model.qualityColumns,
+      // Line-wise TNA (Manufacturing IN only; null = no line tables / another transaction kind): the lines this receipt
+      // can be booked to, and each entry's current line. Picking one links the SAME entry — no second entry anywhere.
+      lineOptions: lines?.options ?? null,
       entries: entries.map(({ variantIdBySize: _v, ...e }) => {
         const f = e.factoryId != null ? names.get(e.factoryId) : undefined;
-        return { ...e, factoryCode: f?.code ?? null, factoryName: f?.name ?? null, total: Object.values(e.sizes).reduce((a, b) => a + b, 0) };
+        return {
+          ...e, factoryCode: f?.code ?? null, factoryName: f?.name ?? null, total: Object.values(e.sizes).reduce((a, b) => a + b, 0),
+          ...(lines ? { lineProcessId: lines.linkOf.get(e.id!)?.live ? lines.linkOf.get(e.id!)!.lineProcessId : null } : {}),
+        };
       }),
       summary: { color: row, grandTotal: model.grandTotal },
     };
@@ -508,7 +519,7 @@ export class OrderManufacturingService {
     return e.factoryId != null || e.explanation || e.additionalInformation || e.partyNo || e.documentNo || (e.weight ?? 0) > 0 || Object.values(e.sizes).some((q) => q > 0);
   }
 
-  private snapshot(e: NormalizedEntry, ctx: { workOrderNo: string; process: { id: number; code: string | null; name: string | null }; color: string; modeLabel: string; sizes: string[] }, accounts: Names, quality: Map<number, { code: string | null; name: string | null }>) {
+  private snapshot(e: NormalizedEntry, ctx: { workOrderNo: string; process: { id: number; code: string | null; name: string | null }; color: string; modeLabel: string; sizes: string[] }, accounts: Names, quality: Map<number, { code: string | null; name: string | null }>, line?: string | null) {
     const ref = (id: number | null, m: Names) => (id == null ? null : { id, code: m.get(id)?.code ?? null, name: m.get(id)?.name ?? null });
     return {
       'Work Order': ctx.workOrderNo,
@@ -527,7 +538,37 @@ export class OrderManufacturingService {
       // compares like with like regardless of the order the DB returned the size rows in.
       Sizes: Object.fromEntries(ctx.sizes.map((s) => [s, e.sizes[s] || 0])),
       Total: Object.values(e.sizes).reduce((a, b) => a + b, 0),
+      ...(line !== undefined ? { Line: line } : {}),
     };
+  }
+
+  /** Line-wise TNA for Manufacturing IN: the approved line processes of this order / process / colour (an allocation
+   *  without a colour takes every colour) plus any line an entry is already linked to, and each entry's link (live
+   *  or removed — WorkOrderLineActual has one row per production entry). Null when the line tables don't exist. */
+  private async lineContext(workOrderId: number, processId: number, color: string, productionIds: number[], db: Prisma.TransactionClient | PrismaService = this.prisma) {
+    if (!(await lineDailyReady(db))) return null;
+    const links = productionIds.length ? await db.$queryRaw<any[]>(Prisma.sql`
+      SELECT "productionId"::int AS pid, id, "lineProcessId", "deletedAt" IS NULL AS live, to_char("actualDate", 'YYYY-MM-DD') AS "actualDate"
+      FROM "WorkOrderLineActual" WHERE "productionId" IN (${Prisma.join(productionIds)})`) : [];
+    const linked = [...new Set(links.filter((l) => l.live).map((l) => Number(l.lineProcessId)))];
+    const rows = sanitizeRawRow(await db.$queryRaw<any[]>(Prisma.sql`
+      SELECT lp.id AS "lineProcessId", lp."itemNo", a."lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName",
+        a.color, a.size, a."lotNo", a.status AS "allocationStatus"
+      FROM "WorkOrderLineProcess" lp
+      JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
+      JOIN "MA_Line" l ON l."RecId" = a."lineId"
+      WHERE a."workOrderId" = ${workOrderId} AND lp."processId" = ${processId}
+        AND ((a.status = 'approved' AND (a.color IS NULL OR lower(trim(a.color)) = lower(trim(${color}))))
+          ${linked.length ? Prisma.sql`OR lp.id IN (${Prisma.join(linked)})` : Prisma.empty})
+      ORDER BY l."LineCode", a.size NULLS FIRST, a."lotNo" NULLS FIRST, lp.id`)) as any[];
+    const options = rows.map((r) => ({
+      lineProcessId: Number(r.lineProcessId), lineId: Number(r.lineId), lineCode: r.lineCode, lineName: r.lineName,
+      color: r.color ?? null, size: r.size ?? null, lotNo: r.lotNo ?? null, selectable: r.allocationStatus === 'approved',
+      label: [r.lineCode, r.size ? `size ${r.size}` : null, r.lotNo ? `lot ${r.lotNo}` : null].filter(Boolean).join(' · '),
+    }));
+    const linkOf = new Map<number, { id: number; lineProcessId: number; live: boolean; actualDate: string }>(
+      links.map((l) => [Number(l.pid), { id: Number(l.id), lineProcessId: Number(l.lineProcessId), live: !!l.live, actualDate: l.actualDate }]));
+    return { options, linkOf };
   }
 
   // Save = insert new rows, update changed existing rows (matched by RecId, never by content, so a
@@ -595,7 +636,37 @@ export class OrderManufacturingService {
     }
     const accounts = await this.accountNames([...incoming.map((r) => r.factoryId), ...existing.map((e) => e.factoryId)]);
     for (const r of incoming) if (r.factoryId != null && !accounts.has(r.factoryId)) throw new BadRequestException('Unknown Factory.');
+
+    // Line-wise TNA (Manufacturing IN): the line each entry is booked to. It is the SAME entry — the link is one
+    // WorkOrderLineActual row per production entry, written in this transaction; nothing is entered twice.
+    const lines = dto.mode === 'in' ? await this.lineContext(workOrderId, processId, canonicalColor, existing.map((e) => e.id!)) : null;
+    const rawLine = (dto.rows || []).map((r) => r?.lineProcessId);
+    if (!lines && rawLine.some((v) => v != null)) throw new BadRequestException('A line can only be chosen on a Manufacturing IN entry (and once Line-wise TNA is set up).');
+    const optionOf = new Map((lines?.options ?? []).map((o) => [o.lineProcessId, o]));
+    const currentLine = (id: number | null) => {
+      const l = id != null ? lines?.linkOf.get(id) : undefined;
+      return l?.live ? l.lineProcessId : null;
+    };
+    const lineLabel = (lp: number | null) => (lp == null ? null : optionOf.get(lp)?.label ?? `line process ${lp}`);
+    // undefined = the row sent no line value: keep what it has.
+    const targetLine: (number | null)[] = incoming.map((r, i) => {
+      const v = rawLine[i];
+      if (!lines) return null;
+      if (v === undefined) return currentLine(r.id);
+      if (v === null || (v as unknown) === '') return null;
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0 || !optionOf.has(n)) throw new BadRequestException('The chosen Line is not an approved line of this order, process and colour.');
+      const o = optionOf.get(n)!;
+      if (!o.selectable && n !== currentLine(r.id)) throw new BadRequestException(`Line ${o.label} is no longer approved for this order; choose another line.`);
+      if (o.size) {
+        const other = Object.entries(r.sizes).filter(([sz, q]) => q > 0 && ck(sz) !== ck(o.size!)).map(([sz]) => sz);
+        if (other.length) throw new BadRequestException(`Line ${o.label} makes size ${o.size} only; this entry also has ${other.join(', ')}.`);
+      }
+      return n;
+    });
     const ctx = { workOrderNo: head.workOrder.workOrderNo, process: head.process, color: canonicalColor, modeLabel: def.label, sizes };
+    // The snapshot carries the line on Manufacturing IN, so a change of line alone is saved and audited like any edit.
+    const lineSnap = (lp: number | null) => (lines ? lineLabel(lp) : undefined);
     const userInt = Number(currentUserId) || 1;
     const auditQueue: Parameters<AuditService['recordSafe']>[0][] = [];
     const audit = (action: string, id: number, before?: unknown, after?: unknown, documentNo?: string | null) =>
@@ -606,6 +677,35 @@ export class OrderManufacturingService {
       });
 
     await this.prisma.$transaction(async (tx) => {
+      // Line processes whose good output this save changes: their rows are locked (as a daily actual locks them), and
+      // after the writes their good output may not fall below what they already handed over to the next process.
+      const touched = new Set<number>();
+      if (lines) {
+        for (const id of deletedIds) { const c = currentLine(id); if (c != null) touched.add(c); }
+        incoming.forEach((e, i) => {
+          const before = currentLine(e.id);
+          if (before != null && (before !== targetLine[i] || e.id == null || hasRealChanges({ v: existingById.get(e.id)!.sizes }, { v: e.sizes }))) touched.add(before);
+        });
+        const ids = [...touched];
+        if (ids.length) await tx.$queryRaw(Prisma.sql`SELECT id FROM "WorkOrderLineProcess" WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`);
+      }
+      const syncLine = async (productionId: number, target: number | null, date: string | null, reason: string) => {
+        if (!lines) return;
+        const link = lines.linkOf.get(productionId);
+        const day = date ?? new Date().toISOString().slice(0, 10);
+        if (target == null) {
+          if (link?.live) await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderLineActual" SET "deletedAt" = now(), "deletedBy" = ${currentUserId}, "deleteReason" = ${reason} WHERE id = ${link.id}`);
+          return;
+        }
+        if (link) {
+          if (link.live && link.lineProcessId === target && link.actualDate === day) return;
+          await tx.$executeRaw(Prisma.sql`UPDATE "WorkOrderLineActual" SET "lineProcessId" = ${target}, "actualDate" = ${day}::date, "deletedAt" = NULL, "deletedBy" = NULL,
+            "deleteReason" = NULL, "updatedBy" = ${currentUserId}, "updatedAt" = now() WHERE id = ${link.id}`);
+        } else {
+          await tx.$executeRaw(Prisma.sql`INSERT INTO "WorkOrderLineActual" ("lineProcessId", "productionId", "actualDate", "createdBy", "updatedBy")
+            VALUES (${target}, ${productionId}, ${day}::date, ${currentUserId}, ${currentUserId})`);
+        }
+      };
       const writeVariants = async (pid: number, e: NormalizedEntry, current: Record<string, number>) => {
         for (const [idx, s] of sizes.entries()) {
           const liveId = liveVariantBySize.get(s)!;
@@ -621,9 +721,10 @@ export class OrderManufacturingService {
         const before = existingById.get(id)!;
         await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderProductionVariant" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "WorkOrderProductionId" = ${id} AND COALESCE("IsDeleted", 0) = 0`);
         await tx.$executeRaw(Prisma.sql`UPDATE "MA_WorkOrderProduction" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userInt} WHERE "RecId" = ${id}`);
-        audit(AUDIT_ACTIONS.DELETE, id, { 'Manufacturing Entry': this.snapshot(before, ctx, accounts, qualityMap) }, undefined, before.documentNo);
+        audit(AUDIT_ACTIONS.DELETE, id, { 'Manufacturing Entry': this.snapshot(before, ctx, accounts, qualityMap, lineSnap(currentLine(id))) }, undefined, before.documentNo);
+        await syncLine(id, null, null, 'Entry deleted in Order Manufacturing Entry');
       }
-      for (const e of incoming) {
+      for (const [i, e] of incoming.entries()) {
         const total = Object.values(e.sizes).reduce((a, b) => a + b, 0);
         if (e.id == null) {
           if (!this.hasData(e)) continue; // the trailing blank grid row
@@ -635,11 +736,12 @@ export class OrderManufacturingService {
           `);
           const newId = Number(rows[0].id);
           await writeVariants(newId, e, {});
-          audit(AUDIT_ACTIONS.CREATE, newId, undefined, { 'Manufacturing Entry': this.snapshot({ ...e, id: newId }, ctx, accounts, qualityMap) }, e.documentNo);
+          await syncLine(newId, targetLine[i], e.date, '');
+          audit(AUDIT_ACTIONS.CREATE, newId, undefined, { 'Manufacturing Entry': this.snapshot({ ...e, id: newId }, ctx, accounts, qualityMap, lineSnap(targetLine[i])) }, e.documentNo);
         } else {
           const before = existingById.get(e.id)!;
-          const beforeSnap = this.snapshot(before, ctx, accounts, qualityMap);
-          const afterSnap = this.snapshot(e, ctx, accounts, qualityMap);
+          const beforeSnap = this.snapshot(before, ctx, accounts, qualityMap, lineSnap(currentLine(e.id)));
+          const afterSnap = this.snapshot(e, ctx, accounts, qualityMap, lineSnap(targetLine[i]));
           if (!hasRealChanges({ v: beforeSnap }, { v: afterSnap })) continue; // unchanged -> no write, no audit
           await tx.$executeRaw(Prisma.sql`
             UPDATE "MA_WorkOrderProduction" SET "CurrentAccountId" = ${e.factoryId}, "DocumentNo" = ${e.documentNo}, "ProductionSubType" = ${e.qualityTypeId},
@@ -648,7 +750,17 @@ export class OrderManufacturingService {
             WHERE "RecId" = ${e.id}
           `);
           await writeVariants(e.id, e, before.variantIdBySize);
+          await syncLine(e.id, targetLine[i], e.date, 'Line removed in Order Manufacturing Entry');
           audit(AUDIT_ACTIONS.UPDATE, e.id, { 'Manufacturing Entry': beforeSnap }, { 'Manufacturing Entry': afterSnap }, e.documentNo);
+        }
+      }
+      // Handed-over output can't be taken back here: a line process keeps at least what it handed over.
+      if (touched.size) {
+        const progress = await lineProgress(tx, [...touched]);
+        for (const [lp, g] of progress) {
+          if (g.good + 1e-9 < g.handedOver) {
+            throw new BadRequestException(`Line ${lineLabel(lp)} has already handed over ${g.handedOver} to the next process; this change would leave it only ${g.good} good. Cancel or reduce the handover first (Line Handovers).`);
+          }
         }
       }
     });

@@ -6,6 +6,9 @@
 // MA_WorkOrderProductionVariant rows); Save sends the grid to PUT /legacy-erp/order-manufacturing/entries
 // (insert new / update by id / soft-delete removed) and re-applies the persisted result. The bottom
 // summary is the backend read model, so it only changes after a successful Save.
+// Line-wise TNA: on Manufacturing IN the server sends lineOptions (the order's approved lines for this process and
+// colour); the Line column books the SAME entry to a line (no second entry in Line Daily Production). Optional; a
+// single approved line is preselected on new rows.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspaceRecordLabel } from "@/hooks/use-workspace-tab-title";
@@ -32,7 +35,9 @@ interface ServerEntry {
   id: number; factoryId: number | null; factoryCode: string | null; factoryName: string | null; date: string | null;
   explanation: string | null; additionalInformation: string | null; partyNo: string | null; documentNo: string | null;
   qualityTypeId: number | null; weight: number | null; sizes: Record<string, number>;
+  lineProcessId?: number | null;
 }
+interface LineOption { lineProcessId: number; lineCode: string; lineName: string; size: string | null; lotNo: string | null; selectable: boolean; label: string }
 interface EntryData {
   workOrder: { id: number; workOrderNo: string };
   style: { styleNumber: string; title: string } | null;
@@ -45,6 +50,7 @@ interface EntryData {
   colorCells: Record<string, MaterialCell>;
   qualityTypes: QualityType[];
   entries: ServerEntry[];
+  lineOptions?: LineOption[] | null;
   summary: { color: ReadRow; grandTotal: GrandTotal };
 }
 interface Draft {
@@ -52,6 +58,7 @@ interface Draft {
   factoryId: number | null; factoryCode: string; factoryName: string; date: string;
   explanation: string; additionalInformation: string; partyNo: string; documentNo: string;
   qualityTypeId: number | null; weight: string; sizes: Record<string, string>;
+  lineProcessId: number | null;
 }
 
 let seq = 0;
@@ -83,6 +90,7 @@ export default function ManufacturingEntryPage() {
     key: `n${++seq}`, id: null, factoryId: null, factoryCode: "", factoryName: "", date: today(),
     explanation: "", additionalInformation: "", partyNo: "", documentNo: "",
     qualityTypeId: d.qualityTypes[0]?.id ?? null, weight: "", sizes: {},
+    lineProcessId: (() => { const sel = (d.lineOptions ?? []).filter((o) => o.selectable); return sel.length === 1 ? sel[0].lineProcessId : null; })(),
   }), []);
 
   const apply = useCallback((d: EntryData) => {
@@ -93,6 +101,7 @@ export default function ManufacturingEntryPage() {
         explanation: e.explanation || "", additionalInformation: e.additionalInformation || "", partyNo: e.partyNo || "", documentNo: e.documentNo || "",
         qualityTypeId: e.qualityTypeId, weight: e.weight == null ? "" : String(e.weight),
         sizes: Object.fromEntries(d.sizes.map((s) => [s, e.sizes[s] ? String(e.sizes[s]) : ""])),
+        lineProcessId: e.lineProcessId ?? null,
       })),
       blankRow(d),
     ]);
@@ -137,6 +146,8 @@ export default function ManufacturingEntryPage() {
     setDirty(true);
   };
 
+  // The Line column: Manufacturing IN with Line-wise TNA set up and at least one line for this process / colour.
+  const showLine = !!data?.lineOptions && (data.lineOptions.length > 0 || data.entries.some((e) => e.lineProcessId != null));
   const save = async () => {
     if (!data || !workOrderId || !processId || savingRef.current) return;
     savingRef.current = true;
@@ -148,6 +159,7 @@ export default function ManufacturingEntryPage() {
           id: r.id, factoryId: r.factoryId, date: r.date || null, explanation: r.explanation, additionalInformation: r.additionalInformation,
           partyNo: r.partyNo, documentNo: r.documentNo, qualityTypeId: r.qualityTypeId, weight: r.weight === "" ? null : Number(r.weight),
           sizes: Object.fromEntries(data.sizes.map((s) => [s, Number(r.sizes[s]) || 0])),
+          ...(showLine ? { lineProcessId: r.lineProcessId } : {}),
         })),
       })) as EntryData;
       apply(res);
@@ -178,6 +190,7 @@ export default function ManufacturingEntryPage() {
   }
 
   const ro = !!data?.lockReason;
+  const lineOptions = data?.lineOptions ?? [];
   const th = "border border-border/70 bg-slate-700 dark:bg-slate-800 px-1.5 h-8 text-[10.5px] font-semibold text-white text-left align-bottom whitespace-nowrap";
   const td = "border border-border/50 p-0";
   const cell = "h-6 w-full bg-transparent px-1.5 text-[11.5px] outline-none focus:bg-accent/50 disabled:opacity-70";
@@ -199,6 +212,7 @@ export default function ManufacturingEntryPage() {
                 <th className={th} style={{ width: 112 }}>Date</th><th className={th} style={{ width: 140 }}>Explanation</th>
                 <th className={th} style={{ width: 130 }}>Additional Information</th><th className={th} style={{ width: 90 }}>Party No</th>
                 <th className={th} style={{ width: 100 }}>Document No</th><th className={th} style={{ width: 110 }}>Type</th>
+                {showLine && <th className={th} style={{ width: 120 }} title="Production line (Line-wise TNA) this receipt was made on">Line</th>}
                 {data.sizes.map((s) => <th key={s} className={`${th} text-right`} style={{ width: 62 }}>{s}</th>)}
                 <th className={`${th} text-right`} style={{ width: 72 }}>Total</th>
                 <th className={`${th} text-right`} style={{ width: 72 }}>Weight</th><th className={th} style={{ width: 26 }} />
@@ -230,6 +244,17 @@ export default function ManufacturingEntryPage() {
                         {data.qualityTypes.map((q) => <option key={q.id} value={q.id}>{q.name || q.code}</option>)}
                       </OptionSelect>
                     </td>
+                    {showLine && (
+                      <td className={td}>
+                        <OptionSelect className={cell} disabled={ro} value={r.lineProcessId ?? ""} aria-label="Line" data-ome-line={r.key}
+                          onChange={(e) => patch(r.key, { lineProcessId: e.target.value ? Number(e.target.value) : null })}>
+                          <option value="">— no line —</option>
+                          {lineOptions.filter((o) => o.selectable || o.lineProcessId === r.lineProcessId).map((o) => (
+                            <option key={o.lineProcessId} value={o.lineProcessId} title={o.lineName}>{o.label}{o.selectable ? "" : " (not approved)"}</option>
+                          ))}
+                        </OptionSelect>
+                      </td>
+                    )}
                     {data.sizes.map((s) => (
                       <td key={s} className={td}>
                         <EditableGridInput type="number" align="right" nonNegative disabled={ro} className={`${cell} text-right font-mono`}

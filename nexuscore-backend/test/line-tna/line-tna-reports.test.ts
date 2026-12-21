@@ -287,6 +287,56 @@ describe('Line-wise reports and TNA dashboard (test database)', () => {
     assert.equal((await asA(() => rep.lineTracking(ORDER()))).rows.find((x: any) => x.id === sewL2)!.good, before0);
   });
 
+  test('Order Manufacturing Entry: the Line column books the SAME entry to a line (link, unlink, relink); handed-over output protected', async () => {
+    const good = async (lp: number) => (await asA(() => rep.lineTracking(ORDER()))).rows.find((x: any) => x.id === lp)!.good;
+    const rows = async () => (await asA(() => ome.getEntries(wo.id, sew, 'NAVY', 'in'))) as any;
+    const r0 = await rows();
+    assert.deepEqual(r0.lineOptions.map((o: any) => o.lineProcessId).sort(), [sewL1, sewL2].sort(), 'the approved lines of this order / process');
+    const byQty = (n: number) => r0.entries.find((e: any) => e.total === n);
+    assert.equal(byQty(500).lineProcessId, sewL1, 'an entry posted in Line Daily Production shows its line here');
+    assert.equal(((await asA(() => ome.getEntries(wo.id, sew, 'NAVY', 'out'))) as any).lineOptions, null, 'only Manufacturing IN has a line');
+    const prodRows = async () => Number((await prisma.$queryRaw<any[]>`SELECT count(*)::int AS n FROM "MA_WorkOrderProduction" p JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId" WHERE it."WorkOrderId" = ${wo.id} AND p."IsDeleted" = 0`)[0].n);
+    const n0 = await prodRows();
+    const g2 = await good(sewL2);
+    const save = (rowsIn: any[], deletedIds: number[] = [], mode = 'in') =>
+      asA(() => ome.saveEntries({ workOrderId: wo.id, processId: sew, color: 'NAVY', mode: mode as any, rows: rowsIn, deletedIds }, USER, A.companyId)) as Promise<any>;
+    // 1. A new entry typed here with a line: one production row, counted on that line at once.
+    let res = await save([{ date: '2026-11-08', sizes: { M: 70 }, lineProcessId: sewL2 }]);
+    assert.equal(await prodRows(), n0 + 1, 'one entry, not two');
+    assert.equal(await good(sewL2), g2 + 70);
+    const e70 = res.entries.find((e: any) => e.total === 70);
+    assert.equal(e70.lineProcessId, sewL2);
+    // 2. Unlink (null): the line no longer counts it; the entry itself stays.
+    res = await save([{ ...e70, lineProcessId: null }]);
+    assert.equal(await good(sewL2), g2);
+    assert.equal(res.entries.find((e: any) => e.id === e70.id).lineProcessId, null);
+    assert.equal(await prodRows(), n0 + 1);
+    const [gone] = await prisma.$queryRaw<any[]>`SELECT "deletedAt" IS NOT NULL AS d, "deleteReason" FROM "WorkOrderLineActual" WHERE "productionId" = ${e70.id}`;
+    assert.deepEqual([gone.d, gone.deleteReason], [true, 'Line removed in Order Manufacturing Entry']);
+    // 3. Relink to another line: the same link row comes back (one per entry), now on L1.
+    await save([{ ...e70, lineProcessId: sewL1 }]);
+    const links = await prisma.$queryRaw<any[]>`SELECT "lineProcessId", "deletedAt" FROM "WorkOrderLineActual" WHERE "productionId" = ${e70.id}`;
+    assert.deepEqual(links.map((l) => [Number(l.lineProcessId), l.deletedAt]), [[sewL1, null]]);
+    const audit = await prisma.auditLog.findFirst({ where: { entityType: 'MA_WorkOrderProduction', entityId: String(e70.id) }, orderBy: { createdAt: 'desc' } });
+    assert.equal((audit?.newValues as any)?.['Manufacturing Entry']?.Line, r0.lineOptions.find((o: any) => o.lineProcessId === sewL1).label, 'the line is in the audit trail');
+    // 4. Leaving lineProcessId out keeps the line.
+    await save([{ id: e70.id, sizes: { M: 70 }, date: '2026-11-09' }]);
+    assert.equal((await rows()).entries.find((e: any) => e.id === e70.id).lineProcessId, sewL1);
+    // 5. Refusals: a line of another process; a line on Manufacturing OUT.
+    await assert.rejects(save([{ ...e70, lineProcessId: finL1 }]), /not an approved line of this order, process and colour/);
+    await assert.rejects(save([{ date: '2026-11-08', sizes: { M: 1 }, lineProcessId: sewL1 }], [], 'out'), /only be chosen on a Manufacturing IN/);
+    // 6. Handed-over output can't be taken back: L1 Sewing handed over 200.
+    const now = (await rows()).entries;
+    const e400 = now.find((e: any) => e.total === 400 && e.lineProcessId === sewL1);
+    const e500 = now.find((e: any) => e.total === 500 && e.lineProcessId === sewL1);
+    await save([{ ...e500, lineProcessId: null }, { id: e70.id, sizes: { M: 70 }, date: '2026-11-09', lineProcessId: null }]);
+    assert.equal(await good(sewL1), 400);
+    await assert.rejects(save([{ ...e400, sizes: { M: 100 } }]), /already handed over 200/);
+    await assert.rejects(save([], [e400.id]), /already handed over 200/);
+    await assert.rejects(save([{ ...e400, lineProcessId: sewL2 }]), /already handed over 200/);
+    assert.equal(await good(sewL1), 400, 'nothing was written by the refused saves');
+  });
+
   test('permissions metadata (line-tna:read everywhere) and company isolation', async () => {
     const proto = LineTnaReportsController.prototype as any;
     for (const m of ['dashboard', 'orderLines', 'export', 'get']) {
