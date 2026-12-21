@@ -2033,4 +2033,11 @@ export const lineTnaApi = {
   gantt: (q: LineTnaGanttQuery) => api.get(`${LINE_TNA}/gantt${trackingQuery(q)}`),
   exportGantt: (q: LineTnaGanttQuery, format: 'xlsx' | 'pdf') =>
     downloadGetFile(`${LINE_TNA}/gantt/export${trackingQuery({ ...q, format })}`, `line-wise-tna.${format}`),
+  // Phase C: line-wise reports (C, D, E, G, H, I), the TNA dashboard and the line figures of the order reports.
+  report: (report: LineReportKey, q: LineReportQuery) => api.get<any>(`${LINE_TNA}/reports/${report}${trackingQuery(q)}`),
+  exportReport: (report: LineReportKey, q: LineReportQuery) => downloadGetFile(`${LINE_TNA}/reports/${report}/export${trackingQuery(q)}`, `line-${report}.xlsx`),
+  dashboard: (q: LineReportQuery = {}) => api.get<any>(`${LINE_TNA}/reports/dashboard${trackingQuery(q)}`),
+  orderLines: (workOrderIds: number[]) => api.get<Record<string, any>>(`${LINE_TNA}/reports/order-lines${trackingQuery({ workOrderIds: workOrderIds.join(",") })}`),
 };
+export type LineReportKey = 'line-tracking' | 'process-detail' | 'plan-vs-actual' | 'delays' | 'efficiency' | 'people';
+export type LineReportQuery = { from?: string; to?: string; status?: string; employeeId?: string; workOrderIds?: string; lineIds?: string; processIds?: string; teamIds?: string };

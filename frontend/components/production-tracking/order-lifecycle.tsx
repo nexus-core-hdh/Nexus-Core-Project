@@ -12,6 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { productionTrackingApi } from "@/lib/nexuscore-api";
 import { loadProductionTrackingAccess } from "@/lib/production-tracking/nav";
+import { OrderLinePanel } from "./line-tna/order-lines";
 import { cn } from "@/lib/utils";
 import {
   PLANNED_FROM, STATUS_LABEL, STATUS_TONE, fmtDate, fmtQty, fmtShortDate, qtyWithUnit,
@@ -113,6 +114,7 @@ export function OrderLifecycle({ orderId, initial, compact = false }: { orderId:
       {/* Breakdown */}
       {!compact && stages.length > 0 && <StageTable stages={stages} selected={selected} onSelect={setSelected} />}
       {sel && <StageDetail orderId={data.id} stage={sel} onClose={() => setSelected(null)} />}
+      {!compact && <OrderLinePanel orderId={data.id} version={version} />}
 
       {canPlan && planOpen && (
         <ProductionPlanDialog orderId={data.id} orderNo={data.workOrderNo} orderQty={data.orderQty} open={planOpen}

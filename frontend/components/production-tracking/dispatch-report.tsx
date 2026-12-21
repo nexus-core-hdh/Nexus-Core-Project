@@ -3,11 +3,12 @@
 // Production Tracking → Dispatch Tracking: per order — ordered, last process done, packed, dispatched
 // (shipped Packing Lists, each dispatch listed with its reference), remaining and delivery status.
 // Partial and multiple dispatches stay separate; the first dispatch never closes the order.
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { productionTrackingApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
 import { fmtDate, fmtQty, type StageStatus } from "@/lib/production-tracking/types";
+import { OrderLinesCell, useOrderLines } from "./line-tna/order-lines";
 import { ErrorState, FilterBar, PageHeader, ProgressBar, StatusBadge, usePrint, useReport, useTrackingFilters } from "./shared";
 import { ChevronDown, ChevronRight, Truck } from "lucide-react";
 
@@ -26,6 +27,8 @@ export function DispatchReport() {
     () => productionTrackingApi.dispatch(filters.params) as any, [filters.params],
   );
   const rows = data?.rows ?? [];
+  // Line-wise TNA figures (planned line finish vs the dispatch target), shown only to users who may read Line-wise TNA.
+  const lineFigures = useOrderLines(useMemo(() => rows.map((r) => r.id), [rows]));
   const totals = rows.reduce((t, r) => ({ order: t.order + r.orderQty, packed: t.packed + r.packedQty, dispatched: t.dispatched + r.dispatchedQty, remaining: t.remaining + r.remainingQty }), { order: 0, packed: 0, dispatched: 0, remaining: 0 });
   const th = "sticky top-0 z-10 bg-[#0f2a5c] px-2 py-2 text-left text-[11px] font-semibold text-white whitespace-nowrap";
   const td = "border-b px-2 py-2 align-middle";
@@ -48,6 +51,7 @@ export function DispatchReport() {
                 <th className={cn(th, "text-right")}>Order Qty</th><th className={th}>Last Process Done</th><th className={cn(th, "text-right")}>Packed</th>
                 <th className={cn(th, "text-right")}>Dispatched</th><th className={cn(th, "text-right")}>Remaining</th><th className={th}>Progress</th>
                 <th className={th}>Dispatch Target</th><th className={th}>Dispatches</th><th className={th}>Delivery Status</th>
+                {lineFigures && <th className={th} data-col="lines">Production Lines</th>}
               </tr></thead>
               <tbody>
                 {rows.map((r) => {
@@ -74,6 +78,7 @@ export function DispatchReport() {
                           ) : <span className="text-muted-foreground">None</span>}
                         </td>
                         <td className={td}><StatusBadge status={r.deliveryStatus === "no-data" ? "pending" : r.deliveryStatus} />{r.delayDays ? <span className="ml-1 text-[11px] text-red-700 dark:text-red-300">{r.delayDays} d late</span> : null}</td>
+                        {lineFigures && <td className={td}><OrderLinesCell v={lineFigures[r.id]} delivery={r.deliveryDate} /></td>}
                       </tr>
                       {isOpen && r.dispatches.map((d, i) => (
                         <tr key={i} className="bg-muted/30 text-[11px]" data-dispatch-line>
@@ -83,7 +88,7 @@ export function DispatchReport() {
                           <td className="border-b px-2 py-1 text-right tabular-nums">{fmtQty(d.quantity)}</td>
                           <td className="border-b px-2 py-1" colSpan={2} />
                           <td className="border-b px-2 py-1">{fmtDate(d.date)}</td>
-                          <td className="border-b px-2 py-1" colSpan={2} />
+                          <td className="border-b px-2 py-1" colSpan={lineFigures ? 3 : 2} />
                         </tr>
                       ))}
                     </Fragment>

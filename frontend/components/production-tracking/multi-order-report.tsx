@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { fmtDate, fmtQty, type OrderSnapshot, type StageColumn } from "@/lib/production-tracking/types";
 import { ErrorState, FilterBar, PageHeader, StageCell, StatusBadge, usePrint, useReport, useTrackingFilters } from "./shared";
 import { OrderLifecycle } from "./order-lifecycle";
+import { OrderLinesCell, useOrderLines } from "./line-tna/order-lines";
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronUp, Columns3, ListChecks, Loader2 } from "lucide-react";
 
 type Sort = "orderNo" | "orderDate" | "deliveryDate" | "customer" | "quantity" | "completion" | "status";
@@ -40,6 +41,8 @@ export function MultiOrderReport() {
     [filters.params, page, pageSize, sort.key, sort.dir],
   );
   const columns = useMemo(() => (data?.columns ?? []).filter((c) => !hidden.has(c.key)), [data?.columns, hidden]);
+  // Line-wise TNA figures of the page's orders (shown only to users who may read Line-wise TNA).
+  const lineFigures = useOrderLines(useMemo(() => (data?.rows ?? []).map((r) => r.id), [data?.rows]));
   const toggleSort = (key: Sort) => setSort((s) => ({ key, dir: s.key === key && s.dir === "desc" ? "asc" : "desc" }));
   const SortIcon = ({ k }: { k: Sort }) => (sort.key !== k ? <ArrowUpDown className="h-3 w-3 opacity-40" /> : sort.dir === "asc" ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />);
   const th = "sticky top-0 z-20 border-b border-white/10 bg-[#0f2a5c] px-2 py-2 text-left text-[11px] font-semibold text-white whitespace-nowrap";
@@ -99,6 +102,7 @@ export function MultiOrderReport() {
                   {sortTh("deliveryDate", "Dispatch Date")}
                   {sortTh("completion", "Completion")}
                   {sortTh("status", "Status")}
+                  {lineFigures && <th className={th} data-col="lines">Production Lines</th>}
                   <th className={cn(th, "pt-no-print text-center")}>Actions</th>
                 </tr>
               </thead>
@@ -123,6 +127,7 @@ export function MultiOrderReport() {
                         <td className={cn(td, "whitespace-nowrap")}>{fmtDate(r.deliveryDate)}</td>
                         <td className={cn(td, "tabular-nums")}>{r.completion != null ? `${r.completion}%` : "—"}</td>
                         <td className={td}><StatusBadge status={r.status} /></td>
+                        {lineFigures && <td className={td}><OrderLinesCell v={lineFigures[r.id]} delivery={r.deliveryDate} /></td>}
                         <td className={cn(td, "pt-no-print text-center")}>
                           <Button size="sm" variant="outline" className="h-7 border-blue-600/30 text-xs text-blue-700 dark:text-blue-300" onClick={() => setExpanded(open ? null : r.id)} aria-expanded={open} data-view-details={r.id}>
                             View Details{open ? <ChevronUp className="ml-1 h-3.5 w-3.5" /> : <ChevronDown className="ml-1 h-3.5 w-3.5" />}
@@ -131,7 +136,7 @@ export function MultiOrderReport() {
                       </tr>
                       {open && (
                         <tr data-order-detail={r.id}>
-                          <td colSpan={columns.length + 10} className="border-b bg-blue-50/30 p-3 dark:bg-blue-950/10">
+                          <td colSpan={columns.length + 10 + (lineFigures ? 1 : 0)} className="border-b bg-blue-50/30 p-3 dark:bg-blue-950/10">
                             <div className="sticky left-3 max-w-[calc(100vw-120px)]"><OrderLifecycle orderId={r.id} initial={r} /></div>
                           </td>
                         </tr>

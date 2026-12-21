@@ -100,6 +100,8 @@ import { LineTnaService } from './line-tna.service';
 import { LineTnaExportService } from './line-tna-export.service';
 import { LineTnaDailyController } from './line-tna-daily.controller';
 import { LineTnaDailyService } from './line-tna-daily.service';
+import { LineTnaReportsController } from './line-tna-reports.controller';
+import { LineTnaReportsService } from './line-tna-reports.service';
 import { CompanyCalendarService } from '../company/company-calendar.service';
 import { WorkOrderHistoryService } from './work-order-history.service';
 import { InventoryReceiptGatePassService } from './inventory-receipt-gate-pass.service';
@@ -191,6 +193,7 @@ import { AuditModule } from '../audit/audit.module';
     ProductionTnaController,
     LineTnaController,
     LineTnaDailyController,
+    LineTnaReportsController,
     OrderManufacturingController,
     WorkOrderController,
     FabricPlanningController,
@@ -259,6 +262,7 @@ import { AuditModule } from '../audit/audit.module';
     LineTnaService,
     LineTnaExportService,
     LineTnaDailyService,
+    LineTnaReportsService,
     CompanyCalendarService,
     WorkOrderHistoryService,
     InventoryReceiptGatePassService,

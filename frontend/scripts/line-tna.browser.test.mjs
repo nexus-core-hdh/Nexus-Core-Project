@@ -13,7 +13,7 @@ import { compileAppCss } from "./grid-scroll-probe.mjs";
 
 const FRONTEND = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const B = "/production-tracking";
-const SCREENS = ["lines", "teams", "line-tna", "line-gantt", "tna", "line-daily", "line-handovers"];
+const SCREENS = ["lines", "teams", "line-tna", "line-gantt", "tna", "line-daily", "line-handovers", "tna-dashboard", "line-reports"];
 
 const STUBS = {
   "next/navigation": `
@@ -41,6 +41,14 @@ const STUBS = {
       ${SCREENS.map((s) => `{ path: "${B}/${s}", Component: require("@/app/[company]/(auth)/production-tracking/${s}/page").default }`).join(",\n      ")}
     ];
     exports.GENERATED_RECORD_ROUTES = [];`,
+  // recharts is beyond the harness's tiny bundler (as in production-tracking.browser.test): a stand-in keeps the data it got.
+  recharts: `const React = require("react"); const h = React.createElement;
+    const chart = ({ data, children }) => h("svg", { className: "recharts-surface", "data-points": JSON.stringify(data || []) }, children);
+    exports.ResponsiveContainer = ({ children }) => h("div", { className: "recharts-responsive-container" }, children);
+    exports.BarChart = chart; exports.ComposedChart = chart; exports.LineChart = chart;
+    exports.Bar = ({ dataKey, name }) => h("g", { "data-bar": dataKey, "data-name": name });
+    exports.Line = ({ dataKey, name }) => h("g", { "data-line": dataKey, "data-name": name });
+    exports.Cell = () => null; exports.CartesianGrid = () => null; exports.Legend = () => null; exports.Tooltip = () => null; exports.XAxis = () => null; exports.YAxis = () => null;`,
   "next/link": `const React = require("react"); module.exports = React.forwardRef(({ href, children, prefetch, ...p }, ref) => React.createElement("a", { ...p, ref, href: typeof href === "string" ? href : "#" }, children)); module.exports.default = module.exports;`,
   "@/lib/api": `const deep = (p) => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : deep(p + "." + String(k))), apply: () => Promise.resolve([]) });
     exports.customerApi = { getCustomers: async () => [] };
@@ -124,6 +132,9 @@ window.__srv = (method, full, body) => {
     Object.assign(h, x[2] === "receive" ? { status: "received", acceptedQty: body.acceptedQty, rejectedQty: body.rejectedQty, receivedDate: body.receivedDate } : { status: "cancelled", cancelReason: body.reason });
     return h;
   }
+  // Phase C
+  if (p === L + "/reports/dashboard") return s.dashboard;
+  if ((x = m(/line-tna\/reports\/([a-z-]+)$/))) return s.reports[x[1]] || err(400, "Report is not valid");
   // the TNA template screen
   if (p === T + "/access") return { read: true, create: true, update: true, delete: true };
   if (p === T + "/refs/process") return [1, 2, 3].map((id) => ({ id, code: "P" + id, name: "Process " + id }));
@@ -164,6 +175,32 @@ const DAILY = {
     progress: progress(), status: "in-progress", handoverable: 600, planTotal: 500 },
   handovers: [hov(11, "issued"), hov(12, "received", { acceptedQty: 280, rejectedQty: 20, receivedDate: "2026-12-20" })],
 };
+const lrow = (id, over = {}) => ({ id, allocationId: 1, itemNo: 3, processId: 3, processName: "Sewing", workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", deliveryDate: "2027-01-20",
+  lineId: 1, lineCode: "L1", lineName: "Line 1", lineQty: 12000, color: "NAVY", size: null, lotNo: null, plannedQty: 12000, unitCode: null, plannedStart: "2026-12-01", plannedEnd: "2026-12-12",
+  good: 900, rejected: 20, rework: 15, balance: 11100, percent: 7.5, plannedToDate: 12000, behind: 11100, efficiency: 7.5, actualStart: "2026-12-04", lastEntry: "2026-12-05", completedOn: null,
+  status: "delayed", delayDays: 6, handedOver: 200, receivedAccepted: 0, awaitingReceipt: 0, supervisorName: "Sam", teamName: "Team A", ...over });
+const REPORTS = {
+  dashboard: { today: "2026-12-21", truncated: false,
+    kpis: { orders: 2, lines: 2, processes: 6, inProgress: 2, due: 1, delayed: 2, completed: 1, critical: 1, todayPlan: 1000, todayGood: 700, weekPlan: 7000, weekGood: 6300, weekAchievement: 90, efficiency30: 88.5, quality30: 97.6, waitingHandovers: 1, waitingQty: 200 },
+    trend: Array.from({ length: 14 }, (_, i) => ({ date: `2026-12-${String(8 + i).padStart(2, "0")}`, plan: 1000, good: 800 + i * 10 })),
+    lines: [{ lineId: 1, lineCode: "L1", lineName: "Line 1", planned: 12000, good: 10500, rejected: 20, efficiency: 87.5, quality: 99.8, downtimeMinutes: 45 }, { lineId: 2, lineCode: "L2", lineName: "Line 2", planned: 0, good: 0, rejected: 0, efficiency: null, quality: null, downtimeMinutes: 0 }],
+    bottlenecks: [{ processId: 3, processName: "Sewing", delayed: 2, behindPlan: 0, delayDays: 9, balance: 18800, awaitingReceipt: 0, topReasons: [{ reason: "Machine breakdown", count: 2 }] }],
+    atRisk: [{ workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", deliveryDate: "2026-12-10", plannedFinish: "2026-12-12", delayed: 2, maxDelayDays: 6, lines: 2 }],
+    statusCounts: [["completed", 1], ["delayed", 2], ["in-progress", 2], ["due", 1], ["planned", 0]].map(([status, count]) => ({ status, count })) },
+  reports: {
+    "line-tracking": { today: "2026-12-21", range: null, truncated: false, rows: [lrow(1), lrow(2, { lineId: 2, lineCode: "L2", good: 300, balance: 7700, efficiency: 3.8, status: "in-progress", delayDays: 0 })],
+      orderTotals: [{ workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", deliveryDate: "2027-01-20", itemNo: 3, processId: 3, processName: "Sewing", lines: 2, plannedQty: 20000, good: 1200, balance: 18800, percent: 6, plannedEnd: "2026-12-12", completedOn: null, delayed: 1 }],
+      lineTotals: [{ lineId: 1, lineCode: "L1", lineName: "Line 1", orders: 1, processes: 1, good: 900, rejected: 20, plannedToDate: 12000, efficiency: 7.5, completed: 0, delayed: 1 }],
+      summary: { orders: 1, lines: 2, processes: 2, completed: 0, delayed: 1, inProgress: 1, good: 1200, rejected: 20, rework: 15 } },
+    "efficiency": { today: "2026-12-21", range: { from: "2026-11-22", to: "2026-12-21" }, truncated: false,
+      lines: [{ lineId: 1, lineCode: "L1", lineName: "Line 1", dailyCapacity: 1000, orders: 1, planned: 12000, good: 13000, rejected: 20, rework: 15, efficiency: 7.5, quality: 99.8, reworkRate: 0.1, downtimeMinutes: 45, activeDays: 4, entries: 4,
+        processes: [{ processId: 3, processName: "Sewing", unitCode: null, planned: 12000, good: 900, rejected: 20, rework: 15, efficiency: 7.5, activeDays: 2, perDay: 450, dailyCapacity: 1000, utilization: 45 }] }],
+      totals: { planned: 12000, good: 13000, rejected: 20, rework: 15, efficiency: 7.5, quality: 99.8, downtimeMinutes: 45 } },
+    "delays": { today: "2026-12-21", truncated: false, rows: [{ ...lrow(1), kind: "delayed", downtimeMinutes: 45, reasons: [{ reason: "Machine breakdown", count: 2 }], pastDelivery: true }],
+      bottlenecks: [{ processId: 3, processName: "Sewing", lineProcesses: 2, delayed: 2, behindPlan: 0, delayDays: 9, maxDelayDays: 6, balance: 18800, behind: 0, downtimeMinutes: 45, awaitingReceipt: 0, topReasons: [{ reason: "Machine breakdown", count: 2 }] }],
+      summary: { delayed: 1, behindPlan: 0, pastDelivery: 1, delayDays: 6, orders: 1, lines: 1 } },
+  },
+};
 const fixture = (over = {}) => ({
   access: ALL, ver: 1, lines: [ln(1, { allocations: 1 }), ln(2, { dailyCapacity: null })], teams: [],
   workOrder: { id: 10, no: "WO-10", customer: "Acme", style: { code: "ST-1", name: "Polo" }, orderDate: "2026-12-01", deliveryDate: "2027-01-20", orderQty: 20000, orderQtySource: "items", closed: false },
@@ -176,6 +213,7 @@ const fixture = (over = {}) => ({
   tna: { id: 1, tnaNo: "T1", explanation: "Basic", customerAccountId: null, styleCardId: null, styleGroup: null, brand: null, styleDepartmentId: null, inUse: true, version: "t1", assignedOrders: 0, assignmentHistory: 0, updatedAt: "2026-12-19",
     lines: [tl(1, null, []), tl(2, "1", [{ itemNo: 1, type: "SS", lagDays: 2 }], { parallelGroup: "A", durationRule: "quantity", dailyCapacity: 500, mandatory: false }), tl(3, "1", [{ itemNo: 1, type: "FS", lagDays: 0 }])] },
   ...DAILY,
+  dashboard: REPORTS.dashboard, reports: REPORTS.reports,
   ...over,
 });
 
@@ -475,5 +513,46 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     await press("Cancel handover");
     await toast("success", "/cancelled/");
     assert.equal((await reqs("POST", "handovers/11/cancel$"))[0].body.reason, "Wrong process");
+  });
+
+  it("11. TNA Dashboard: KPIs, status counts, charts, orders at risk and bottlenecks from the server; the line filter goes to the server", async () => {
+    await boot(`${B}/tna-dashboard`, fixture());
+    await page.waitFor(`!!document.querySelector('[data-dashboard-kpis]')`, { timeout: 20000, label: "dashboard" });
+    const kpis = await page.evaluate(`document.querySelector('[data-dashboard-kpis]').textContent`);
+    for (const t of ["Open orders", "Delayed", "Handovers waiting", "90%", "88.5%", "700"]) assert.ok(kpis.includes(t), t);
+    assert.equal(await page.evaluate(`document.querySelector('[data-status-count="delayed"]').textContent.includes('2')`), true);
+    await page.waitFor(`!!document.querySelector('[data-dashboard-trend] svg') && !!document.querySelector('[data-dashboard-efficiency] svg')`, { timeout: 8000, label: "charts drawn" });
+    assert.equal(await page.evaluate(`document.querySelectorAll('[data-report-table="at-risk"] [data-report-row]').length`), 1);
+    assert.match(await page.evaluate(`document.querySelector('[data-report-table="bottlenecks"]').innerText`), /Machine breakdown/);
+    assert.equal(await page.evaluate(`document.querySelector('[data-kpi-link="Delayed"]').getAttribute('href')`), "/production-tracking/line-reports?report=delays");
+    await shot("tna-dashboard.png");
+    await pick("Line filter", "L1");
+    await page.waitFor(`(window.__req || []).some((r) => r.path.includes('/reports/dashboard') && r.path.includes('lineIds=1'))`, { timeout: 5000, label: "line filter sent" });
+  });
+
+  it("12. Production Tracking Reports: tabs load their report, filters go to the server, sortable tables, order reports linked", async () => {
+    await boot(`${B}/line-reports`, fixture());
+    await page.waitFor(`document.querySelectorAll('[data-report-table="lines"] [data-report-row]').length === 2`, { timeout: 20000, label: "line-wise rows" });
+    assert.doesNotMatch((await reqs("GET", "/reports/line-tracking"))[0].path, /from=/, "no date range unless asked");
+    assert.match(await page.evaluate(`document.querySelector('[data-report-table="order-totals"]').innerText`), /18,800/);
+    // Sort by Good, ascending: L2 (300) first.
+    await page.click(`document.querySelector('[data-report-table="lines"] [aria-label="Sort by Good"]')`);
+    assert.equal(await page.evaluate(`document.querySelector('[data-report-table="lines"] [data-report-row]').getAttribute('data-report-row')`), "2");
+    await set("Status filter", "delayed");
+    await page.waitFor(`(window.__req || []).some((r) => r.path.includes('/reports/line-tracking') && r.path.includes('status=delayed'))`, { timeout: 5000, label: "status sent" });
+    await page.click(`document.querySelector('[data-filter="use-range"]')`);
+    await page.waitFor(`(window.__req || []).some((r) => r.path.includes('/reports/line-tracking') && r.path.includes('from='))`, { timeout: 5000, label: "range sent" });
+    await shot("line-reports.png");
+    await page.click(`document.querySelector('[data-report-tab="efficiency"]')`);
+    await page.waitFor(`!!document.querySelector('[data-report-table="efficiency"] [data-report-row]')`, { timeout: 5000, label: "efficiency" });
+    assert.match((await reqs("GET", "/reports/efficiency")).pop().path, /from=\d{4}-\d{2}-\d{2}&to=/);
+    assert.match(await page.evaluate(`document.querySelector('[data-report-table="efficiency-processes"]').innerText`), /45%/);
+    await page.click(`document.querySelector('[data-report-tab="delays"]')`);
+    await page.waitFor(`!!document.querySelector('[data-report-table="delays"] [data-report-row]')`, { timeout: 5000, label: "delays" });
+    assert.match(await page.evaluate(`document.querySelector('[data-report-table="delays"]').innerText`), /Machine breakdown \(2\)/);
+    // A report the server refuses shows its message.
+    await page.click(`document.querySelector('[data-report-tab="people"]')`);
+    await page.waitFor(`!!document.querySelector('[data-report-error]')`, { timeout: 5000, label: "error shown" });
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-report-link]')].map((a) => a.getAttribute('href'))`), ["/production-tracking/lifecycle", "/production-tracking/orders", "/production-tracking/dispatch"]);
   });
 });

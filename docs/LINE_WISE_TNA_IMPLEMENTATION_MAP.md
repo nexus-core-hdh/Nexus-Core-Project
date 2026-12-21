@@ -1,6 +1,6 @@
 # Line-wise Production TNA: audit and implementation map
 
-Status: Phase 1 (audit) is complete. Nothing is built or migrated yet, and the decisions in §4 must be made first.
+Status: Phases A, B and C are complete (see §6). §1–§5 are the audit of 19 Dec 2026, kept as written.
 Audit date: 19 Dec 2026, against the development database and branch `feature/sample-production-tracking`.
 
 ## 1. What already exists and will be reused
@@ -137,4 +137,41 @@ Tests: `npm run test:line-tna` (backend, now both `line-tna-db.test.ts` and `lin
 - Line progress counts piece-based processes only; a process measured in another unit shows the order's stage status on the Gantt chart.
 - Daily plan generation splits the remaining quantity over empty working days; it does not model machine leave or downtime calendars (they do not exist).
 
-**Phase C: not started.**
+**Phase C: complete (2026-12-21).** No migration: every report reads the records of Phases A and B.
+
+| Brief report | Where | Code |
+|---|---|---|
+| A. Order Production Tracking | Production Tracking → Order Lifecycle Details (existing), with a new Production lines panel | `order-lifecycle.tsx`, `line-tna/order-lines.tsx` |
+| B. Multi-Order Production Tracking | Production Tracking → Multi-Order Progress (existing), with a new Production Lines column | `multi-order-report.tsx` |
+| C. Line-wise Production Tracking | Production TNA → Production Tracking Reports → Line-wise Tracking (with order and line totals) | `line-tna-reports.service.ts`, `line-tna/line-reports-screen.tsx` |
+| D. Process-wise Production Detail | same screen → Process Detail | same |
+| E. Planned vs Actual Production | same screen → Planned vs Actual | same |
+| F. Order-to-Dispatch Performance | Production Tracking → Dispatch Tracking (existing), with a new Production Lines column (planned line finish against the dispatch target) | `dispatch-report.tsx` |
+| G. Production Delay and Bottleneck | Production Tracking Reports → Delays & Bottlenecks | `line-tna-reports.service.ts` |
+| H. Line Efficiency | Production Tracking Reports → Line Efficiency | same |
+| I. Employee and Team Performance | Production Tracking Reports → Employee & Team | same |
+| TNA Dashboard and analytics | Production TNA → TNA Dashboard | `line-tna/tna-dashboard.tsx` |
+
+Every line report has an Excel export of the same rows.
+
+Sidebar: a new **Production TNA** section contains TNA Dashboard, Production TNA (template, process flow, dependencies, order assignment), Line-wise TNA, Line Daily Production, Line Handovers, Line-wise Gantt, Production Tracking Reports, Production Lines and Production Teams. The order reports stay under Production Tracking. The routes are unchanged.
+
+Not separate pages:
+- Process Flow Builder, Dependency Builder and Order TNA Planning are tabs and steps of the Production TNA screen.
+- TNA Analytics is the TNA Dashboard together with reports G, H and I.
+
+Definitions:
+- **Planned to date:** the sum of a line process's daily plans up to the date. When it has no daily plans, its planned quantity is spread evenly over the working days of its planned window.
+- **Efficiency:** good ÷ planned in the period. Only processes measured in pieces are counted; a process planned in kg or m is listed without efficiency.
+- **Quality:** good ÷ (good + rejected).
+- **Utilisation:** good per active day ÷ the process's daily capacity.
+- **Behind plan:** inside its window, but short of its planned to date.
+- **Delayed:** past its planned end and not completed.
+
+Permissions: everything needs `line-tna:read`. The order reports show their line column and panel only to users who have it; without it, they work as before.
+
+Tests: `npm run test:line-tna` (backend, now 41 tests including `line-tna-reports.test.ts`), `npm run test:line-tna-browser` (12 tests), `npm run test:production-tracking-browser` (14 tests).
+
+**Limits after Phase C:**
+- The report and dashboard queries read at most 3,000 line processes (5,000 entries for Process Detail). When a result is cut, the screen says so.
+- Planned vs Actual covers at most 92 days; the other reports at most 366 days.

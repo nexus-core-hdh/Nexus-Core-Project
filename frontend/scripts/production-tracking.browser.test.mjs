@@ -44,6 +44,11 @@ exports.productionTrackingApi = {
   exportFile: (q, format) => { call("export", [q, format]); return out(null); },
   savePlan: (...a) => { call("savePlan", a); return out({}); },
 };
+// Line-wise TNA figures (Phase C): refused (no line-tna:read) unless the test gives some.
+exports.lineTnaApi = {
+  orderLines: (ids) => { call("orderLines", [ids]); return db().lineFigures ? out(db().lineFigures) : denied(); },
+  report: (name, q) => { call("lineReport", [name, q]); return db().lineRows ? out({ rows: db().lineRows }) : denied(); },
+};
 const deep = (p) => new Proxy(function () {}, { get: (_t, k) => (k === "then" ? undefined : deep(p + "." + String(k))), apply: () => out([]) });
 exports.plmApi = deep("plmApi"); exports.legacyErpApi = deep("legacyErpApi");
 `;
@@ -216,6 +221,19 @@ describe("Production Tracking pages, real pages in real workspace tabs with the 
     assert.equal(await page.evaluate(`document.querySelector('[data-order-row="101"] [data-status="delayed"]:not([data-stage])').textContent.trim()`), "Delayed");
     const q = await lastOrdersQuery();
     assert.deepEqual([q.page, q.pageSize, q.sort, q.dir], [1, 25, "orderDate", "desc"]);
+  });
+
+  it("1c. Production Lines column: shown with the line figures when Line-wise TNA may be read; left out (report unchanged) when refused", async () => {
+    await boot(ORDERS);
+    await ordersReady();
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === "orderLines")`, { timeout: 5000, label: "line figures asked" });
+    assert.equal(await page.evaluate(`!!document.querySelector('[data-pt-orders-table] th[data-col="lines"]')`), false, "refused = no column");
+    await page.close(); page = null;
+    await boot(ORDERS, { lineFigures: { 101: { lines: 2, lineCodes: ["L1", "L2"], allocated: 1000, finished: 400, percent: 40, plannedFinish: "2026-12-20", lastEntry: "2026-12-08", delayed: 1, completed: false, handedOver: 0 } } });
+    await ordersReady();
+    await page.waitFor(`!!document.querySelector('[data-pt-orders-table] th[data-col="lines"]')`, { timeout: 5000, label: "lines column" });
+    assert.match(await page.evaluate(`document.querySelector('[data-order-row="101"] [data-order-lines]').textContent`), /2 lines · 40%.*1 late/);
+    assert.ok((await calls("orderLines")).at(-1)[0].includes(101), "the page's order ids");
   });
 
   it("1b. the grid fits the page's visible height, so its header stays on screen while the table scrolls (also when the app chrome leaves it little room)", async () => {
