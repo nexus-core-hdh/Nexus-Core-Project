@@ -20,6 +20,18 @@ export async function lineDailyReady(db: Db): Promise<boolean> {
   return ready;
 }
 
+let directReady = false;
+/** True once migration 20261222000000_line_entry_direct is applied: an entry can name a line without a TNA plan
+ *  (WorkOrderLineActual."lineId", "lineProcessId" NULL). A found state is remembered. */
+export async function lineDirectReady(db: Db): Promise<boolean> {
+  if (directReady) return true;
+  if (!(await lineDailyReady(db))) return false;
+  const [{ n }] = await db.$queryRaw<{ n: number }[]>(Prisma.sql`
+    SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'WorkOrderLineActual' AND column_name = 'lineId'`);
+  directReady = Number(n) === 1;
+  return directReady;
+}
+
 export interface LineProgress {
   good: number; rejected: number; rework: number; downtimeMinutes: number; entries: number;
   firstDate: string | null; lastDate: string | null;

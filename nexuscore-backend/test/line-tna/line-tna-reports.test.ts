@@ -291,7 +291,7 @@ describe('Line-wise reports and TNA dashboard (test database)', () => {
     const good = async (lp: number) => (await asA(() => rep.lineTracking(ORDER()))).rows.find((x: any) => x.id === lp)!.good;
     const rows = async () => (await asA(() => ome.getEntries(wo.id, sew, 'NAVY', 'in'))) as any;
     const r0 = await rows();
-    assert.deepEqual(r0.lineOptions.map((o: any) => o.lineProcessId).sort(), [sewL1, sewL2].sort(), 'the approved lines of this order / process');
+    assert.deepEqual(r0.lineOptions.filter((o: any) => o.planned).map((o: any) => o.lineProcessId).sort(), [sewL1, sewL2].sort(), 'the approved lines of this order / process');
     const byQty = (n: number) => r0.entries.find((e: any) => e.total === n);
     assert.equal(byQty(500).lineProcessId, sewL1, 'an entry posted in Line Daily Production shows its line here');
     assert.equal(((await asA(() => ome.getEntries(wo.id, sew, 'NAVY', 'out'))) as any).lineOptions, null, 'only Manufacturing IN has a line');
@@ -337,6 +337,86 @@ describe('Line-wise reports and TNA dashboard (test database)', () => {
     assert.equal(await good(sewL1), 400, 'nothing was written by the refused saves');
   });
 
+  test('Order Manufacturing Entry: a line WITHOUT a TNA plan, and the price per piece (expense) — same entry, no plan figures', async () => {
+    const rows = async (mode = 'in') => (await asA(() => ome.getEntries(wo.id, sew, 'NAVY', mode))) as any;
+    const save = (rowsIn: any[], deletedIds: number[] = [], mode = 'in') =>
+      asA(() => ome.saveEntries({ workOrderId: wo.id, processId: sew, color: 'NAVY', mode: mode as any, rows: rowsIn, deletedIds }, USER, A.companyId)) as Promise<any>;
+    const link = async (pid: number) => (await prisma.$queryRaw<any[]>`SELECT id, "lineProcessId", "lineId", "deletedAt" FROM "WorkOrderLineActual" WHERE "productionId" = ${pid}`);
+    const r0 = await rows();
+    // L3 has no allocation for this order: offered without a plan. L1 / L2 are planned for every size: offered only as planned lines.
+    const direct = r0.lineOptions.filter((o: any) => !o.planned);
+    assert.ok(direct.some((o: any) => o.lineId === lines.L3 && o.key === `line:${lines.L3}` && o.selectable && o.lineProcessId == null && /without plan/.test(o.label)));
+    assert.equal(direct.some((o: any) => o.lineId === lines.L1 || o.lineId === lines.L2), false);
+    const l3Before = (await asA(() => rep.lineTracking(ORDER()))).rows.length;
+
+    // 1. A new entry on L3 without a plan, priced 12.5 a piece: one production row, one link row naming the line.
+    let res = await save([{ date: '2026-11-10', sizes: { M: 40 }, lineId: lines.L3, unitPrice: 12.5 }]);
+    const e40 = res.entries.find((e: any) => e.total === 40 && e.lineId === lines.L3);
+    assert.ok(e40, 'the entry shows its line');
+    assert.deepEqual([e40.lineProcessId, e40.unitPrice, e40.amount], [null, 12.5, 500]);
+    const [l40] = await link(e40.id);
+    assert.deepEqual([l40.lineProcessId, Number(l40.lineId), l40.deletedAt], [null, lines.L3, null]);
+    const [p40] = await prisma.$queryRaw<any[]>`SELECT "UnitPrice"::float AS p FROM "MA_WorkOrderProduction" WHERE "RecId" = ${e40.id}`;
+    assert.equal(p40.p, 12.5, 'the price is the entry\'s own legacy UnitPrice');
+    assert.equal(res.defaultUnitPrice, 12.5, 'offered for the next row');
+    // No plan: no line process, no plan / efficiency row for it.
+    assert.equal((await asA(() => rep.lineTracking(ORDER()))).rows.length, l3Before);
+    // D: listed, marked without plan, with price and amount.
+    const d = await asA(() => rep.processDetail({ ...NOV(), lineIds: [lines.L3] }));
+    assert.equal(d.rows.length, 1);
+    assert.deepEqual([d.rows[0].planned, d.rows[0].good, d.rows[0].unitPrice, d.rows[0].amount, d.rows[0].processId], [false, 40, 12.5, 500, sew]);
+    // H: the line's production and expense; no plan, no efficiency.
+    const h = (await asA(() => rep.lineEfficiency(NOV()))).lines.find((x: any) => x.lineId === lines.L3)!;
+    assert.deepEqual([h.good, h.withoutPlan, h.planned, h.efficiency, h.amount, h.costPerPiece, h.activeDays], [40, 40, 0, null, 500, 12.5, 1]);
+    // 2. An entry with no line and a price; one with neither.
+    res = await save([{ date: '2026-11-11', sizes: { L: 10 }, unitPrice: 2 }, { date: '2026-11-11', sizes: { L: 3 } }]);
+    // Expense: every Manufacturing IN entry, by line / order / process.
+    const x = await asA(() => rep.expense(NOV()));
+    const mine = x.rows.find((r: any) => r.id === e40.id)!;
+    assert.deepEqual([mine.lineKind, mine.qty, mine.unitPrice, mine.amount], ['without-plan', 40, 12.5, 500]);
+    const loose = x.rows.find((r: any) => r.qty === 10 && r.unitPrice === 2)!;
+    assert.deepEqual([loose.lineKind, loose.lineId, loose.amount], ['none', null, 20]);
+    assert.equal(x.rows.find((r: any) => r.qty === 3)!.amount, null, 'no price, no expense');
+    const byL3 = x.byLine.find((r: any) => r.lineId === lines.L3)!;
+    assert.deepEqual([byL3.qty, byL3.amount, byL3.avgPrice, byL3.withoutPlanQty], [40, 500, 12.5, 40]);
+    assert.equal(x.byLine.find((r: any) => r.lineId == null)!.amount, 20);
+    assert.ok(x.totals.unpriced >= 1);
+    assert.equal(x.totals.amount, Math.round(x.rows.reduce((t: number, r: any) => t + (r.amount ?? 0), 0) * 100) / 100);
+    assert.equal(x.byOrder.find((r: any) => r.workOrderId === wo.id)!.amount, x.totals.amount);
+    assert.equal((await asA(() => rep.expense({ ...NOV(), lineIds: [lines.L3] }))).rows.length, 1);
+    // 3. Move it to a planned line and back: the same link row each time.
+    await save([{ ...e40, lineProcessId: sewL2, lineId: null }]);
+    let ls = await link(e40.id);
+    assert.deepEqual(ls.map((l) => [Number(l.lineProcessId), l.lineId]), [[sewL2, null]]);
+    await save([{ ...e40, lineProcessId: null, lineId: lines.L3 }]);
+    ls = await link(e40.id);
+    assert.deepEqual(ls.map((l) => [l.lineProcessId, Number(l.lineId), l.id]), [[null, lines.L3, l40.id]]);
+    // 4. A price change alone is saved and audited (with the amount); leaving the price out keeps it.
+    await save([{ ...e40, unitPrice: 15 }]);
+    const audit = await prisma.auditLog.findFirst({ where: { entityType: 'MA_WorkOrderProduction', entityId: String(e40.id) }, orderBy: { createdAt: 'desc' } });
+    assert.deepEqual([(audit?.oldValues as any)?.['Manufacturing Entry']?.Amount, (audit?.newValues as any)?.['Manufacturing Entry']?.Amount], [500, 600]);
+    await save([{ id: e40.id, date: '2026-11-10', sizes: { M: 40 } }]);
+    const now = (await rows()).entries.find((e: any) => e.id === e40.id);
+    assert.deepEqual([now.unitPrice, now.lineId, now.amount], [15, lines.L3, 600]);
+    // 5. Refusals: a planned line chosen without its plan, an unknown line, a negative price; a price on OUT is not taken.
+    await assert.rejects(save([{ ...now, lineId: lines.L1 }]), /choose the planned line/);
+    await assert.rejects(save([{ ...now, lineId: 99999999 }]), /not a production line of this company/);
+    await assert.rejects(save([{ ...now, unitPrice: -1 }]), /Unit Price/);
+    await assert.rejects(save([{ date: '2026-11-12', sizes: { M: 1 }, lineId: lines.L3 }], [], 'out'), /only be chosen on a Manufacturing IN/);
+    const out = await save([{ date: '2026-11-12', sizes: { M: 2 }, unitPrice: 9 }], [], 'out');
+    assert.equal(out.entries.find((e: any) => e.total === 2).unitPrice, null);
+    assert.equal(out.defaultUnitPrice, null);
+    // 6. A blank trailing row that carries only the offered price is not saved.
+    const before = (await rows()).entries.length;
+    await save([{ unitPrice: 15, sizes: {} }]);
+    assert.equal((await rows()).entries.length, before);
+    // 7. Deleting the entry removes its line link with a reason.
+    await save([], [e40.id]);
+    const [del] = await link(e40.id);
+    assert.equal(del.deletedAt != null, true);
+    assert.equal((await asA(() => rep.lineEfficiency(NOV()))).lines.some((x: any) => x.lineId === lines.L3), false);
+  });
+
   test('permissions metadata (line-tna:read everywhere) and company isolation', async () => {
     const proto = LineTnaReportsController.prototype as any;
     for (const m of ['dashboard', 'orderLines', 'export', 'get']) {
@@ -347,5 +427,7 @@ describe('Line-wise reports and TNA dashboard (test database)', () => {
     assert.equal((await asB(() => rep.processDetail(NOV()))).rows.length, 0);
     assert.equal((await asB(() => rep.people(NOV()))).employees.length, 0);
     assert.equal((await asB(() => rep.dashboard(ORDER()))).kpis.processes, 0);
+    assert.equal((await asB(() => rep.expense(NOV()))).rows.length, 0);
+    assert.equal((await asB(() => rep.lineEfficiency(NOV()))).lines.length, 0);
   });
 });

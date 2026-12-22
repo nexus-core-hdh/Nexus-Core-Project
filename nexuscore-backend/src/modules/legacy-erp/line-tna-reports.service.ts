@@ -8,7 +8,7 @@ import { LegacyCompanyContext } from './legacy-company-context.service';
 import { sanitizeRawRow } from './raw-row.util';
 import { localToday } from './production-tracking.service';
 import { WorkingCalendar } from './line-tna-schedule';
-import { emptyProgress, lineDailyReady, lineProgress, lineStatus, type LineProgress } from './line-tna-progress';
+import { emptyProgress, lineDailyReady, lineDirectReady, lineProgress, lineStatus, type LineProgress } from './line-tna-progress';
 
 // Line-wise Production TNA, Phase C — the line-wise reports and the TNA dashboard. READ ONLY: no table, no migration.
 // Every figure comes from the records the earlier phases write, so a saved daily actual shows here at once:
@@ -23,6 +23,12 @@ import { emptyProgress, lineDailyReady, lineProgress, lineStatus, type LineProgr
 // otherwise its planned quantity spread evenly over the working days of its planned window. Quantities are compared
 // only for processes measured in pieces (a process planned in kg / m has no line quantity to compare; it is listed
 // without efficiency). Every query is scoped to the caller's legacy company.
+//
+// Entries WITHOUT a plan (migration 20261222000000_line_entry_direct): an Order Manufacturing Entry booked to a line that
+// has no approved allocation for the order (WorkOrderLineActual."lineId", "lineProcessId" NULL). They count in the
+// production and expense figures (D, H, I teams and the Expense report) but never in plan, balance, efficiency or delay.
+// Expense = the entry's pieces × its price per piece (MA_WorkOrderProduction."UnitPrice", entered in Order Manufacturing
+// Entry, company currency); an entry without a price adds no expense and is counted as unpriced.
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const r4 = (n: number) => Math.round(n * 10000) / 10000;
@@ -30,6 +36,8 @@ const pct = (a: number, b: number) => (b > 0 ? Math.round((a / b) * 1000) / 10 :
 export const REPORT_MAX_ROWS = 3000;
 export const DETAIL_MAX_ROWS = 5000;
 export const REPORT_MAX_DAYS = 366;
+const r2 = (n: number) => Math.round(n * 100) / 100;
+const amountOf = (qty: number, price: number | null) => (price == null ? null : r2(qty * price));
 
 export interface LineReportFilters {
   from?: string; to?: string;
@@ -46,6 +54,12 @@ interface LpRow {
   plannedQty: number | null; unitId: number | null; unitCode: string | null; dailyCapacity: number | null;
   plannedStart: string; plannedEnd: string; critical: boolean; floatDays: number;
   departmentName: string | null; supervisorEmployeeId: string | null; supervisorName: string | null; teamId: number | null; teamName: string | null;
+}
+
+interface PeriodRow {
+  lp: LpRow; g: LineProgress; pieces: boolean; planned: number; days: number;
+  /** false = entries booked to the line without a TNA plan (lp is a stand-in: id < 0, no plan). */
+  withPlan: boolean; amount: number; unpriced: number;
 }
 
 @Injectable()
@@ -238,31 +252,33 @@ export class LineTnaReportsService {
     const ctx = await this.ctx();
     const today = localToday();
     const range = this.range(f, 30, today)!;
+    const j = await this.actualJoins();
     const where: Prisma.Sql[] = [
       Prisma.sql`wo."CompanyId" = ${ctx.legacyCompanyId}`, Prisma.sql`COALESCE(wo."IsDeleted", 0) = 0`, Prisma.sql`x."deletedAt" IS NULL`, Prisma.sql`p."IsDeleted" = 0`,
       Prisma.sql`x."actualDate" BETWEEN ${range.from}::date AND ${range.to}::date`,
     ];
-    if (f.workOrderIds?.length) where.push(Prisma.sql`a."workOrderId" IN (${Prisma.join(f.workOrderIds)})`);
-    if (f.lineIds?.length) where.push(Prisma.sql`a."lineId" IN (${Prisma.join(f.lineIds)})`);
-    if (f.processIds?.length) where.push(Prisma.sql`lp."processId" IN (${Prisma.join(f.processIds)})`);
-    if (f.teamIds?.length) where.push(Prisma.sql`lp."teamId" IN (${Prisma.join(f.teamIds)})`);
+    if (f.workOrderIds?.length) where.push(Prisma.sql`it."WorkOrderId" IN (${Prisma.join(f.workOrderIds)})`);
+    if (f.lineIds?.length) where.push(Prisma.sql`l."RecId" IN (${Prisma.join(f.lineIds)})`);
+    if (f.processIds?.length) where.push(Prisma.sql`p."ProcessId" IN (${Prisma.join(f.processIds)})`);
+    if (f.teamIds?.length) where.push(Prisma.sql`(CASE WHEN x."lineProcessId" IS NULL THEN l."TeamId" ELSE lp."teamId" END) IN (${Prisma.join(f.teamIds)})`);
     if (f.employeeId) where.push(Prisma.sql`x."employeeId" = ${f.employeeId}`);
     const rows = sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT x.id, x."lineProcessId", to_char(x."actualDate", 'YYYY-MM-DD') AS "actualDate", p."DocumentNo" AS "documentNo",
-        a."workOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo", a."lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName",
-        lp."itemNo", lp."processId", pr."ProcessName" AS "processName", lp."unitId", u."UnitCode" AS "unitCode",
+      SELECT x.id, x."lineProcessId", x."lineProcessId" IS NOT NULL AS planned, to_char(x."actualDate", 'YYYY-MM-DD') AS "actualDate", p."DocumentNo" AS "documentNo",
+        it."WorkOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo", l."RecId"::int AS "lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName",
+        lp."itemNo", p."ProcessId"::int AS "processId", pr."ProcessName" AS "processName", lp."unitId", u."UnitCode" AS "unitCode",
         COALESCE(pv.qty, 0)::float AS good, pv.color, pv.sizes, x."rejectedQty"::float AS rejected, x."reworkQty"::float AS rework,
         x."downtimeMinutes", x."delayReason", x.remarks, s.name AS "shiftName", x."employeeId", e.name AS "employeeName", r."ResourceCode" AS "resourceCode",
-        t.name AS "teamName", q."QualityName" AS "qualityName"
+        t.name AS "teamName", q."QualityName" AS "qualityName", p."UnitPrice"::float AS "unitPrice"
       FROM "WorkOrderLineActual" x
       JOIN "MA_WorkOrderProduction" p ON p."RecId" = x."productionId"
-      JOIN "WorkOrderLineProcess" lp ON lp.id = x."lineProcessId"
-      JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
-      JOIN "MA_WorkOrder" wo ON wo."RecId" = a."workOrderId"
-      JOIN "MA_Line" l ON l."RecId" = a."lineId"
-      LEFT JOIN "MA_Process" pr ON pr."RecId" = lp."processId"
+      JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+      JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId"
+      LEFT JOIN "WorkOrderLineProcess" lp ON lp.id = x."lineProcessId"
+      LEFT JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
+      JOIN "MA_Line" l ON l."RecId" = ${j.lineExpr}
+      LEFT JOIN "MA_Process" pr ON pr."RecId" = p."ProcessId"
       LEFT JOIN "MD_UnitSetItem" u ON u."RecId" = lp."unitId"
-      LEFT JOIN "ProductionTeam" t ON t.id = lp."teamId"
+      LEFT JOIN "ProductionTeam" t ON t.id = (CASE WHEN x."lineProcessId" IS NULL THEN l."TeamId" ELSE lp."teamId" END)
       LEFT JOIN "Shift" s ON s.id = x."shiftId" LEFT JOIN "EmployeeCard" e ON e.id = x."employeeId"
       LEFT JOIN "MA_Resource" r ON r."RecId" = x."resourceId" LEFT JOIN "MA_QualityType" q ON q."RecId" = p."ProductionSubType"
       LEFT JOIN LATERAL (
@@ -271,10 +287,11 @@ export class LineTnaReportsService {
         FROM "MA_WorkOrderProductionVariant" v JOIN "MA_WorkOrderItemVariant" iv ON iv."RecId" = v."WorkOrderItemVariantId"
         WHERE v."WorkOrderProductionId" = p."RecId" AND COALESCE(v."IsDeleted", 0) = 0) pv ON true
       WHERE ${Prisma.join(where, ' AND ')}
-      ORDER BY x."actualDate" DESC, wo."WorkOrderNo", l."LineCode", lp."itemNo", x.id
+      ORDER BY x."actualDate" DESC, wo."WorkOrderNo", l."LineCode", lp."itemNo" NULLS LAST, x.id
       LIMIT ${DETAIL_MAX_ROWS + 1}`)) as any[];
     const list = rows.slice(0, DETAIL_MAX_ROWS).map(({ unitId, ...r }) => ({
-      ...r, pieces: unitId == null, sizes: Object.fromEntries(Object.entries(r.sizes ?? {}).map(([k, v]) => [k, Number(v) || 0])),
+      ...r, planned: !!r.planned, pieces: unitId == null, sizes: Object.fromEntries(Object.entries(r.sizes ?? {}).map(([k, v]) => [k, Number(v) || 0])),
+      unitPrice: r.unitPrice == null ? null : Number(r.unitPrice), amount: amountOf(Number(r.good) || 0, r.unitPrice == null ? null : Number(r.unitPrice)),
     }));
     const processes = groupBy(list, (r) => String(r.processId)).map((rs) => ({
       processId: Number(rs[0].processId), processName: rs[0].processName, unitCode: rs[0].unitCode ?? null,
@@ -282,8 +299,19 @@ export class LineTnaReportsService {
       good: sum(rs, (r) => r.good), rejected: sum(rs, (r) => r.rejected), rework: sum(rs, (r) => r.rework),
       downtimeMinutes: sum(rs, (r) => r.downtimeMinutes), quality: pct(sum(rs, (r) => r.good), sum(rs, (r) => r.good + r.rejected)),
       first: min(rs.map((r) => r.actualDate)), last: max(rs.map((r) => r.actualDate)),
+      withoutPlan: sum(rs.filter((r) => !r.planned), (r) => r.good), amount: r2(sum(rs, (r) => r.amount ?? 0)),
     })).sort((a, b) => String(a.processName).localeCompare(String(b.processName)));
-    return { today, range, truncated: rows.length > DETAIL_MAX_ROWS, rows: list, processes };
+    return { today, range, truncated: rows.length > DETAIL_MAX_ROWS, rows: list, processes, totals: { good: sum(list, (r) => r.good), amount: r2(sum(list, (r) => r.amount ?? 0)), unpriced: list.filter((r) => r.unitPrice == null).length } };
+  }
+
+  /** The line of an actual: its planned line process's line, or (an entry without a plan) the line it names. Before
+   *  migration 20261222000000_line_entry_direct only planned actuals exist. */
+  private async actualJoins() {
+    const direct = await lineDirectReady(this.prisma);
+    return {
+      direct,
+      lineExpr: direct ? Prisma.sql`COALESCE(x."lineId", a."lineId")` : Prisma.sql`a."lineId"`,
+    };
   }
 
   // ─────────────────────────────── E. Planned vs Actual (line-wise, by day) ───────────────────────────────
@@ -402,16 +430,84 @@ export class LineTnaReportsService {
     const cal = await this.cal(ctx);
     const { rows: lps, truncated } = await this.lineProcesses(ctx, f, null, { activeIn: range });
     const ids = lps.map((lp) => lp.id);
-    const [inRange, plans, activeDays] = await Promise.all([
+    const [inRange, plans, activeDays, money, direct] = await Promise.all([
       lineProgress(this.prisma, ids, { from: range.from, upTo: range.to }), this.dailyPlans(ids, range.to), this.activeDays(ids, range),
+      this.amountByLineProcess(ids, range), this.directPeriodRows(ctx, f, range),
     ]);
-    const rows = lps.map((lp) => {
+    const rows: PeriodRow[] = lps.map((lp) => {
       const g = inRange.get(lp.id) ?? emptyProgress();
       const pieces = lp.unitId == null && lp.plannedQty != null;
       const planned = pieces ? this.plannedBetween(lp, plans.get(lp.id), range.from, range.to, cal) : 0;
-      return { lp, g, pieces, planned, days: activeDays.get(lp.id) ?? 0 };
+      const m = money.get(lp.id);
+      return { lp, g, pieces, planned, days: activeDays.get(lp.id) ?? 0, withPlan: true, amount: m?.amount ?? 0, unpriced: m?.unpriced ?? 0 };
     }).filter((r) => r.planned > 0 || r.g.entries > 0);
-    return { rows, truncated };
+    // Entries without a plan: production (and expense) of the line, never plan or efficiency (pieces false, planned 0).
+    return { rows: [...rows, ...direct], truncated };
+  }
+
+  /** Expense of each line process's actuals in the range (pieces × price per piece) and its entries without a price. */
+  private async amountByLineProcess(ids: number[], range: { from: string; to: string }) {
+    const out = new Map<number, { amount: number; unpriced: number }>();
+    if (!ids.length) return out;
+    const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT x."lineProcessId" AS id, COALESCE(sum(pv.qty * p."UnitPrice"), 0)::float AS amount, count(*) FILTER (WHERE p."UnitPrice" IS NULL)::int AS unpriced
+      FROM "WorkOrderLineActual" x
+      JOIN "MA_WorkOrderProduction" p ON p."RecId" = x."productionId" AND p."IsDeleted" = 0
+      LEFT JOIN LATERAL (SELECT COALESCE(sum(v."Quantity"), 0) AS qty FROM "MA_WorkOrderProductionVariant" v WHERE v."WorkOrderProductionId" = p."RecId" AND COALESCE(v."IsDeleted", 0) = 0) pv ON true
+      WHERE x."lineProcessId" IN (${Prisma.join(ids)}) AND x."deletedAt" IS NULL AND x."actualDate" BETWEEN ${range.from}::date AND ${range.to}::date
+      GROUP BY 1`);
+    for (const r of rows) out.set(Number(r.id), { amount: r2(Number(r.amount) || 0), unpriced: Number(r.unpriced) || 0 });
+    return out;
+  }
+
+  /** Entries without a plan in the range, one period row per line × process × order (the line's own team and supervisor). */
+  private async directPeriodRows(ctx: LegacyCompanyContext, f: LineReportFilters, range: { from: string; to: string }): Promise<PeriodRow[]> {
+    if (!(await lineDirectReady(this.prisma))) return [];
+    const where: Prisma.Sql[] = [
+      Prisma.sql`x."lineProcessId" IS NULL`, Prisma.sql`x."deletedAt" IS NULL`, Prisma.sql`p."IsDeleted" = 0`,
+      Prisma.sql`wo."CompanyId" = ${ctx.legacyCompanyId}`, Prisma.sql`COALESCE(wo."IsDeleted", 0) = 0`,
+      Prisma.sql`x."actualDate" BETWEEN ${range.from}::date AND ${range.to}::date`,
+    ];
+    if (f.workOrderIds?.length) where.push(Prisma.sql`it."WorkOrderId" IN (${Prisma.join(f.workOrderIds)})`);
+    if (f.lineIds?.length) where.push(Prisma.sql`x."lineId" IN (${Prisma.join(f.lineIds)})`);
+    if (f.processIds?.length) where.push(Prisma.sql`p."ProcessId" IN (${Prisma.join(f.processIds)})`);
+    if (f.teamIds?.length) where.push(Prisma.sql`l."TeamId" IN (${Prisma.join(f.teamIds)})`);
+    const rows = sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT x."lineId"::int AS "lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName", l."DailyCapacity"::float AS "dailyCapacity",
+        l."TeamId" AS "teamId", t.name AS "teamName", l."SupervisorEmployeeCardId" AS "supervisorEmployeeId", ec.name AS "supervisorName",
+        p."ProcessId"::int AS "processId", pr."ProcessCode" AS "processCode", pr."ProcessName" AS "processName",
+        it."WorkOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo",
+        count(*)::int AS n, count(DISTINCT x."actualDate")::int AS days, COALESCE(sum(pv.qty), 0)::float AS good,
+        COALESCE(sum(pv.qty * p."UnitPrice"), 0)::float AS amount, count(*) FILTER (WHERE p."UnitPrice" IS NULL)::int AS unpriced,
+        sum(x."rejectedQty")::float AS rejected, sum(x."reworkQty")::float AS rework, sum(x."downtimeMinutes")::int AS downtime,
+        to_char(min(x."actualDate"), 'YYYY-MM-DD') AS first, to_char(max(x."actualDate"), 'YYYY-MM-DD') AS last
+      FROM "WorkOrderLineActual" x
+      JOIN "MA_WorkOrderProduction" p ON p."RecId" = x."productionId"
+      JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+      JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId"
+      JOIN "MA_Line" l ON l."RecId" = x."lineId"
+      LEFT JOIN "ProductionTeam" t ON t.id = l."TeamId"
+      LEFT JOIN "EmployeeCard" ec ON ec.id = l."SupervisorEmployeeCardId"
+      LEFT JOIN "MA_Process" pr ON pr."RecId" = p."ProcessId"
+      LEFT JOIN LATERAL (SELECT COALESCE(sum(v."Quantity"), 0) AS qty FROM "MA_WorkOrderProductionVariant" v WHERE v."WorkOrderProductionId" = p."RecId" AND COALESCE(v."IsDeleted", 0) = 0) pv ON true
+      WHERE ${Prisma.join(where, ' AND ')}
+      GROUP BY x."lineId", l."LineCode", l."LineName", l."DailyCapacity", l."TeamId", t.name, l."SupervisorEmployeeCardId", ec.name,
+        p."ProcessId", pr."ProcessCode", pr."ProcessName", it."WorkOrderId", wo."WorkOrderNo"
+      LIMIT ${REPORT_MAX_ROWS}`)) as any[];
+    return rows.map((r, i) => ({
+      lp: {
+        id: -(i + 1), allocationId: 0, itemNo: 0, processId: Number(r.processId), processCode: r.processCode ?? null, processName: r.processName ?? null,
+        workOrderId: Number(r.workOrderId), workOrderNo: r.workOrderNo ?? null, customer: null, styleCode: null, deliveryDate: null,
+        lineId: Number(r.lineId), lineCode: r.lineCode, lineName: r.lineName, lineQty: 0, color: null, size: null, lotNo: null,
+        plannedQty: null, unitId: null, unitCode: null, dailyCapacity: r.dailyCapacity == null ? null : Number(r.dailyCapacity),
+        plannedStart: '', plannedEnd: '', critical: false, floatDays: 0,
+        departmentName: null, supervisorEmployeeId: r.supervisorEmployeeId ?? null, supervisorName: r.supervisorName ?? null,
+        teamId: r.teamId == null ? null : Number(r.teamId), teamName: r.teamName ?? null,
+      },
+      g: { ...emptyProgress(), good: r4(Number(r.good) || 0), rejected: r4(Number(r.rejected) || 0), rework: r4(Number(r.rework) || 0),
+        downtimeMinutes: Number(r.downtime) || 0, entries: Number(r.n) || 0, firstDate: r.first ?? null, lastDate: r.last ?? null },
+      pieces: false, planned: 0, days: Number(r.days) || 0, withPlan: false, amount: r2(Number(r.amount) || 0), unpriced: Number(r.unpriced) || 0,
+    }));
   }
 
   private async activeDays(ids: number[], range: { from: string; to: string }) {
@@ -447,6 +543,7 @@ export class LineTnaReportsService {
         const cap = ps.map((r) => r.lp.dailyCapacity).find((c) => c != null) ?? null;
         const perDay = days ? r4(gd / days) : null;
         return {
+          withoutPlan: sum(ps.filter((r) => !r.withPlan), (r) => r.g.good), amount: r2(sum(ps, (r) => r.amount)), unpriced: sum(ps, (r) => r.unpriced),
           processId: ps[0].lp.processId, processName: ps[0].lp.processName, unitCode: ps[0].lp.unitCode, planned: pp.length ? pl : null, good: gd,
           rejected: sum(ps, (r) => r.g.rejected), rework: sum(ps, (r) => r.g.rework), efficiency: pp.length ? pct(sum(pp, (r) => r.g.good), pl) : null,
           activeDays: days, perDay, dailyCapacity: cap, utilization: perDay != null && cap ? pct(perDay, cap) : null,
@@ -457,6 +554,8 @@ export class LineTnaReportsService {
         orders: new Set(rs.map((r) => r.lp.workOrderId)).size, planned, good, rejected, rework: sum(rs, (r) => r.g.rework),
         efficiency: pct(goodPieces, planned), quality: pct(good, good + rejected), reworkRate: pct(sum(rs, (r) => r.g.rework), good + rejected),
         downtimeMinutes: sum(rs, (r) => r.g.downtimeMinutes), entries: sum(rs, (r) => r.g.entries), activeDays: lineDays.get(lp.lineId) ?? 0,
+        withoutPlan: sum(rs.filter((r) => !r.withPlan), (r) => r.g.good), amount: r2(sum(rs, (r) => r.amount)), unpriced: sum(rs, (r) => r.unpriced),
+        costPerPiece: good ? r4(sum(rs, (r) => r.amount) / good) : null,
         processes,
       };
     }).sort((a, b) => a.lineCode.localeCompare(b.lineCode));
@@ -464,7 +563,8 @@ export class LineTnaReportsService {
     const goodPieces = sum(rows.filter((r) => r.pieces), (r) => r.g.good);
     return {
       today, range, truncated, lines,
-      totals: { planned, good: sum(lines, (l) => l.good), rejected: sum(lines, (l) => l.rejected), rework: sum(lines, (l) => l.rework), efficiency: pct(goodPieces, planned), quality: pct(sum(lines, (l) => l.good), sum(lines, (l) => l.good + l.rejected)), downtimeMinutes: sum(lines, (l) => l.downtimeMinutes) },
+      totals: { planned, good: sum(lines, (l) => l.good), rejected: sum(lines, (l) => l.rejected), rework: sum(lines, (l) => l.rework), efficiency: pct(goodPieces, planned), quality: pct(sum(lines, (l) => l.good), sum(lines, (l) => l.good + l.rejected)), downtimeMinutes: sum(lines, (l) => l.downtimeMinutes),
+        withoutPlan: sum(lines, (l) => l.withoutPlan), amount: r2(sum(lines, (l) => l.amount)), unpriced: sum(lines, (l) => l.unpriced) },
     };
   }
 
@@ -480,12 +580,14 @@ export class LineTnaReportsService {
   private async lineActiveDays(lineIds: number[], range: { from: string; to: string }, ctx: LegacyCompanyContext) {
     const out = new Map<number, number>();
     if (!lineIds.length) return out;
+    const j = await this.actualJoins();
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
-      SELECT a."lineId" AS id, count(DISTINCT x."actualDate")::int AS n FROM "WorkOrderLineActual" x
+      SELECT ${j.lineExpr} AS id, count(DISTINCT x."actualDate")::int AS n FROM "WorkOrderLineActual" x
       JOIN "MA_WorkOrderProduction" p ON p."RecId" = x."productionId" AND p."IsDeleted" = 0
-      JOIN "WorkOrderLineProcess" lp ON lp.id = x."lineProcessId" JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
-      JOIN "MA_WorkOrder" wo ON wo."RecId" = a."workOrderId" AND wo."CompanyId" = ${ctx.legacyCompanyId}
-      WHERE a."lineId" IN (${Prisma.join(lineIds)}) AND x."deletedAt" IS NULL AND x."actualDate" BETWEEN ${range.from}::date AND ${range.to}::date GROUP BY 1`);
+      JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+      JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId" AND wo."CompanyId" = ${ctx.legacyCompanyId}
+      LEFT JOIN "WorkOrderLineProcess" lp ON lp.id = x."lineProcessId" LEFT JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
+      WHERE ${j.lineExpr} IN (${Prisma.join(lineIds)}) AND x."deletedAt" IS NULL AND x."actualDate" BETWEEN ${range.from}::date AND ${range.to}::date GROUP BY 1`);
     for (const r of rows) out.set(Number(r.id), Number(r.n));
     return out;
   }
@@ -507,6 +609,7 @@ export class LineTnaReportsService {
           id: key(rs[0])!, name: label(rs[0]) ?? '—', lines: new Set(rs.map((r) => r.lp.lineId)).size, orders: new Set(rs.map((r) => r.lp.workOrderId)).size,
           processes: rs.length, planned, good, rejected, rework: sum(rs, (r) => r.g.rework), entries: sum(rs, (r) => r.g.entries),
           efficiency: pct(sum(pieces, (r) => r.g.good), planned), quality: pct(good, good + rejected), downtimeMinutes: sum(rs, (r) => r.g.downtimeMinutes),
+          withoutPlan: sum(rs.filter((r) => !r.withPlan), (r) => r.g.good), amount: r2(sum(rs, (r) => r.amount)),
         };
       }).sort((a, b) => b.good - a.good);
     const teams = team((r) => (r.lp.teamId == null ? null : String(r.lp.teamId)), (r) => r.lp.teamName);
@@ -514,7 +617,7 @@ export class LineTnaReportsService {
     const employees = await this.employeeRows(ctx, f, range);
     return {
       today, range, truncated, teams, supervisors, employees,
-      unassigned: { teamless: rows.filter((r) => r.lp.teamId == null).length, noEmployeeEntries: employees.find((e) => e.id == null)?.entries ?? 0 },
+      unassigned: { teamless: rows.filter((r) => r.lp.teamId == null && r.withPlan).length, noEmployeeEntries: employees.find((e) => e.id == null)?.entries ?? 0 },
     };
   }
 
@@ -553,6 +656,78 @@ export class LineTnaReportsService {
         perDay: Number(r.days) ? r4(good / Number(r.days)) : null, quality: pct(good, good + rejected),
       };
     });
+  }
+
+  // ─────────────────────────────── Production Expense ───────────────────────────────
+
+  /** Every Manufacturing IN entry of Order Manufacturing Entry in the date range (production date), with its line (planned,
+   *  without a plan, or none), pieces, price per piece and amount; totals per line, order and process. An entry without a
+   *  price is listed and counted as unpriced — it adds no expense. */
+  async expense(f: LineReportFilters) {
+    const ctx = await this.ctx();
+    const today = localToday();
+    const range = this.range(f, 30, today)!;
+    const j = await this.actualJoins();
+    const where: Prisma.Sql[] = [
+      Prisma.sql`wo."CompanyId" = ${ctx.legacyCompanyId}`, Prisma.sql`COALESCE(wo."IsDeleted", 0) = 0`, Prisma.sql`p."IsDeleted" = 0`,
+      Prisma.sql`p."InOut" = 1`, Prisma.sql`COALESCE(p."IsRepair", 0) = 0`,
+      Prisma.sql`p."ProductionDate" >= ${range.from}::date AND p."ProductionDate" < (${range.to}::date + 1)`,
+    ];
+    if (f.workOrderIds?.length) where.push(Prisma.sql`it."WorkOrderId" IN (${Prisma.join(f.workOrderIds)})`);
+    if (f.lineIds?.length) where.push(Prisma.sql`l."RecId" IN (${Prisma.join(f.lineIds)})`);
+    if (f.processIds?.length) where.push(Prisma.sql`p."ProcessId" IN (${Prisma.join(f.processIds)})`);
+    if (f.teamIds?.length) where.push(Prisma.sql`(CASE WHEN x."lineProcessId" IS NULL THEN l."TeamId" ELSE lp."teamId" END) IN (${Prisma.join(f.teamIds)})`);
+    const rows = sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT p."RecId"::int AS id, to_char(p."ProductionDate", 'YYYY-MM-DD') AS date, p."DocumentNo" AS "documentNo",
+        it."WorkOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo", acc."CurrentAccountName" AS customer,
+        p."ProcessId"::int AS "processId", pr."ProcessName" AS "processName", pv.color, f."CurrentAccountName" AS "factoryName",
+        l."RecId"::int AS "lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName", x."lineProcessId" IS NOT NULL AS planned,
+        COALESCE(pv.qty, 0)::float AS qty, p."UnitPrice"::float AS "unitPrice"
+      FROM "MA_WorkOrderProduction" p
+      JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
+      JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId"
+      LEFT JOIN "FI_Account" acc ON acc."RecId" = wo."CurrentAccountId"
+      LEFT JOIN "FI_Account" f ON f."RecId" = p."CurrentAccountId"
+      LEFT JOIN "MA_Process" pr ON pr."RecId" = p."ProcessId"
+      LEFT JOIN "WorkOrderLineActual" x ON x."productionId" = p."RecId" AND x."deletedAt" IS NULL
+      LEFT JOIN "WorkOrderLineProcess" lp ON lp.id = x."lineProcessId"
+      LEFT JOIN "WorkOrderLineAllocation" a ON a.id = lp."allocationId"
+      LEFT JOIN "MA_Line" l ON l."RecId" = ${j.lineExpr}
+      LEFT JOIN LATERAL (
+        SELECT sum(v."Quantity") AS qty, min(trim(split_part(iv."Explanation", '‖', 1))) AS color
+        FROM "MA_WorkOrderProductionVariant" v JOIN "MA_WorkOrderItemVariant" iv ON iv."RecId" = v."WorkOrderItemVariantId"
+        WHERE v."WorkOrderProductionId" = p."RecId" AND COALESCE(v."IsDeleted", 0) = 0) pv ON true
+      WHERE ${Prisma.join(where, ' AND ')}
+      ORDER BY p."ProductionDate" DESC NULLS LAST, wo."WorkOrderNo", p."RecId" DESC
+      LIMIT ${DETAIL_MAX_ROWS + 1}`)) as any[];
+    const list = rows.slice(0, DETAIL_MAX_ROWS).map((r) => {
+      const qty = r4(Number(r.qty) || 0);
+      const unitPrice = r.unitPrice == null ? null : Number(r.unitPrice);
+      return {
+        id: Number(r.id), date: r.date ?? null, documentNo: r.documentNo ?? null, workOrderId: Number(r.workOrderId), workOrderNo: r.workOrderNo ?? null,
+        customer: r.customer ?? null, processId: r.processId == null ? null : Number(r.processId), processName: r.processName ?? null, color: r.color ?? null,
+        factoryName: r.factoryName ?? null, lineId: r.lineId == null ? null : Number(r.lineId), lineCode: r.lineCode ?? null, lineName: r.lineName ?? null,
+        lineKind: r.lineId == null ? 'none' : r.planned ? 'planned' : 'without-plan', qty, unitPrice, amount: amountOf(qty, unitPrice),
+      };
+    });
+    type E = (typeof list)[number];
+    const total = (rs: E[]) => {
+      const priced = rs.filter((r) => r.unitPrice != null);
+      const pricedQty = sum(priced, (r) => r.qty);
+      const amount = r2(sum(priced, (r) => r.amount ?? 0));
+      return { entries: rs.length, qty: sum(rs, (r) => r.qty), pricedQty, amount, unpriced: rs.length - priced.length, avgPrice: pricedQty ? r4(amount / pricedQty) : null };
+    };
+    const byLine = groupBy(list, (r) => String(r.lineId ?? 'none')).map((rs) => ({
+      lineId: rs[0].lineId, lineCode: rs[0].lineCode, lineName: rs[0].lineName, orders: new Set(rs.map((r) => r.workOrderId)).size, ...total(rs),
+      withoutPlanQty: sum(rs.filter((r) => r.lineKind === 'without-plan'), (r) => r.qty),
+    })).sort((a, b) => (a.lineCode == null ? 1 : b.lineCode == null ? -1 : a.lineCode.localeCompare(b.lineCode)));
+    const byOrder = groupBy(list, (r) => String(r.workOrderId)).map((rs) => ({
+      workOrderId: rs[0].workOrderId, workOrderNo: rs[0].workOrderNo, customer: rs[0].customer, lines: new Set(rs.filter((r) => r.lineId != null).map((r) => r.lineId)).size, ...total(rs),
+    })).sort((a, b) => String(a.workOrderNo).localeCompare(String(b.workOrderNo)));
+    const byProcess = groupBy(list, (r) => String(r.processId)).map((rs) => ({
+      processId: rs[0].processId, processName: rs[0].processName, lines: new Set(rs.filter((r) => r.lineId != null).map((r) => r.lineId)).size, ...total(rs),
+    })).sort((a, b) => String(a.processName).localeCompare(String(b.processName)));
+    return { today, range, truncated: rows.length > DETAIL_MAX_ROWS, rows: list, byLine, byOrder, byProcess, totals: { ...total(list), orders: byOrder.length, lines: byLine.filter((l) => l.lineId != null).length } };
   }
 
   // ─────────────────────────────── A / B / F: line figures for the existing order reports ───────────────────────────────

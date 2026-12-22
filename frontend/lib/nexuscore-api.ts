@@ -2039,5 +2039,5 @@ export const lineTnaApi = {
   dashboard: (q: LineReportQuery = {}) => api.get<any>(`${LINE_TNA}/reports/dashboard${trackingQuery(q)}`),
   orderLines: (workOrderIds: number[]) => api.get<Record<string, any>>(`${LINE_TNA}/reports/order-lines${trackingQuery({ workOrderIds: workOrderIds.join(",") })}`),
 };
-export type LineReportKey = 'line-tracking' | 'process-detail' | 'plan-vs-actual' | 'delays' | 'efficiency' | 'people';
+export type LineReportKey = 'line-tracking' | 'process-detail' | 'plan-vs-actual' | 'delays' | 'efficiency' | 'people' | 'expense';
 export type LineReportQuery = { from?: string; to?: string; status?: string; employeeId?: string; workOrderIds?: string; lineIds?: string; processIds?: string; teamIds?: string };

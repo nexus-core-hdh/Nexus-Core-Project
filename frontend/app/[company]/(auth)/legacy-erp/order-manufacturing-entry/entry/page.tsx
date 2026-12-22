@@ -7,8 +7,11 @@
 // (insert new / update by id / soft-delete removed) and re-applies the persisted result. The bottom
 // summary is the backend read model, so it only changes after a successful Save.
 // Line-wise TNA: on Manufacturing IN the server sends lineOptions (the order's approved lines for this process and
-// colour); the Line column books the SAME entry to a line (no second entry in Line Daily Production). Optional; a
-// single approved line is preselected on new rows.
+// colour) first, then the other In Use lines of the Production Lines master marked "(without plan)" — an entry booked
+// to one of those counts as that line's production and expense but has no plan / efficiency. The Line column books the
+// SAME entry to a line (no second entry in Line Daily Production). Optional; a single approved line is preselected.
+// Manufacturing IN also has the price per piece (MA_WorkOrderProduction.UnitPrice) and its Amount (pieces × price);
+// a new row is offered the last price used for this order and process.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspaceRecordLabel } from "@/hooks/use-workspace-tab-title";
@@ -36,8 +39,13 @@ interface ServerEntry {
   explanation: string | null; additionalInformation: string | null; partyNo: string | null; documentNo: string | null;
   qualityTypeId: number | null; weight: number | null; sizes: Record<string, number>;
   lineProcessId?: number | null;
+  lineId?: number | null;
+  unitPrice?: number | null;
 }
-interface LineOption { lineProcessId: number; lineCode: string; lineName: string; size: string | null; lotNo: string | null; selectable: boolean; label: string }
+interface LineOption { key: string; planned: boolean; lineProcessId: number | null; lineId: number; lineCode: string; lineName: string; size: string | null; lotNo: string | null; selectable: boolean; label: string }
+/** "lp:<id>" (a planned line process), "line:<id>" (a line without a plan) or "" (no line). */
+const lineKeyOf = (e: { lineProcessId?: number | null; lineId?: number | null }) =>
+  e.lineProcessId != null ? `lp:${e.lineProcessId}` : e.lineId != null ? `line:${e.lineId}` : "";
 interface EntryData {
   workOrder: { id: number; workOrderNo: string };
   style: { styleNumber: string; title: string } | null;
@@ -51,6 +59,7 @@ interface EntryData {
   qualityTypes: QualityType[];
   entries: ServerEntry[];
   lineOptions?: LineOption[] | null;
+  defaultUnitPrice?: number | null;
   summary: { color: ReadRow; grandTotal: GrandTotal };
 }
 interface Draft {
@@ -58,7 +67,8 @@ interface Draft {
   factoryId: number | null; factoryCode: string; factoryName: string; date: string;
   explanation: string; additionalInformation: string; partyNo: string; documentNo: string;
   qualityTypeId: number | null; weight: string; sizes: Record<string, string>;
-  lineProcessId: number | null;
+  lineKey: string;
+  unitPrice: string;
 }
 
 let seq = 0;
@@ -90,7 +100,8 @@ export default function ManufacturingEntryPage() {
     key: `n${++seq}`, id: null, factoryId: null, factoryCode: "", factoryName: "", date: today(),
     explanation: "", additionalInformation: "", partyNo: "", documentNo: "",
     qualityTypeId: d.qualityTypes[0]?.id ?? null, weight: "", sizes: {},
-    lineProcessId: (() => { const sel = (d.lineOptions ?? []).filter((o) => o.selectable); return sel.length === 1 ? sel[0].lineProcessId : null; })(),
+    lineKey: (() => { const sel = (d.lineOptions ?? []).filter((o) => o.selectable && o.planned); return sel.length === 1 ? sel[0].key : ""; })(),
+    unitPrice: d.defaultUnitPrice == null ? "" : String(d.defaultUnitPrice),
   }), []);
 
   const apply = useCallback((d: EntryData) => {
@@ -101,7 +112,8 @@ export default function ManufacturingEntryPage() {
         explanation: e.explanation || "", additionalInformation: e.additionalInformation || "", partyNo: e.partyNo || "", documentNo: e.documentNo || "",
         qualityTypeId: e.qualityTypeId, weight: e.weight == null ? "" : String(e.weight),
         sizes: Object.fromEntries(d.sizes.map((s) => [s, e.sizes[s] ? String(e.sizes[s]) : ""])),
-        lineProcessId: e.lineProcessId ?? null,
+        lineKey: lineKeyOf(e),
+        unitPrice: e.unitPrice == null ? "" : String(e.unitPrice),
       })),
       blankRow(d),
     ]);
@@ -147,7 +159,11 @@ export default function ManufacturingEntryPage() {
   };
 
   // The Line column: Manufacturing IN with Line-wise TNA set up and at least one line for this process / colour.
-  const showLine = !!data?.lineOptions && (data.lineOptions.length > 0 || data.entries.some((e) => e.lineProcessId != null));
+  const showLine = !!data?.lineOptions && (data.lineOptions.length > 0 || data.entries.some((e) => lineKeyOf(e) !== ""));
+  const showPrice = mode === "in";
+  const money = (n: number) => round(n, "amount").toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const rowTotal = (r: Draft) => (data ? data.sizes.reduce((a, s) => a + (Number(r.sizes[s]) || 0), 0) : 0);
+  const rowAmount = (r: Draft) => (r.unitPrice === "" ? null : round(rowTotal(r) * Number(r.unitPrice), "amount"));
   const save = async () => {
     if (!data || !workOrderId || !processId || savingRef.current) return;
     savingRef.current = true;
@@ -159,7 +175,11 @@ export default function ManufacturingEntryPage() {
           id: r.id, factoryId: r.factoryId, date: r.date || null, explanation: r.explanation, additionalInformation: r.additionalInformation,
           partyNo: r.partyNo, documentNo: r.documentNo, qualityTypeId: r.qualityTypeId, weight: r.weight === "" ? null : Number(r.weight),
           sizes: Object.fromEntries(data.sizes.map((s) => [s, Number(r.sizes[s]) || 0])),
-          ...(showLine ? { lineProcessId: r.lineProcessId } : {}),
+          ...(showLine ? {
+            lineProcessId: r.lineKey.startsWith("lp:") ? Number(r.lineKey.slice(3)) : null,
+            lineId: r.lineKey.startsWith("line:") ? Number(r.lineKey.slice(5)) : null,
+          } : {}),
+          ...(showPrice ? { unitPrice: r.unitPrice === "" ? null : Number(r.unitPrice) } : {}),
         })),
       })) as EntryData;
       apply(res);
@@ -212,9 +232,11 @@ export default function ManufacturingEntryPage() {
                 <th className={th} style={{ width: 112 }}>Date</th><th className={th} style={{ width: 140 }}>Explanation</th>
                 <th className={th} style={{ width: 130 }}>Additional Information</th><th className={th} style={{ width: 90 }}>Party No</th>
                 <th className={th} style={{ width: 100 }}>Document No</th><th className={th} style={{ width: 110 }}>Type</th>
-                {showLine && <th className={th} style={{ width: 120 }} title="Production line (Line-wise TNA) this receipt was made on">Line</th>}
+                {showLine && <th className={th} style={{ width: 150 }} title="Production line this receipt was made on: a planned line (Line-wise TNA) or any line without a plan">Line</th>}
                 {data.sizes.map((s) => <th key={s} className={`${th} text-right`} style={{ width: 62 }}>{s}</th>)}
                 <th className={`${th} text-right`} style={{ width: 72 }}>Total</th>
+                {showPrice && <th className={`${th} text-right`} style={{ width: 80 }} title="Price per piece (company currency)">Price / Pc</th>}
+                {showPrice && <th className={`${th} text-right`} style={{ width: 92 }} title="Total pieces × price per piece">Amount</th>}
                 <th className={`${th} text-right`} style={{ width: 72 }}>Weight</th><th className={th} style={{ width: 26 }} />
               </tr>
             </thead>
@@ -246,11 +268,11 @@ export default function ManufacturingEntryPage() {
                     </td>
                     {showLine && (
                       <td className={td}>
-                        <OptionSelect className={cell} disabled={ro} value={r.lineProcessId ?? ""} aria-label="Line" data-ome-line={r.key}
-                          onChange={(e) => patch(r.key, { lineProcessId: e.target.value ? Number(e.target.value) : null })}>
+                        <OptionSelect className={cell} disabled={ro} value={r.lineKey} aria-label="Line" data-ome-line={r.key}
+                          onChange={(e) => patch(r.key, { lineKey: e.target.value })}>
                           <option value="">— no line —</option>
-                          {lineOptions.filter((o) => o.selectable || o.lineProcessId === r.lineProcessId).map((o) => (
-                            <option key={o.lineProcessId} value={o.lineProcessId} title={o.lineName}>{o.label}{o.selectable ? "" : " (not approved)"}</option>
+                          {lineOptions.filter((o) => o.selectable || o.key === r.lineKey).map((o) => (
+                            <option key={o.key} value={o.key} title={o.lineName}>{o.label}{o.selectable ? "" : o.planned ? " (not approved)" : " (not in use)"}</option>
                           ))}
                         </OptionSelect>
                       </td>
@@ -262,6 +284,13 @@ export default function ManufacturingEntryPage() {
                       </td>
                     ))}
                     <td className={td}><span className="flex h-6 items-center justify-end px-1.5 font-mono">{total ? fmt(total) : ""}</span></td>
+                    {showPrice && (
+                      <td className={td}>
+                        <EditableGridInput type="number" align="right" nonNegative disabled={ro} className={`${cell} text-right font-mono`} aria-label="Price per piece"
+                          value={r.unitPrice} onChange={(v) => patch(r.key, { unitPrice: v === "" ? "" : String(normalizeNonNegative(v)) })} />
+                      </td>
+                    )}
+                    {showPrice && (() => { const a = rowAmount(r); return <td className={td}><span className="flex h-6 items-center justify-end px-1.5 font-mono" data-ome-amount={r.key}>{a != null && total ? money(a) : ""}</span></td>; })()}
                     <td className={td}>
                       <EditableGridInput type="number" align="right" nonNegative disabled={ro} className={`${cell} text-right font-mono`}
                         value={r.weight} onChange={(v) => patch(r.key, { weight: v === "" ? "" : String(normalizeNonNegative(v)) })} />
@@ -286,6 +315,15 @@ export default function ManufacturingEntryPage() {
       <div className="flex items-center gap-1.5 border-t p-2">
         <Button size="sm" className="h-7 min-w-24 text-[11.5px]" disabled={!data || ro || saving || (!dirty && !deleted.length)} onClick={save}>{saving ? "Saving…" : "Save"}</Button>
         {dirty && <span className="text-[10.5px] text-amber-600">Unsaved changes</span>}
+        {showPrice && data && (() => {
+          const priced = rows.filter((r) => rowAmount(r) != null && rowTotal(r) > 0);
+          return priced.length ? (
+            <span className="ml-3 text-[11px] text-muted-foreground" data-ome-total-amount>
+              Total amount: <span className="font-mono font-semibold text-foreground">{money(priced.reduce((t, r) => t + (rowAmount(r) ?? 0), 0))}</span>
+              {" "}({fmt(priced.reduce((t, r) => t + rowTotal(r), 0))} pcs)
+            </span>
+          ) : null;
+        })()}
         <Button size="sm" variant="outline" className="ml-auto h-7 min-w-24 text-[11.5px]" onClick={close}>Close</Button>
       </div>
     </div>

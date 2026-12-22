@@ -1,6 +1,6 @@
 # Line-wise Production TNA: audit and implementation map
 
-Status: Phases A, B and C are complete (see §6). §1–§5 are the audit of 19 Dec 2026, kept as written.
+Status: Phases A, B and C are complete, plus line entries without a plan and the price per piece / Production Expense report (see §6). §1–§5 are the audit of 19 Dec 2026, kept as written.
 Audit date: 19 Dec 2026, against the development database and branch `feature/sample-production-tracking`.
 
 ## 1. What already exists and will be reused
@@ -180,6 +180,30 @@ Tests: `npm run test:line-tna` (backend, now 41 tests including `line-tna-report
 - A save that would leave a line process with less good output than it already handed over is refused.
 - The line is part of the entry's audit snapshot.
 - Rejected and rework still come from Line Daily Production.
+
+**Line without a TNA plan, and the price per piece (2026-12-22, user decision):** many orders are made without a line allocation in Line-wise TNA, so their entries must still be booked line-wise. Migration `20261222000000_line_entry_direct` (additive; applied to dev after a `pg_dump -Fc` backup):
+- `WorkOrderLineActual."lineId"` (FK `MA_Line`) is new, and `"lineProcessId"` may be NULL.
+- A CHECK keeps exactly one of the two: a planned line process, or a line named without a plan.
+- There is still one row per production entry.
+
+Order Manufacturing Entry, Manufacturing IN:
+- The Line column lists the planned lines first (as before), then every other In Use line of the company marked "(without plan)".
+- A line that is planned for every size of this order is offered only as its planned line. Its entries belong to that plan.
+- Moving an entry between a planned line and a line without a plan keeps the same link row.
+
+Price / Pc:
+- The price is stored in the entry's own legacy column `MA_WorkOrderProduction."UnitPrice"`, which was unused until now. No new price column was added.
+- Amount = pieces × price, shown per row and as a total.
+- A new row is offered the last price used for this order and process. A blank row that carries only the offered price is not saved.
+- Price is entered on Manufacturing IN only. Other transaction kinds keep whatever price they have.
+- Price and Amount are in the audit snapshot.
+
+Reports:
+- Entries without a plan count in D (Process Detail, marked "Without plan"), H (the line's good, "Good w/o Plan", Expense, Cost / Pc) and I (teams, using the line's own team).
+- They never count in plan, balance, efficiency, delay, Gantt or the dashboard plan figures.
+- A new report, **J. Production Expense**, lists every Manufacturing IN entry in the period with its line (planned, without plan, or none), pieces, price and amount. It totals these per line, order and process. Entries without a price are counted as unpriced. It has an Excel export.
+
+Tests: `test:line-tna` (43), `test:line-tna-browser` (13), `test:om-entry-line-browser` (2, new).
 
 **Limits after Phase C:**
 - The report and dashboard queries read at most 3,000 line processes (5,000 entries for Process Detail). When a result is cut, the screen says so.

@@ -24,16 +24,18 @@ function filtersOf(q: Record<string, string>): LineReportFilters {
   };
 }
 
-export const LINE_REPORTS = ['line-tracking', 'process-detail', 'plan-vs-actual', 'delays', 'efficiency', 'people'] as const;
+export const LINE_REPORTS = ['line-tracking', 'process-detail', 'plan-vs-actual', 'delays', 'efficiency', 'people', 'expense'] as const;
 type LineReport = (typeof LINE_REPORTS)[number];
 
-interface Col { key: string; header: string; width?: number; date?: boolean; num?: boolean; pct?: boolean }
+interface Col { key: string; header: string; width?: number; date?: boolean; num?: boolean; pct?: boolean; money?: boolean }
 interface Sheet { name: string; columns: Col[]; rows: Record<string, unknown>[] }
 
 const C = (key: string, header: string, extra: Partial<Col> = {}): Col => ({ key, header, ...extra });
 const N = (key: string, header: string) => C(key, header, { num: true, width: 12 });
 const P = (key: string, header: string) => C(key, header, { pct: true, width: 10 });
 const D = (key: string, header: string) => C(key, header, { date: true, width: 12 });
+const M = (key: string, header: string) => C(key, header, { money: true, width: 14 });
+const LINE_KIND: Record<string, string> = { planned: 'Planned', 'without-plan': 'Without plan', none: 'No line' };
 const STATUS: Record<string, string> = { completed: 'Completed', delayed: 'Delayed', 'in-progress': 'In Progress', due: 'Due', planned: 'Planned' };
 const LP_COLS = [C('workOrderNo', 'Order', { width: 14 }), C('customer', 'Customer', { width: 20 }), C('lineCode', 'Line', { width: 10 }),
   C('color', 'Colour'), C('size', 'Size'), N('itemNo', 'Item'), C('processName', 'Process', { width: 20 })];
@@ -74,6 +76,7 @@ export class LineTnaReportsController {
           const cell = added.getCell(i + 1);
           if (c.date) cell.numFmt = 'dd mmm yyyy';
           else if (c.pct) cell.numFmt = '0.0%';
+          else if (c.money) cell.numFmt = '#,##0.00';
           else if (c.num) cell.numFmt = '#,##0.####';
         });
       }
@@ -105,6 +108,7 @@ export class LineTnaReportsController {
       case 'delays': return this.svc.delays(f);
       case 'efficiency': return this.svc.lineEfficiency(f);
       case 'people': return this.svc.people(f);
+      case 'expense': return this.svc.expense(f);
     }
   }
 
@@ -130,10 +134,10 @@ export class LineTnaReportsController {
           { name: 'Entries', columns: [D('actualDate', 'Date'), C('documentNo', 'Document No'), C('workOrderNo', 'Order'), C('lineCode', 'Line'), N('itemNo', 'Item'), C('processName', 'Process', { width: 20 }),
             C('color', 'Colour'), C('sizesText', 'Sizes', { width: 26 }), N('good', 'Good'), N('rejected', 'Rejected'), N('rework', 'Rework'), N('downtimeMinutes', 'Downtime (min)'),
             C('shiftName', 'Shift'), C('employeeName', 'Employee', { width: 18 }), C('resourceCode', 'Machine'), C('teamName', 'Team'), C('qualityName', 'Quality Type'),
-            C('delayReason', 'Delay Reason', { width: 22 }), C('remarks', 'Remarks', { width: 22 })],
-            rows: d.rows.map((x: any) => ({ ...x, sizesText: Object.entries(x.sizes ?? {}).map(([k, v]) => `${k}: ${v}`).join(', ') })) },
+            C('delayReason', 'Delay Reason', { width: 22 }), C('remarks', 'Remarks', { width: 22 }), C('planText', 'Plan'), M('unitPrice', 'Price / Piece'), M('amount', 'Amount')],
+            rows: d.rows.map((x: any) => ({ ...x, planText: x.planned === false ? 'Without plan' : 'Planned', sizesText: Object.entries(x.sizes ?? {}).map(([k, v]) => `${k}: ${v}`).join(', ') })) },
           { name: 'By process', columns: [C('processName', 'Process', { width: 20 }), C('unitCode', 'Unit'), N('entries', 'Entries'), N('orders', 'Orders'), N('lines', 'Lines'), N('good', 'Good'),
-            N('rejected', 'Rejected'), N('rework', 'Rework'), P('quality', 'Quality'), N('downtimeMinutes', 'Downtime (min)'), D('first', 'First'), D('last', 'Last')], rows: d.processes },
+            N('withoutPlan', 'Good without Plan'), N('rejected', 'Rejected'), N('rework', 'Rework'), P('quality', 'Quality'), N('downtimeMinutes', 'Downtime (min)'), D('first', 'First'), D('last', 'Last'), M('amount', 'Amount')], rows: d.processes },
         ];
       case 'plan-vs-actual':
         return [
@@ -156,20 +160,34 @@ export class LineTnaReportsController {
         return [
           { name: 'Lines', columns: [C('lineCode', 'Line'), C('lineName', 'Line Name', { width: 20 }), N('dailyCapacity', 'Daily Capacity'), N('orders', 'Orders'), N('planned', 'Planned'), N('good', 'Good'),
             N('rejected', 'Rejected'), N('rework', 'Rework'), P('efficiency', 'Efficiency'), P('quality', 'Quality'), P('reworkRate', 'Rework Rate'), N('downtimeMinutes', 'Downtime (min)'),
-            N('activeDays', 'Active Days'), N('entries', 'Entries')], rows: d.lines },
+            N('activeDays', 'Active Days'), N('entries', 'Entries'), N('withoutPlan', 'Good without Plan'), M('amount', 'Expense'), M('costPerPiece', 'Cost per Piece'), N('unpriced', 'Unpriced Entries')], rows: d.lines },
           { name: 'Line × process', columns: [C('lineCode', 'Line'), C('processName', 'Process', { width: 20 }), C('unitCode', 'Unit'), N('planned', 'Planned'), N('good', 'Good'), N('rejected', 'Rejected'),
-            N('rework', 'Rework'), P('efficiency', 'Efficiency'), N('activeDays', 'Active Days'), N('perDay', 'Good per Day'), N('dailyCapacity', 'Daily Capacity'), P('utilization', 'Utilization')],
+            N('rework', 'Rework'), P('efficiency', 'Efficiency'), N('activeDays', 'Active Days'), N('perDay', 'Good per Day'), N('dailyCapacity', 'Daily Capacity'), P('utilization', 'Utilization'),
+            N('withoutPlan', 'Good without Plan'), M('amount', 'Expense')],
             rows: d.lines.flatMap((l: any) => l.processes.map((p: any) => ({ lineCode: l.lineCode, ...p }))) },
         ];
       case 'people': {
         const grp = [C('name', 'Name', { width: 20 }), N('lines', 'Lines'), N('orders', 'Orders'), N('processes', 'Line Processes'), N('planned', 'Planned'), N('good', 'Good'),
-          N('rejected', 'Rejected'), N('rework', 'Rework'), P('efficiency', 'Efficiency'), P('quality', 'Quality'), N('downtimeMinutes', 'Downtime (min)'), N('entries', 'Entries')];
+          N('rejected', 'Rejected'), N('rework', 'Rework'), P('efficiency', 'Efficiency'), P('quality', 'Quality'), N('downtimeMinutes', 'Downtime (min)'), N('entries', 'Entries'),
+          N('withoutPlan', 'Good without Plan'), M('amount', 'Expense')];
         return [
           { name: 'Employees', columns: [C('code', 'Code'), C('name', 'Employee', { width: 20 }), N('entries', 'Entries'), N('days', 'Days'), N('lines', 'Lines'), C('processNames', 'Processes', { width: 24 }),
             N('good', 'Good'), N('rejected', 'Rejected'), N('rework', 'Rework'), N('perDay', 'Good per Day'), P('quality', 'Quality'), N('downtimeMinutes', 'Downtime (min)')],
             rows: d.employees.map((e: any) => ({ ...e, name: e.name ?? '(no employee recorded)' })) },
           { name: 'Teams', columns: grp, rows: d.teams },
           { name: 'Supervisors', columns: grp, rows: d.supervisors },
+        ];
+      }
+      case 'expense': {
+        const sums = [N('entries', 'Entries'), N('qty', 'Pieces'), N('pricedQty', 'Priced Pieces'), M('avgPrice', 'Avg Price / Piece'), M('amount', 'Expense'), N('unpriced', 'Unpriced Entries')];
+        return [
+          { name: 'Entries', columns: [D('date', 'Date'), C('documentNo', 'Document No'), C('workOrderNo', 'Order'), C('customer', 'Customer', { width: 20 }), C('processName', 'Process', { width: 20 }),
+            C('color', 'Colour'), C('factoryName', 'Factory', { width: 18 }), C('lineCode', 'Line'), C('lineKindText', 'Line Plan'), N('qty', 'Pieces'), M('unitPrice', 'Price / Piece'), M('amount', 'Amount')],
+            rows: d.rows.map((x: any) => ({ ...x, lineKindText: LINE_KIND[x.lineKind] ?? x.lineKind })) },
+          { name: 'By line', columns: [C('lineCode', 'Line'), C('lineName', 'Line Name', { width: 20 }), N('orders', 'Orders'), ...sums, N('withoutPlanQty', 'Pieces without Plan')],
+            rows: d.byLine.map((x: any) => ({ ...x, lineCode: x.lineCode ?? '(no line)' })) },
+          { name: 'By order', columns: [C('workOrderNo', 'Order'), C('customer', 'Customer', { width: 20 }), N('lines', 'Lines'), ...sums], rows: d.byOrder },
+          { name: 'By process', columns: [C('processName', 'Process', { width: 20 }), N('lines', 'Lines'), ...sums], rows: d.byProcess },
         ];
       }
     }

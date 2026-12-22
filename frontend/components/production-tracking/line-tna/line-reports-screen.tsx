@@ -2,7 +2,9 @@
 
 // Production TNA → Production Tracking Reports (Line-wise TNA, Phase C). The line-wise reports of the brief:
 //   C Line-wise Production Tracking · D Process-wise Production Detail · E Planned vs Actual · G Delay & Bottleneck
-//   H Line Efficiency · I Employee & Team Performance
+//   H Line Efficiency · I Employee & Team Performance · Production Expense (pieces × price per piece of every
+//   Manufacturing IN entry, per line / order / process)
+// Entries booked to a line WITHOUT a TNA plan count in D, H, I (teams) and the Expense report, never in plan figures.
 // A (Order), B (Multi-Order) and F (Order-to-Dispatch) are the existing Production Tracking pages, linked from here; they
 // show the line figures too. Every number is computed by the server (legacy-erp/line-tna-reports.service.ts) from the
 // same records the daily actual writes, so a saved entry shows here at once. Excel export = the same rows.
@@ -26,8 +28,11 @@ export const LINE_REPORT_TABS: { key: LineReportKey; letter: string; title: stri
   { key: "delays", letter: "G", title: "Delays & Bottlenecks", hint: "Line processes past their planned end or behind their plan, and the processes where work piles up." },
   { key: "efficiency", letter: "H", title: "Line Efficiency", hint: "Good against planned in the period, quality, rework, downtime and capacity utilisation per line." },
   { key: "people", letter: "I", title: "Employee & Team", hint: "Output, quality and efficiency per employee (from the daily actuals), team and supervisor." },
+  { key: "expense", letter: "J", title: "Production Expense", hint: "Every Manufacturing IN entry of the period: pieces × price per piece (entered in Order Manufacturing Entry), per line, order and process. Entries without a price add nothing and are counted as unpriced." },
 ];
-const RANGED: LineReportKey[] = ["process-detail", "plan-vs-actual", "efficiency", "people"];
+const RANGED: LineReportKey[] = ["process-detail", "plan-vs-actual", "efficiency", "people", "expense"];
+export const fmtMoney = (n: number | null | undefined) => (n == null ? "—" : n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+const LINE_KIND: Record<string, string> = { planned: "Planned", "without-plan": "Without plan", none: "No line" };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const day = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -211,6 +216,7 @@ export function LineReportsScreen() {
           {tab === "delays" && <Delays d={current} />}
           {tab === "efficiency" && <Efficiency d={current} />}
           {tab === "people" && <People d={current} />}
+          {tab === "expense" && <Expense d={current} />}
         </div>
       )}
     </div>
@@ -221,7 +227,7 @@ const lpCols = <T extends Record<string, any>>(): Col<T>[] => [
   { key: "workOrderNo", header: "Order", className: "whitespace-nowrap font-medium" },
   { key: "lineCode", header: "Line", className: "whitespace-nowrap" },
   { key: "color", header: "Colour / Size", cell: (r) => [r.color, r.size, r.lotNo].filter(Boolean).join(" · ") || "All" },
-  { key: "itemNo", header: "Process", cell: (r) => `${r.itemNo}. ${r.processName ?? ""}`, className: "whitespace-nowrap" },
+  { key: "itemNo", header: "Process", cell: (r) => (r.itemNo == null ? r.processName ?? "" : `${r.itemNo}. ${r.processName ?? ""}`), className: "whitespace-nowrap" },
 ];
 
 function LineTracking({ d }: { d: any }) {
@@ -284,6 +290,8 @@ function ProcessDetail({ d }: { d: any }) {
           { key: "lines", header: "Lines", num: true }, { key: "good", header: "Good", num: true, cell: (r) => `${fmtNum(r.good)}${r.unitCode ? ` ${r.unitCode}` : ""}` },
           { key: "rejected", header: "Rejected", num: true }, { key: "rework", header: "Rework", num: true }, { key: "quality", header: "Quality", num: true, cell: (r) => fmtPct(r.quality) },
           { key: "downtimeMinutes", header: "Downtime (min)", num: true }, { key: "first", header: "First", cell: (r) => fmtDate(r.first) }, { key: "last", header: "Last", cell: (r) => fmtDate(r.last) },
+          { key: "withoutPlan", header: "Good w/o Plan", num: true, cell: (r) => (r.withoutPlan ? fmtNum(r.withoutPlan) : "") },
+          { key: "amount", header: "Amount", num: true, cell: (r) => (r.amount ? fmtMoney(r.amount) : "") },
         ]} />
       </Section>
       <Section title="Daily actual entries">
@@ -295,6 +303,9 @@ function ProcessDetail({ d }: { d: any }) {
           { key: "downtimeMinutes", header: "Down (min)", num: true, cell: (r) => (r.downtimeMinutes ? r.downtimeMinutes : "") },
           { key: "shiftName", header: "Shift" }, { key: "employeeName", header: "Employee" }, { key: "resourceCode", header: "Machine" },
           { key: "delayReason", header: "Delay Reason", className: "max-w-[200px] truncate" },
+          { key: "planned", header: "Plan", cell: (r) => (r.planned === false ? <span className="text-amber-700 dark:text-amber-300" data-without-plan>Without plan</span> : "Planned") },
+          { key: "unitPrice", header: "Price / Pc", num: true, cell: (r) => fmtMoney(r.unitPrice) },
+          { key: "amount", header: "Amount", num: true, cell: (r) => fmtMoney(r.amount) },
         ]} />
       </Section>
     </>
@@ -390,15 +401,18 @@ function Efficiency({ d }: { d: any }) {
       <div className="grid grid-cols-2 gap-2 md:grid-cols-6" data-report-summary>
         <Stat label="Planned" value={fmtNum(t.planned)} /><Stat label="Good" value={fmtNum(t.good)} />
         <Stat label="Efficiency" value={fmtPct(t.efficiency)} /><Stat label="Quality" value={fmtPct(t.quality)} />
-        <Stat label="Rejected" value={fmtNum(t.rejected)} /><Stat label="Downtime (min)" value={fmtNum(t.downtimeMinutes)} />
+        <Stat label="Rejected" value={fmtNum(t.rejected)} /><Stat label="Expense" value={fmtMoney(t.amount)} />
       </div>
-      <Section title="Lines" note="Efficiency = good ÷ planned in the period (processes in pieces). Quality = good ÷ (good + rejected).">
+      <Section title="Lines" note="Efficiency = good ÷ planned in the period (processes in pieces). Quality = good ÷ (good + rejected). Good w/o Plan = entries booked to the line without a TNA plan (no efficiency).">
         <ReportTable name="efficiency" rows={d.lines} rowKey={(r) => r.lineId} empty="No line planned or produced anything in this period." maxHeight="40vh" cols={[
           { key: "lineCode", header: "Line", className: "font-medium" }, { key: "lineName", header: "Name" }, { key: "orders", header: "Orders", num: true },
           { key: "planned", header: "Planned", num: true }, { key: "good", header: "Good", num: true }, { key: "rejected", header: "Rejected", num: true }, { key: "rework", header: "Rework", num: true },
           { key: "efficiency", header: "Efficiency", num: true, cell: (r) => <EffCell v={r.efficiency} /> },
           { key: "quality", header: "Quality", num: true, cell: (r) => fmtPct(r.quality) }, { key: "reworkRate", header: "Rework Rate", num: true, cell: (r) => fmtPct(r.reworkRate) },
           { key: "downtimeMinutes", header: "Downtime (min)", num: true }, { key: "activeDays", header: "Active Days", num: true },
+          { key: "withoutPlan", header: "Good w/o Plan", num: true, cell: (r) => (r.withoutPlan ? fmtNum(r.withoutPlan) : "") },
+          { key: "amount", header: "Expense", num: true, cell: (r) => fmtMoney(r.amount) },
+          { key: "costPerPiece", header: "Cost / Pc", num: true, cell: (r) => fmtMoney(r.costPerPiece) },
         ]} />
       </Section>
       <Section title="Line × process" note="Utilisation = good per active day ÷ the process's daily capacity on that line.">
@@ -408,6 +422,8 @@ function Efficiency({ d }: { d: any }) {
           { key: "efficiency", header: "Efficiency", num: true, cell: (r) => <EffCell v={r.efficiency} /> }, { key: "activeDays", header: "Active Days", num: true },
           { key: "perDay", header: "Good / Day", num: true }, { key: "dailyCapacity", header: "Capacity / Day", num: true },
           { key: "utilization", header: "Utilisation", num: true, cell: (r) => fmtPct(r.utilization) },
+          { key: "withoutPlan", header: "Good w/o Plan", num: true, cell: (r) => (r.withoutPlan ? fmtNum(r.withoutPlan) : "") },
+          { key: "amount", header: "Expense", num: true, cell: (r) => fmtMoney(r.amount) },
         ]} />
       </Section>
     </>
@@ -425,6 +441,7 @@ function People({ d }: { d: any }) {
     { key: "planned", header: "Planned", num: true }, { key: "good", header: "Good", num: true }, { key: "rejected", header: "Rejected", num: true },
     { key: "rework", header: "Rework", num: true }, { key: "efficiency", header: "Efficiency", num: true, cell: (r) => <EffCell v={r.efficiency} /> },
     { key: "quality", header: "Quality", num: true, cell: (r) => fmtPct(r.quality) }, { key: "downtimeMinutes", header: "Downtime (min)", num: true },
+    { key: "amount", header: "Expense", num: true, cell: (r) => fmtMoney(r.amount) },
   ];
   return (
     <>
@@ -442,6 +459,53 @@ function People({ d }: { d: any }) {
       </Section>
       <Section title="Supervisors">
         <ReportTable name="supervisors" rows={d.supervisors} rowKey={(r) => r.id} empty="No line process in this period has a supervisor." maxHeight="40vh" cols={grp} />
+      </Section>
+    </>
+  );
+}
+
+function Expense({ d }: { d: any }) {
+  const t = d.totals;
+  const sums: Col<any>[] = [
+    { key: "entries", header: "Entries", num: true }, { key: "qty", header: "Pieces", num: true },
+    { key: "avgPrice", header: "Avg Price / Pc", num: true, cell: (r) => fmtMoney(r.avgPrice) },
+    { key: "amount", header: "Expense", num: true, cell: (r) => <span className="font-medium">{fmtMoney(r.amount)}</span> },
+    { key: "unpriced", header: "Unpriced", num: true, cell: (r) => (r.unpriced ? <span className="text-amber-700 dark:text-amber-300">{r.unpriced}</span> : "") },
+  ];
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-6" data-report-summary>
+        <Stat label="Expense" value={fmtMoney(t.amount)} /><Stat label="Pieces" value={fmtNum(t.qty)} />
+        <Stat label="Avg Price / Pc" value={fmtMoney(t.avgPrice)} /><Stat label="Entries" value={t.entries} />
+        <Stat label="Lines" value={t.lines} /><Stat label="Unpriced entries" value={t.unpriced} tone={t.unpriced ? "bad" : undefined} />
+      </div>
+      <Section title="By line" note={`${fmtDate(d.range.from)} – ${fmtDate(d.range.to)} · amounts in company currency · Avg price = expense ÷ priced pieces`}>
+        <ReportTable name="expense-lines" rows={d.byLine} rowKey={(r) => r.lineId ?? "none"} empty="No Manufacturing IN entries in this period." maxHeight="40vh" cols={[
+          { key: "lineCode", header: "Line", className: "font-medium", cell: (r) => (r.lineId == null ? <span className="italic text-muted-foreground">No line</span> : r.lineCode) },
+          { key: "lineName", header: "Name" }, { key: "orders", header: "Orders", num: true }, ...sums,
+          { key: "withoutPlanQty", header: "Pieces w/o Plan", num: true, cell: (r) => (r.withoutPlanQty ? fmtNum(r.withoutPlanQty) : "") },
+        ]} />
+      </Section>
+      <Section title="By order">
+        <ReportTable name="expense-orders" rows={d.byOrder} rowKey={(r) => r.workOrderId} empty="No Manufacturing IN entries in this period." maxHeight="40vh" cols={[
+          { key: "workOrderNo", header: "Order", className: "font-medium" }, { key: "customer", header: "Customer" }, { key: "lines", header: "Lines", num: true }, ...sums,
+        ]} />
+      </Section>
+      <Section title="By process">
+        <ReportTable name="expense-processes" rows={d.byProcess} rowKey={(r) => r.processId ?? "none"} empty="No Manufacturing IN entries in this period." maxHeight="40vh" cols={[
+          { key: "processName", header: "Process", className: "font-medium" }, { key: "lines", header: "Lines", num: true }, ...sums,
+        ]} />
+      </Section>
+      <Section title="Entries">
+        <ReportTable name="expense-entries" rows={d.rows} rowKey={(r) => r.id} empty="No Manufacturing IN entries in this period." cols={[
+          { key: "date", header: "Date", cell: (r) => fmtDate(r.date), className: "whitespace-nowrap" }, { key: "documentNo", header: "Doc No" },
+          { key: "workOrderNo", header: "Order", className: "whitespace-nowrap font-medium" }, { key: "processName", header: "Process" }, { key: "color", header: "Colour" },
+          { key: "factoryName", header: "Factory" },
+          { key: "lineCode", header: "Line", cell: (r) => r.lineCode ?? "—" },
+          { key: "lineKind", header: "Line Plan", cell: (r) => <span className={cn(r.lineKind === "without-plan" && "text-amber-700 dark:text-amber-300", r.lineKind === "none" && "text-muted-foreground")}>{LINE_KIND[r.lineKind] ?? r.lineKind}</span> },
+          { key: "qty", header: "Pieces", num: true }, { key: "unitPrice", header: "Price / Pc", num: true, cell: (r) => fmtMoney(r.unitPrice) },
+          { key: "amount", header: "Amount", num: true, cell: (r) => fmtMoney(r.amount) },
+        ]} />
       </Section>
     </>
   );

@@ -199,6 +199,20 @@ const REPORTS = {
     "delays": { today: "2026-12-21", truncated: false, rows: [{ ...lrow(1), kind: "delayed", downtimeMinutes: 45, reasons: [{ reason: "Machine breakdown", count: 2 }], pastDelivery: true }],
       bottlenecks: [{ processId: 3, processName: "Sewing", lineProcesses: 2, delayed: 2, behindPlan: 0, delayDays: 9, maxDelayDays: 6, balance: 18800, behind: 0, downtimeMinutes: 45, awaitingReceipt: 0, topReasons: [{ reason: "Machine breakdown", count: 2 }] }],
       summary: { delayed: 1, behindPlan: 0, pastDelivery: 1, delayDays: 6, orders: 1, lines: 1 } },
+    "expense": { today: "2026-12-21", range: { from: "2026-11-22", to: "2026-12-21" }, truncated: false,
+      rows: [
+        { id: 501, date: "2026-12-20", documentNo: "D-1", workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 3, lineCode: "L3", lineName: "Line 3", lineKind: "without-plan", qty: 40, unitPrice: 12.5, amount: 500 },
+        { id: 502, date: "2026-12-19", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 1, lineCode: "L1", lineName: "Line 1", lineKind: "planned", qty: 100, unitPrice: 10, amount: 1000 },
+        { id: 503, date: "2026-12-18", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: null, lineCode: null, lineName: null, lineKind: "none", qty: 3, unitPrice: null, amount: null },
+      ],
+      byLine: [
+        { lineId: 1, lineCode: "L1", lineName: "Line 1", orders: 1, entries: 1, qty: 100, pricedQty: 100, amount: 1000, unpriced: 0, avgPrice: 10, withoutPlanQty: 0 },
+        { lineId: 3, lineCode: "L3", lineName: "Line 3", orders: 1, entries: 1, qty: 40, pricedQty: 40, amount: 500, unpriced: 0, avgPrice: 12.5, withoutPlanQty: 40 },
+        { lineId: null, lineCode: null, lineName: null, orders: 1, entries: 1, qty: 3, pricedQty: 0, amount: 0, unpriced: 1, avgPrice: null, withoutPlanQty: 0 },
+      ],
+      byOrder: [{ workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", lines: 2, entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143 }],
+      byProcess: [{ processId: 3, processName: "Sewing", lines: 2, entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143 }],
+      totals: { entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143, orders: 1, lines: 2 } },
   },
 };
 const fixture = (over = {}) => ({
@@ -554,5 +568,26 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     await page.click(`document.querySelector('[data-report-tab="people"]')`);
     await page.waitFor(`!!document.querySelector('[data-report-error]')`, { timeout: 5000, label: "error shown" });
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-report-link]')].map((a) => a.getAttribute('href'))`), ["/production-tracking/lifecycle", "/production-tracking/orders", "/production-tracking/dispatch"]);
+  });
+
+  it("13. Production Expense: pieces × price per line / order / process, lines without a plan and entries without a line or price shown", async () => {
+    await boot(`${B}/line-reports`, fixture());
+    await page.waitFor(`!!document.querySelector('[data-report-tab="expense"]')`, { timeout: 20000, label: "tabs" });
+    await page.click(`document.querySelector('[data-report-tab="expense"]')`);
+    await page.waitFor(`document.querySelectorAll('[data-report-table="expense-lines"] [data-report-row]').length === 3`, { timeout: 20000, label: "expense lines" });
+    assert.match((await reqs("GET", "/reports/expense")).pop().path, /from=\d{4}-\d{2}-\d{2}&to=/, "a ranged report");
+    const kpis = await page.evaluate(`document.querySelector('[data-report-summary]').textContent`);
+    for (const t of ["1,500.00", "143", "10.71", "Unpriced entries"]) assert.ok(kpis.includes(t), t);
+    const byLine = await page.evaluate(`document.querySelector('[data-report-table="expense-lines"]').innerText`);
+    assert.match(byLine, /No line/);
+    assert.match(byLine, /12\.50/);
+    const entries = await page.evaluate(`document.querySelector('[data-report-table="expense-entries"]').innerText`);
+    assert.match(entries, /Without plan/);
+    assert.match(entries, /Planned/);
+    assert.match(entries, /1,000\.00/);
+    // Sort the entries by Amount: the unpriced one goes last either way.
+    await page.click(`document.querySelector('[data-report-table="expense-entries"] [aria-label="Sort by Amount"]')`);
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-report-table="expense-entries"] [data-report-row]')].pop().getAttribute('data-report-row')`), "503");
+    await shot("line-reports-expense.png");
   });
 });
