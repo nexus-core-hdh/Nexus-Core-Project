@@ -36,7 +36,7 @@ import { useRecordDraft } from "@/hooks/use-record-draft";
 import { DraftNotice } from "@/components/forms/draft-notice";
 import { draftKey, readUiState, writeUiState } from "@/lib/drafts/record-drafts";
 import { STYLE_CARD_ENTITY, styleCardDraftScope } from "./draft-scope";
-import { SelectSizeDialog, sizeQuantitiesLabel, toSizeQuantities, type SizeQuantity } from "./select-size-dialog";
+import { SelectSizeDialog, sizeQuantitiesLabel, takesSizes, toSizeQuantities, type SizeQuantity } from "./select-size-dialog";
 export type BomRow = {
   id: string;
   lineType: string;
@@ -117,8 +117,8 @@ export type BomRow = {
   bodyColor: string;
   printColor: string;
   dyeingProcess: string;
-  // Trim "Select Size" (select-size-dialog.tsx): the sizes this Trim line applies to, each with its
-  // own quantity. [] = every size at the line's Quantity. Trim lines only; saved on every mode
+  // "Select Size" (select-size-dialog.tsx): the sizes this line applies to, each with its own
+  // quantity. [] = every size at the line's Quantity. Fabric / Trim / Ornament lines; saved on every mode
   // (StyleBomLine/SampleBomLine.sizeQuantities, MA_RecipeItem.SizeQuantities).
   sizeQuantities: SizeQuantity[];
 };
@@ -480,7 +480,7 @@ const UNAVAILABLE_TITLE: Partial<Record<ColKey, string>> = {
   routeCodeLine: "Already available as the BOM header's own Route/Route Code fields above — not duplicated per line.",
   routeNameLine: "Already available as the BOM header's own Route picker above — not duplicated per line.",
   knittedInVariants: "Available on the selected Fabric Card's own Yarn Recipe (Scissors icon) — not a per BOM-line field.",
-  selectSize: "Trim lines only — on the Trim tab, choose the sizes a trim applies to and each size's quantity.",
+  selectSize: "Not for Process lines — sizes are chosen on Fabric, Trim and Ornament lines.",
 };
 
 // Fabric Code/Name identify the line and always stay first & visible — same rule as the
@@ -944,7 +944,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
             orderCondition: l.orderCondition || "", condition: l.condition || "", reasonRevision: l.reasonRevision || "",
             dyeingInstruction: l.dyeingInstruction || "", remarks: l.remarks || "", category: l.category || "",
             bodyColor: l.bodyColor || "", printColor: l.printColor || "", dyeingProcess: l.dyeingProcess || "",
-            sizeQuantities: l.lineType === "trim" ? toSizeQuantities(l.sizeQuantities) : [],
+            sizeQuantities: takesSizes(l.lineType) ? toSizeQuantities(l.sizeQuantities) : [],
           };
         });
       } else {
@@ -1354,7 +1354,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
     // D-classified legacy columns (see UNAVAILABLE_COLS/UNAVAILABLE_TITLE above) — one shared
     // placeholder instead of 12 near-identical cases, always "—", never editable, never sent on
     // save (renderCell never even reaches the switch below for these keys).
-    if (key === "selectSize" && r.lineType === "trim") {
+    if (key === "selectSize" && takesSizes(r.lineType)) {
       const label = sizeQuantitiesLabel(r.sizeQuantities);
       return (
         <button
@@ -2145,7 +2145,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
         return (
           <SelectSizeDialog
             open
-            materialLabel={targetRow.fabricCode || targetRow.fabricName || "Trim line"}
+            materialLabel={targetRow.variant.trim() || targetRow.fabricCode || targetRow.fabricName || "this line"}
             sizes={sizeOptions}
             value={targetRow.sizeQuantities}
             defaultQuantity={targetRow.quantity}

@@ -3,7 +3,7 @@
 // save() (plus its unsaved-change tracking) turns rows back into lines with workOrderRowToRecipeLine.
 // Pure functions with no UI imports, so the round trip is testable (scripts/work-order-bom-lines.test.mjs).
 import type { BomRow } from "./bom-tab";
-import { toSizeQuantities } from "./select-size-dialog";
+import { takesSizes, toSizeQuantities } from "./select-size-dialog";
 
 // Same as grid-input.tsx's num (kept local so this module stays free of UI imports).
 const num = (v: any) => (v === null || v === undefined || v === "" ? 0 : Number(v));
@@ -35,8 +35,8 @@ export function workOrderLineToBomRow(l: any, cardCache: Record<string, any>): B
     notForRequirement: !!l.notForRequirement, useFixQuantity: !!l.isFixQuantity, printWastagePct: 0, forex: "", manProductCode: "",
     orderCondition: "", condition: "", reasonRevision: "", dyeingInstruction: "", remarks: "",
     category: "", bodyColor: "", printColor: "", dyeingProcess: "",
-    // Trim "Select Size" — MA_RecipeItem.SizeQuantities (listBom returns it as an array).
-    sizeQuantities: l.lineType === "trim" ? toSizeQuantities(l.sizeQuantities) : [],
+    // "Select Size" — MA_RecipeItem.SizeQuantities (listBom returns it as an array).
+    sizeQuantities: takesSizes(l.lineType) ? toSizeQuantities(l.sizeQuantities) : [],
   };
 }
 
@@ -82,8 +82,8 @@ export function workOrderRowToRecipeLine(r: BomRow) {
     uD_Revision: r.revision || undefined, uD_Placement: r.placement || undefined, uD_Remarks: r.process || undefined,
     markerWidth: r.marketWidth || undefined, markerLength: r.marketLength || undefined, m2Weight: r.marketWeight || undefined,
     notForRequirement: r.notForRequirement ? 1 : 0, isFixQuantity: r.useFixQuantity ? 1 : 0,
-    // Trim "Select Size" — sent only when sizes are chosen (no key = every size, as before; the
-    // server stores Trim lines only).
-    ...(r.lineType === "trim" && r.sizeQuantities?.length ? { sizeQuantities: r.sizeQuantities } : {}),
+    // "Select Size" — sent only when sizes are chosen (no key = every size, as before; the server
+    // stores Fabric / Trim / Ornament lines only).
+    ...(takesSizes(r.lineType) && r.sizeQuantities?.length ? { sizeQuantities: r.sizeQuantities } : {}),
   };
 }

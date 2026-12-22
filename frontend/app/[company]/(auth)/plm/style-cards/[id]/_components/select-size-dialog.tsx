@@ -1,6 +1,6 @@
 "use client";
 
-// Trim BOM "Select Size" (user-confirmed 2026-12-23). A Trim line can name the sizes it applies to,
+// BOM "Select Size" (user-confirmed 2026-12-23 for Trim, then Fabric and Ornament). A line can name the sizes it applies to,
 // each with its own quantity. Requirements then charge only those sizes: Σ size quantity (with the
 // line's Waste %) × that size's Will-Be-Cut on the Work Order. No size ticked = every size at the
 // line's own Quantity, as before. Server side: nexuscore-backend/src/modules/legacy-erp/
@@ -13,6 +13,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 export type SizeQuantity = { size: string; quantity: number };
+
+/** BOM line types that take "Select Size" (server: bom-size-quantities.util.ts SIZE_LINE_TYPES). */
+export const SIZE_LINE_TYPES = ["fabric", "trim", "ornament"];
+export const takesSizes = (lineType: string) => SIZE_LINE_TYPES.includes(lineType);
 
 /** A stored/loaded value (array, JSON text, null) → a clean list; [] = no sizes selected. */
 export function toSizeQuantities(value: unknown): SizeQuantity[] {

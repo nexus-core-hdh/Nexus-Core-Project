@@ -113,7 +113,15 @@ interface RequirementRow {
   // longer mapped to a Production Color. Shown as saved, read-only, until the user Saves (which
   // replaces it) or Deletes it; never rewritten automatically. No BOM line behind it to edit.
   isStale?: boolean;
+  // "Select Size" on the BOM line (Fabric / Trim, and Yarn through its Fabric line): the sizes this
+  // row was charged for, each with its quantity (Waste % applied) and Will-Be-Cut. Null = every size.
+  sizeBreakdown?: { size: string; quantity: number; consumption: number; willBeCut: number; onWorkOrder: boolean }[] | null;
 }
+
+const sizesTitle = (r: RequirementRow, fmt: (n: number) => string) =>
+  r.sizeBreakdown?.length
+    ? r.sizeBreakdown.map((b) => `${b.size}: ${fmt(b.consumption)} × ${fmt(b.willBeCut)} = ${fmt(b.consumption * b.willBeCut)}${b.onWorkOrder ? "" : " (not on this Work Order)"}`).join("\n")
+    : "Every size of the order — no size selected on the BOM line (Select Size)";
 
 
 // Matches the legacy reference screen's own "Total Requirements Table" exactly: GROUP BY
@@ -126,7 +134,7 @@ interface TotalRow {
   requirementUnit?: { id: number; code: string; name: string } | null;
 }
 
-interface ManufacturingQtySummary { hasAny: boolean; total: number; byColor: { color: string; quantity: number }[]; extraCuttingPercent?: number }
+interface ManufacturingQtySummary { hasAny: boolean; total: number; byColor: { color: string; quantity: number }[]; bySize?: { size: string; quantity: number }[]; extraCuttingPercent?: number }
 
 interface TransactionRow {
   id: string | number;
@@ -783,6 +791,15 @@ export default function FabricYarnRequirementsPage() {
     },
     { key: "variant2", label: "Variant-2", defaultWidth: 130, render: (r) => r.variant2 || <span className="text-muted-foreground">{r.isStale ? "—" : "All Colors"}</span> },
     {
+      // "Select Size" on the BOM line — which sizes this row's requirement counts.
+      key: "sizes", label: "Sizes", defaultWidth: 140,
+      render: (r) => r.isStale ? <span className="text-muted-foreground">—</span> : (
+        <span data-req-sizes className={r.sizeBreakdown?.length ? "" : "text-muted-foreground"} title={sizesTitle(r, (n) => round(n, "quantity").toLocaleString())}>
+          {r.sizeBreakdown?.length ? r.sizeBreakdown.map((b) => b.size).join(", ") : "All Sizes"}
+        </span>
+      ),
+    },
+    {
       key: "consumption", label: "Consumption", defaultWidth: 110, align: "right",
       render: (r) => {
         // A stale saved record has no BOM line behind it — nothing to edit or recompute.
@@ -810,6 +827,16 @@ export default function FabricYarnRequirementsPage() {
         // comment).
         // "Use Fix Quantity" line: Requirements use the Style Card BOM's quantity whatever the Work
         // Order holds, so there is nothing to edit here — shown read-only, like Yarn's column above.
+        // "Select Size" line: Consumption is set per size on the BOM — shown read-only (the average
+        // per piece over the charged sizes; the per-size figures are in the Sizes column's tooltip).
+        if (r.sizeBreakdown?.length) {
+          return (
+            <span className="block px-1 text-right font-mono" title={`Quantity per size — change it with Select Size on the BOM tab.\n${sizesTitle(r, (n) => round(n, "quantity").toLocaleString())}`}>
+              {r.consumption}
+              <span className="ml-1 text-[10px] text-muted-foreground">Per size</span>
+            </span>
+          );
+        }
         if (r.fixQuantity) {
           return (
             <span className="block px-1 text-right font-mono" title="Use Fix Quantity — taken from the Style Card BOM. Change it on the Style Card BOM.">
@@ -849,7 +876,7 @@ export default function FabricYarnRequirementsPage() {
       render: (r) => r.isStale ? <span className="text-muted-foreground">—</span> : (
         <span title={r.matchedColor ? `Matched Manufacturing Quantity Color "${r.matchedColor}"` : "No Production Color entered — using the Work Order's total production quantity across every Size"}>
           {round(r.applicableQuantity, "quantity").toLocaleString()}
-          <span className="ml-1 text-[10px] text-muted-foreground">{r.matchedColor || "All Colors"}</span>
+          <span className="ml-1 text-[10px] text-muted-foreground">{r.matchedColor || "All Colors"}{r.sizeBreakdown?.length ? ` · ${r.sizeBreakdown.map((b) => b.size).join(", ")}` : ""}</span>
         </span>
       ),
     },
@@ -1091,6 +1118,16 @@ export default function FabricYarnRequirementsPage() {
               <span className="rounded-full border bg-muted px-2 py-0.5 text-xs font-medium">
                 Total: {round(mfgQty.total, "quantity").toLocaleString()}
               </span>
+              {!!mfgQty.bySize?.length && (
+                <div className="flex basis-full flex-wrap items-center gap-1.5" data-mfg-sizes>
+                  <span className="text-[11px] text-muted-foreground">By size:</span>
+                  {mfgQty.bySize.map((s) => (
+                    <span key={s.size} className="rounded-full border px-2 py-0.5 text-xs">
+                      <span className="text-muted-foreground">{s.size}:</span> {round(s.quantity, "quantity").toLocaleString()}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

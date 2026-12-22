@@ -135,7 +135,7 @@ describe('Trim BOM "Select Size" — only the chosen sizes, each at its own quan
     assert.deepEqual([cleared.applicableQuantity, cleared.quantity, cleared.sizeBreakdown], [600, 660, null]);
   });
 
-  test('invalid size lists are refused before anything is written; non-Trim lines never keep sizes', async () => {
+  test('invalid size lists are refused before anything is written; Process lines never keep sizes', async () => {
     const w = await world();
     for (const [bad, msg] of [
       [[{ size: '3Y', quantity: -1 }], /cannot be negative/],
@@ -149,21 +149,54 @@ describe('Trim BOM "Select Size" — only the chosen sizes, each at its own quan
     assert.equal(await prisma.styleBomLine.count({ where: { styleCardId: w.sc.id } }), 0, 'nothing saved');
 
     const saved = await extras.upsertBomLines(w.sc.id, [
+      { lineType: 'process', quantity: 1, sizeQuantities: SIZES },
       { lineType: 'fabric', quantity: 1, sizeQuantities: SIZES },
       { lineType: 'trim', quantity: 1, sizeQuantities: SIZES },
+      { lineType: 'ornament', quantity: 1, sizeQuantities: SIZES },
     ]);
-    assert.deepEqual(saved.map((l: any) => l.sizeQuantities), [null, SIZES], 'a Fabric line drops sizes');
+    assert.deepEqual(saved.map((l: any) => [l.lineType, l.sizeQuantities]), [['process', null], ['fabric', SIZES], ['trim', SIZES], ['ornament', SIZES]], 'a Process line drops sizes');
 
     // Work Order: a bad list leaves the stored BOM exactly as it was.
     await http('PUT', `/${w.wo}/bom/trim`, [{ inventoryId: w.label, variant1: 'OK', quantity: 1, sizeQuantities: SIZES }]);
     const r = await call('PUT', `/${w.wo}/bom/trim`, [{ inventoryId: w.label, variant1: 'BAD', quantity: 1, sizeQuantities: [{ size: '3Y', quantity: 'x' }] }]);
     assert.equal(r.status, 400);
     assert.deepEqual((await http('GET', `/${w.wo}/bom/trim`)).map((l: any) => [l.variant1, l.sizeQuantities]), [['OK', SIZES]]);
-    await http('PUT', `/${w.wo}/bom/fabric`, [{ inventoryId: w.label, variant1: 'F', quantity: 1, sizeQuantities: SIZES }]);
-    assert.deepEqual((await http('GET', `/${w.wo}/bom/fabric`)).map((l: any) => l.sizeQuantities), [null]);
+    await http('PUT', `/${w.wo}/bom/process`, [{ variant1: 'P', quantity: 1, sizeQuantities: SIZES }]);
+    assert.deepEqual((await http('GET', `/${w.wo}/bom/process`)).map((l: any) => l.sizeQuantities), [null]);
+    await http('PUT', `/${w.wo}/bom/ornament`, [{ variant1: 'O', quantity: 1, sizeQuantities: SIZES }]);
+    assert.deepEqual((await http('GET', `/${w.wo}/bom/ornament`)).map((l: any) => l.sizeQuantities), [SIZES]);
 
     assert.deepEqual(normalizeSizeQuantities(JSON.stringify([{ size: ' 3Y ', quantity: '0.66666' }])), [{ size: '3Y', quantity: 0.6667 }], 'text form, trimmed, 4 decimals');
     assert.equal(normalizeSizeQuantities([]), null);
     assert.equal(normalizeSizeQuantities(undefined), undefined);
+  });
+});
+
+describe('Fabric BOM "Select Size" — sizes within each Production Color, and Yarn through the Fabric line', () => {
+  test('a common Fabric line is charged per colour for its chosen sizes only; a mapped line only its colour\'s sizes; Yarn follows', async () => {
+    const fabric = await one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('FAB')}, 'Fleece', 'FABRIC', 0) RETURNING "RecId" as id`);
+    const yarn = await one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('YARN')}, 'Cotton 30s', 'YARN', 0) RETURNING "RecId" as id`);
+    const sc = await prisma.styleCard.create({ data: { styleNumber: uniq('SC'), title: 'HOODIE', branchId: await legacyCompanyOneBranchId(prisma), createdBy: 'u1', sizes: ['2Y', '3Y'] } as any });
+    const wo = await one(Prisma.sql`INSERT INTO "MA_WorkOrder" ("CompanyId", "WorkOrderNo", "StyleCardId", "IsDeleted") VALUES (1, ${uniq('W/O')}, ${sc.id}, 0) RETURNING "RecId" as id`);
+    const itemId = await one(Prisma.sql`INSERT INTO "MA_WorkOrderItem" ("WorkOrderId", "ItemOrderNo", "IsDeleted") VALUES (${wo}, 1, 0) RETURNING "RecId" as id`);
+    for (const [i, [cell, qty]] of ([['Navy‖2Y', 100], ['Navy‖3Y', 50], ['Red‖2Y', 30], ['Red‖3Y', 20]] as const).entries()) {
+      await prisma.$executeRaw`INSERT INTO "MA_WorkOrderItemVariant" ("WorkOrderItemId", "SubNo", "Explanation", "Quantity", "IsDeleted") VALUES (${itemId}, ${i + 1}, ${cell}, ${qty}, 0)`;
+    }
+    // Own Work Order Fabric BOM: a common line (no colour) for 2Y only, and a line mapped to Red for 3Y only.
+    await http('PUT', `/${wo}/bom/fabric`, [
+      { inventoryId: fabric, variant1: 'BODY', quantity: 9, sizeQuantities: [{ size: '2Y', quantity: 0.5 }] },
+      { inventoryId: fabric, variant1: 'HOOD', variant2: 'Red', quantity: 9, wastage: 10, sizeQuantities: [{ size: '3Y', quantity: 2 }] },
+    ]);
+    const rows = await requirements.getMaterialRequirements(wo, 'fabric', { requirements: true });
+    // BODY: Navy 2Y 100 × 0.5 = 50; Red 2Y 30 × 0.5 = 15. HOOD: Red 3Y 20 × 2.2 = 44.
+    assert.deepEqual(rows.map((r: any) => [r.variant1, r.matchedColor, r.applicableQuantity, r.quantity, r.sizeBreakdown?.map((b: any) => b.size)]),
+      [['BODY', 'Navy', 100, 50, ['2Y']], ['BODY', 'Red', 30, 15, ['2Y']], ['HOOD', 'Red', 20, 44, ['3Y']]]);
+    // Yarn: 50 % of each Fabric row's requirement.
+    const withRecipe = new FabricYarnRequirementsService(prisma, svc, { resolveEffectiveRecipe: async () => [{ yarnInventoryId: yarn, percentage: 50 }] } as any, new AuditService(prisma));
+    const yarnRows = await withRecipe.getYarnRequirements(wo, { requirements: true });
+    assert.deepEqual(yarnRows.map((r: any) => [r.garmentColor, r.quantity, r.sizeBreakdown?.map((b: any) => b.size)]), [['Navy', 25, ['2Y']], ['Red', 7.5, ['2Y']], ['Red', 22, ['3Y']]]);
+    // Consumption can't be typed over a per-size Fabric line either.
+    const own = await http('GET', `/${wo}/bom/fabric`);
+    await assert.rejects(requirements.setConsumptionForLine(wo, 'fabric', String(own[0].id), 5, 1, 'u1'), /quantity per size/);
   });
 });

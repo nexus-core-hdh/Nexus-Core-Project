@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 
-// Trim BOM "Select Size" (user-confirmed 2026-12-23): a BOM line can name the sizes it applies to,
+// BOM "Select Size" (user-confirmed 2026-12-23, Trim; extended to Fabric and Ornament the same day):
+// a BOM line can name the sizes it applies to,
 // each with its own quantity — [{ size: "3Y", quantity: 0.667 }, ...]. Requirement for such a line
 // = Σ (that size's quantity, with the line's Waste %) × that size's Will-Be-Cut on the Work Order.
 // No sizes chosen (null / empty) = the rule before this feature: the line's Quantity × every size.
@@ -10,6 +11,10 @@ import { BadRequestException } from '@nestjs/common';
 // the Work Order's Manufacturing Quantities use ("3Y", "M"), matched case-insensitively, trimmed.
 
 export type SizeQuantity = { size: string; quantity: number };
+
+/** The BOM line types that take "Select Size". Process lines never do. */
+export const SIZE_LINE_TYPES = ['fabric', 'trim', 'ornament'] as const;
+export const takesSizes = (lineType: unknown) => (SIZE_LINE_TYPES as readonly string[]).includes(String(lineType));
 
 const MAX_SIZES = 200;
 const MAX_SIZE_LABEL = 40;

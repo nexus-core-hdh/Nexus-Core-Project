@@ -9,7 +9,7 @@ import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { assertAllNonNegative } from './numeric-guards.util';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges, enrichDisplayRefs, FkResolver } from '../audit/audit.service';
 import { LegacyMasterLookupService } from './legacy-master-lookup.service';
-import { normalizeSizeQuantities, readSizeQuantities, sizeQuantitiesKey } from './bom-size-quantities.util';
+import { normalizeSizeQuantities, readSizeQuantities, sizeQuantitiesKey, takesSizes } from './bom-size-quantities.util';
 
 // Real MenuItem.href for the Work Order List screen (confirmed live: MenuItem row {title:"Work
 // Order", group:"Legacy ERP", href:"/legacy-erp/work-orders-list"}) — same screenKey
@@ -806,10 +806,10 @@ export class WorkOrderService {
     // types, including ones the user never touched). Emptying an INITIALIZED type still writes.
     if (!(lines || []).length && !(await this.isBomInitialized(workOrderId, lineType))) return [];
     // Select Size is validated BEFORE anything is written (a bad size list must not leave the BOM
-    // half-replaced); stored as JSON text, Trim lines only — any other type never keeps one.
+    // half-replaced); stored as JSON text, Fabric / Trim / Ornament only — Process never keeps one.
     lines = (lines || []).map((line) => {
       if (line?.sizeQuantities === undefined) return line;
-      const sizes = lineType === 'trim' ? normalizeSizeQuantities(line.sizeQuantities) : null;
+      const sizes = takesSizes(lineType) ? normalizeSizeQuantities(line.sizeQuantities) : null;
       return { ...line, sizeQuantities: sizes ? JSON.stringify(sizes) : null };
     });
     const before = currentUserId && companyId ? await this.listStoredBom(workOrderId, lineType) : null;
@@ -884,8 +884,8 @@ export class WorkOrderService {
       uD_Remarks: l.process ?? undefined, // Process has no free-text column here — see RECIPE_ITEM_COLUMNS' own comment
       notForRequirement: l.notForRequirement ? 1 : 0,
       isFixQuantity: l.useFixQuantity ? 1 : 0,
-      // Trim "Select Size" — copied as it is (Trim lines only; none = every size).
-      sizeQuantities: l.lineType === 'trim' ? readSizeQuantities(l.sizeQuantities) ?? undefined : undefined,
+      // "Select Size" — copied as it is (Fabric / Trim / Ornament; none = every size).
+      sizeQuantities: takesSizes(l.lineType) ? readSizeQuantities(l.sizeQuantities) ?? undefined : undefined,
       // MarkerWidth/MarkerLength/M2Weight are NOT transferred — StyleBomLine has no columns
       // for them at all (they're calculator-only inputs in StyleCard mode), so there is
       // nothing to copy; a Work Order user re-enters them directly if needed.

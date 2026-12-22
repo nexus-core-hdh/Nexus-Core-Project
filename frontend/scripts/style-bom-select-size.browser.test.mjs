@@ -3,7 +3,7 @@
 // reads "All sizes"; the dialog lists the Style Card's sizes; ticking a size starts it at the line's
 // Quantity, which can be changed; Save puts the sizes on the line and the BOM Save sends them; they
 // survive a reload; a saved size the card no longer has stays visible; Clear returns to every size;
-// Fabric lines keep the column unavailable.
+// Fabric lines take sizes too; Process lines keep the column unavailable.
 //   Run: node --test scripts/style-bom-select-size.browser.test.mjs
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -22,6 +22,7 @@ const line = (id, extra) => ({
 const DB = { lines: [
   line("F1", { lineType: "fabric", fabricCode: "FABRIC-1", quantity: 1.5, sizeQuantities: null }),
   line("T1", { fabricCode: "LABEL-1", quantity: 0.667 }),
+  line("P1", { lineType: "process", process: "Stitching", quantity: 1 }),
 ] };
 const CARD = { sizes: ["2Y", "3Y", "4Y", "5Y", "6Y", "7Y"] };
 
@@ -156,11 +157,20 @@ describe("Style Card BOM: Trim \"Select Size\"", { skip: browser ? false : "no C
     assert.deepEqual(lines.find((l) => l.lineType === "trim").sizeQuantities, []);
   });
 
-  it("Fabric lines keep Select Size unavailable", async () => {
+  it("a Fabric line takes sizes too; a Process line keeps Select Size unavailable", async () => {
     await reload();
     await tab("Fabric");
-    const fabricCells = await page.evaluate(`document.querySelectorAll('#screen [data-select-size-cell]').length`);
-    assert.equal(fabricCells, 0);
-    assert.ok(await page.evaluate(`!![...document.querySelectorAll('#screen span[title]')].find((s) => s.title.startsWith('Trim lines only'))`));
+    assert.equal(await cellText(), "All sizes");
+    await openDialog();
+    await page.click(`${DIALOG}.querySelector('[aria-label="Select size 2Y"]')`);
+    await dialogButton("Save");
+    await page.waitFor(`!${DIALOG}`, { label: "dialog closed" });
+    assert.equal(await cellText(), "2Y");
+    const lines = await saveBom();
+    assert.deepEqual(lines.find((l) => l.lineType === "fabric").sizeQuantities, [{ size: "2Y", quantity: 1.5 }], "starts at the Fabric line's Quantity");
+    await reload();
+    await tab("Process");
+    assert.equal(await page.evaluate(`document.querySelectorAll('#screen [data-select-size-cell]').length`), 0);
+    assert.ok(await page.evaluate(`!![...document.querySelectorAll('#screen span[title]')].find((s) => s.title.startsWith('Not for Process lines'))`));
   });
 });
