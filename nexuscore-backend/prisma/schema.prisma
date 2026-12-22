@@ -3978,6 +3978,10 @@ model StyleBomLine {
   bodyColor         String?
   printColor        String?
   dyeingProcess     String?
+  // Trim "Select Size" (bom-tab.tsx): the sizes this line applies to and each size's own quantity,
+  // [{ "size": "3Y", "quantity": 0.667 }]. Null/empty = every size at the line's Quantity (the
+  // rule before this column). Work Order copy: MA_RecipeItem."SizeQuantities" (same JSON, text).
+  sizeQuantities    Json?
   sortOrder         Int      @default(0)
 
   styleCard StyleCard  @relation(fields: [styleCardId], references: [id], onDelete: Cascade)
@@ -4423,6 +4427,10 @@ model SampleBomLine {
   bodyColor         String?
   printColor        String?
   dyeingProcess     String?
+  // Trim "Select Size" (bom-tab.tsx): the sizes this line applies to and each size's own quantity,
+  // [{ "size": "3Y", "quantity": 0.667 }]. Null/empty = every size at the line's Quantity (the
+  // rule before this column). Work Order copy: MA_RecipeItem."SizeQuantities" (same JSON, text).
+  sizeQuantities    Json?
   sortOrder         Int      @default(0)
 
   sampleCard SampleCard @relation(fields: [sampleCardId], references: [id], onDelete: Cascade)

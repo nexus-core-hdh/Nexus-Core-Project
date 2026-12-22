@@ -10,6 +10,7 @@ import { assertNonNegative } from './numeric-guards.util';
 import { toBaseAmount, applyUnitFactor } from './unit-conversion.util';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { WORK_ORDER_SCREEN_KEY, calculatedBomConsumption } from './work-order.service';
+import { readSizeQuantities } from './bom-size-quantities.util';
 
 // Fabric/Trim/Yarn Requirements — NOT a new entity. Reuses the exact same Work Order BOM data
 // (MA_Recipe/MA_RecipeItem, already served by WorkOrderService.listBom) as its Requirements
@@ -87,7 +88,9 @@ export class FabricYarnRequirementsService {
   // MA_WorkOrderItemVariant per Color x Size cell — see ITEM_VARIANT_COLUMNS's own comment), so
   // applying willBeCutQty() per row here IS applying it per size independently, exactly as
   // required — total/byColor are sums of already-rounded per-size values, never a rounded sum.
-  private async getManufacturingQuantityTotals(workOrderId: number): Promise<{ byColor: Map<string, number>; colorLabels: Map<string, string>; total: number; hasAny: boolean; extraCuttingPercent: number }> {
+  // bySize / sizeLabels: the same Will-Be-Cut summed per Size (case-insensitive, in first-seen
+  // order) — what a Trim line with "Select Size" is charged against (trimSizeScope).
+  private async getManufacturingQuantityTotals(workOrderId: number): Promise<{ byColor: Map<string, number>; colorLabels: Map<string, string>; bySize: Map<string, number>; sizeLabels: Map<string, string>; total: number; hasAny: boolean; extraCuttingPercent: number }> {
     const [items, headerRows] = await Promise.all([
       this.workOrderSvc.listItems(workOrderId),
       this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT "Quantity2" as "quantity2" FROM "MA_WorkOrder" WHERE "RecId" = ${workOrderId} AND "IsDeleted" = 0`),
@@ -100,22 +103,30 @@ export class FabricYarnRequirementsService {
     // common-material expansion (resolveApplicableQuantityScopes) can label each generated row with
     // the color exactly as the user typed it on Manufacturing Quantities, not a lowercased copy.
     const colorLabels = new Map<string, string>();
+    const bySize = new Map<string, number>();
+    const sizeLabels = new Map<string, string>();
     let total = 0;
-    if (primaryItemId == null) return { byColor, colorLabels, total, hasAny: false, extraCuttingPercent };
+    if (primaryItemId == null) return { byColor, colorLabels, bySize, sizeLabels, total, hasAny: false, extraCuttingPercent };
     const variants = await this.workOrderSvc.listItemVariants(primaryItemId);
     for (const v of variants) {
       const originalQty = Number(v.quantity) || 0;
       const qty = this.willBeCutQty(originalQty, extraCuttingPercent);
       total += qty;
-      const [colorRaw] = String(v.explanation || '').split(COLOR_SIZE_SEP);
+      const [colorRaw, sizeRaw = ''] = String(v.explanation || '').split(COLOR_SIZE_SEP);
       const colorTrimmed = colorRaw.trim();
       const color = colorTrimmed.toLowerCase();
       if (color) {
         byColor.set(color, (byColor.get(color) || 0) + qty);
         if (!colorLabels.has(color)) colorLabels.set(color, colorTrimmed);
       }
+      const sizeTrimmed = sizeRaw.trim();
+      const size = sizeTrimmed.toLowerCase();
+      if (size) {
+        bySize.set(size, (bySize.get(size) || 0) + qty);
+        if (!sizeLabels.has(size)) sizeLabels.set(size, sizeTrimmed);
+      }
     }
-    return { byColor, colorLabels, total, hasAny: variants.length > 0, extraCuttingPercent };
+    return { byColor, colorLabels, bySize, sizeLabels, total, hasAny: variants.length > 0, extraCuttingPercent };
   }
 
   // ── Color-Wise Requirement Calculation — explicit Production Color mapping only ─────────────
@@ -165,11 +176,13 @@ export class FabricYarnRequirementsService {
   // (Map -> array) instead of a second query.
   async getManufacturingQuantitySummary(workOrderId: number) {
     await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
-    const { byColor, total, hasAny, extraCuttingPercent } = await this.getManufacturingQuantityTotals(workOrderId);
+    const { byColor, bySize, sizeLabels, total, hasAny, extraCuttingPercent } = await this.getManufacturingQuantityTotals(workOrderId);
     return {
       hasAny,
       total,
       byColor: Array.from(byColor.entries()).map(([color, quantity]) => ({ color, quantity })),
+      // The Work Order's sizes (as entered) with their Will-Be-Cut — the Trim BOM "Select Size" list.
+      bySize: Array.from(bySize.entries()).map(([key, quantity]) => ({ size: sizeLabels.get(key) ?? key, quantity })),
       // Both already reflect Will Be Cut (Extra Cutting % applied + rounded up per size) — see
       // getManufacturingQuantityTotals/willBeCutQty — not the raw entered Manufacturing Quantity.
       extraCuttingPercent,
@@ -473,7 +486,7 @@ export class FabricYarnRequirementsService {
       .map((l: any) => {
         if (!Number(l.isFixQuantity) || !l.styleCardValues) return l;
         const s = l.styleCardValues;
-        return { ...l, quantity: s.quantity, wastage: s.wastage, unitId: s.unitId };
+        return { ...l, quantity: s.quantity, wastage: s.wastage, unitId: s.unitId, sizeQuantities: s.sizeQuantities ?? null };
       });
   }
 
@@ -588,7 +601,28 @@ export class FabricYarnRequirementsService {
       uD_Remarks: r.process,
       notForRequirement: r.notForRequirement ? 1 : 0,
       isFixQuantity: r.useFixQuantity ? 1 : 0,
+      sizeQuantities: r.lineType === 'trim' ? readSizeQuantities(r.sizeQuantities) : null,
     }));
+  }
+
+  // Trim "Select Size" (user-confirmed 2026-12-23): a Trim line naming sizes is charged only for
+  // those sizes, each at its own quantity — raw requirement = Σ (size quantity with the line's
+  // Waste %) × that size's Will-Be-Cut. A size not on this Work Order counts 0 (getMappingWarnings
+  // lists it). Null when the line names no sizes: the whole-order rule applies unchanged.
+  // `consumption` is the average per piece over the selected sizes (raw ÷ pieces), so
+  // Consumption × Applicable Quantity still reads as the requirement on the grid.
+  private trimSizeScope(l: any, mfgQty: { bySize: Map<string, number>; sizeLabels: Map<string, string> }) {
+    const sizes = readSizeQuantities(l.sizeQuantities);
+    if (!sizes) return null;
+    const breakdown = sizes.map((s) => {
+      const consumption = calculatedBomConsumption({ quantity: s.quantity, wastage: l.wastage });
+      const willBeCut = mfgQty.bySize.get(s.size.toLowerCase()) ?? 0;
+      return { size: mfgQty.sizeLabels.get(s.size.toLowerCase()) ?? s.size, quantity: s.quantity, consumption, willBeCut, onWorkOrder: mfgQty.bySize.has(s.size.toLowerCase()) };
+    });
+    const pieces = breakdown.reduce((n, b) => n + b.willBeCut, 0);
+    const raw = breakdown.reduce((n, b) => n + b.consumption * b.willBeCut, 0);
+    const consumption = pieces > 0 ? Math.round((raw / pieces) * 10000) / 10000 : breakdown[0].consumption;
+    return { quantity: pieces, matchedColor: null as string | null, raw, consumption, sizes: breakdown };
   }
 
   // ── Requirements grid — Fabric/Trim tabs: BOM lines resolved per the priority above. Trim
@@ -633,7 +667,11 @@ export class FabricYarnRequirementsService {
       // TRIM (2026-12-11, user-confirmed): no Variant / Production Color dependence — every Trim line is
       // ONE row against the Work Order's whole Will-Be-Cut total, whatever its Variant-2 or Material
       // Color. Fabric (and Yarn, exploded from Fabric) keep the colour-wise scopes.
-      const scopes = lineType === 'trim' ? [{ quantity: mfgQty.total, matchedColor: null as string | null }] : this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
+      // Trim "Select Size": only the chosen sizes, each at its own quantity (trimSizeScope).
+      type Scope = { quantity: number; matchedColor: string | null; raw?: number; consumption?: number; sizes?: any[] };
+      const scopes: Scope[] = lineType === 'trim'
+        ? [this.trimSizeScope(l, mfgQty) ?? { quantity: mfgQty.total, matchedColor: null }]
+        : this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
       const requirementUnit = l.inventoryId != null ? requirementUnits.get(Number(l.inventoryId)) ?? null : null;
       return scopes.map((scope) => ({
         // A common line expanded into N rows must still edit back to the SAME one real BOM line —
@@ -711,7 +749,9 @@ export class FabricYarnRequirementsService {
         // bom-tab.tsx's own "Quantity" column already saved/shows on the Work Order's BOM tab), the
         // SAME value across every color-expansion of this one line. NEVER converted — see
         // convertRawRequirementToUnit's own comment: only the FINAL Requirement below is.
-        consumption,
+        consumption: scope.consumption ?? consumption,
+        // Trim "Select Size" lines: the sizes charged, each with its quantity and Will-Be-Cut. Null = every size.
+        sizeBreakdown: scope.sizes ?? null,
         // "Use Fix Quantity" line — Consumption comes from the BOM itself (resolveRequirementBomLines),
         // so the Requirements screen shows it read-only and setConsumptionForLine refuses it.
         fixQuantity: !!Number(l.isFixQuantity),
@@ -733,7 +773,7 @@ export class FabricYarnRequirementsService {
         // behavior change for every item that hasn't been configured for this feature yet. This is
         // the field getTotalRequirements/save() already sum/persist, so both now reflect the real,
         // unit-converted requirement instead of a raw same-unit-as-Consumption echo.
-        quantity: Math.round(this.convertRawRequirementToUnit(consumption * scope.quantity, l.inventoryId, l.unitId != null ? consumptionUnitCodes.get(Number(l.unitId)) ?? null : null, requirementUnit, consumptionUnitFactors) * 10000) / 10000,
+        quantity: Math.round(this.convertRawRequirementToUnit(scope.raw ?? consumption * scope.quantity, l.inventoryId, l.unitId != null ? consumptionUnitCodes.get(Number(l.unitId)) ?? null : null, requirementUnit, consumptionUnitFactors) * 10000) / 10000,
       }));
     });
   }
@@ -798,6 +838,9 @@ export class FabricYarnRequirementsService {
     const target = (await this.resolveBomLines(workOrderId, lineType)).find((l: any) => String(l.id) === realLineId);
     if (target && Number(target.isFixQuantity)) {
       throw new ConflictException('This line uses Fix Quantity — Requirements take its quantity from the Style Card BOM. Change it there.');
+    }
+    if (target && lineType === 'trim' && readSizeQuantities(target.sizeQuantities)) {
+      throw new ConflictException('This Trim line has a quantity per size (Select Size) — change the sizes and quantities on the BOM tab.');
     }
     // The grid's Consumption is the line's Calculated Qty, so the value typed is stored as the
     // final figure: Quantity = value, Waste 0 (calculatedBomConsumption then returns it exactly).
@@ -870,6 +913,19 @@ export class FabricYarnRequirementsService {
   // Public — surfaced as its own endpoint (additive, does not change any existing response shape)
   // so the frontend can show a warning banner before/alongside Calculate without risking any
   // existing caller of getMaterialRequirements/getYarnRequirements/getTotalRequirements.
+  private async buildTrimSizeWarnings(lines: any[], mfgQty: { bySize: Map<string, number>; hasAny: boolean }): Promise<string[]> {
+    if (!mfgQty.hasAny) return [];
+    const names = await this.resolveInventoryNames(lines.map((l: any) => l.inventoryId));
+    const warnings: string[] = [];
+    for (const l of lines) {
+      const missing = (readSizeQuantities(l.sizeQuantities) ?? []).filter((s) => !mfgQty.bySize.has(s.size.toLowerCase())).map((s) => s.size);
+      if (!missing.length) continue;
+      const item = l.inventoryId != null ? names.get(Number(l.inventoryId))?.code || `Inventory #${l.inventoryId}` : `BOM line ${l.id}`;
+      warnings.push(`Trim ${item}: size${missing.length === 1 ? '' : 's'} ${missing.join(', ')} selected on the BOM ${missing.length === 1 ? 'is' : 'are'} not on this Work Order's Manufacturing Quantities — no requirement for ${missing.length === 1 ? 'it' : 'them'}.`);
+    }
+    return warnings;
+  }
+
   async getMappingWarnings(workOrderId: number, tab: RequirementTab): Promise<string[]> {
     await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
     const mfgQty = await this.getManufacturingQuantityTotals(workOrderId);
@@ -886,8 +942,9 @@ export class FabricYarnRequirementsService {
       return [...colorWarnings, ...recipeWarnings, ...unitWarnings];
     }
     const lines = await this.resolveRequirementBomLines(workOrderId, tab);
-    // Trim has no Production Color mapping (one row per line against the whole order), so no colour warnings.
-    const colorWarnings = tab === 'trim' ? [] : await this.buildMappingWarnings(lines, mfgQty);
+    // Trim has no Production Color mapping (one row per line against the whole order), so no colour
+    // warnings — but a "Select Size" size this Work Order doesn't have is charged 0, so it is listed.
+    const colorWarnings = tab === 'trim' ? await this.buildTrimSizeWarnings(lines, mfgQty) : await this.buildMappingWarnings(lines, mfgQty);
     const { unresolvedIds, ambiguousIds } = await this.resolveRequirementUnits(lines.map((l: any) => l.inventoryId));
     const unitWarnings = this.buildUnitWarnings(lines.map((l: any) => ({ inventoryId: l.inventoryId, inventoryCode: null })), unresolvedIds, ambiguousIds);
     return [...colorWarnings, ...unitWarnings];

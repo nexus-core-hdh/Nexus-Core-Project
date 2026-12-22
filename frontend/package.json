@@ -17,6 +17,7 @@
     "test:finance-nav": "node --test scripts/finance-nav-legacy.test.mjs",
     "test:grid-columns": "node --test scripts/grid-columns.test.mjs",
     "test:bom-transfer": "node --test scripts/work-order-bom-lines.test.mjs",
+    "test:bom-select-size-browser": "node --test scripts/style-bom-select-size.browser.test.mjs",
     "test:inventory-card-display": "node --test scripts/inventory-card-display.test.mjs",
     "test:row-open-and-columns": "node --test scripts/row-open-and-columns.test.mjs",
     "test:serial-card-actions": "node --test scripts/serial-card-actions.test.mjs",

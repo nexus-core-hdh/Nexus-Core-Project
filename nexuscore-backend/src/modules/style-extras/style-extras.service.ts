@@ -1,8 +1,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { LegacyMasterLookupService } from '../legacy-erp/legacy-master-lookup.service';
 import { resolveLineUnitId, assertValidItemUnit } from '../legacy-erp/unit-conversion.util';
 import { assertAllNonNegative } from '../legacy-erp/numeric-guards.util';
+import { normalizeSizeQuantities } from '../legacy-erp/bom-size-quantities.util';
 import { assertBomRefsInCompany, assertCardInCompany, type CardModel, type ScopeUser } from '../plm/plm-card-scope';
 
 const BOM_LINE_FIELDS = [
@@ -21,6 +23,8 @@ const BOM_LINE_FIELDS = [
   'notForRequirement', 'useFixQuantity', 'printWastagePct', 'forex', 'manProductCode',
   'orderCondition', 'condition', 'reasonRevision', 'dyeingInstruction', 'remarks', 'category',
   'bodyColor', 'printColor', 'dyeingProcess',
+  // Trim "Select Size" — [{ size, quantity }] (bom-size-quantities.util.ts). Trim lines only.
+  'sizeQuantities',
 ];
 
 function pickBomLine(l: any) {
@@ -30,6 +34,11 @@ function pickBomLine(l: any) {
   // send "" when no color is picked/resolved. "" isn't a valid ColorCard.id, so Postgres rejects
   // it as a foreign key violation on insert; only an actual NULL satisfies "no color selected".
   if (out.colorCardId === '') out.colorCardId = null;
+  // Select Size is a Trim rule (the Trim requirement reads it); any other line type never keeps one.
+  if (out.sizeQuantities !== undefined) {
+    const sizes = out.lineType === 'trim' ? normalizeSizeQuantities(out.sizeQuantities) : null;
+    out.sizeQuantities = sizes ?? Prisma.DbNull;
+  }
   // Normal business quantities/values — none of these has a legitimate signed meaning on a BOM
   // line (no discount/reversal/adjustment concept exists here); Consumption, Wastage %s, Market
   // dimensions and Unit Price are always magnitudes.

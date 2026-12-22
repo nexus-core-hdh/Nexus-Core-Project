@@ -9,6 +9,7 @@ import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { assertAllNonNegative } from './numeric-guards.util';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges, enrichDisplayRefs, FkResolver } from '../audit/audit.service';
 import { LegacyMasterLookupService } from './legacy-master-lookup.service';
+import { normalizeSizeQuantities, readSizeQuantities, sizeQuantitiesKey } from './bom-size-quantities.util';
 
 // Real MenuItem.href for the Work Order List screen (confirmed live: MenuItem row {title:"Work
 // Order", group:"Legacy ERP", href:"/legacy-erp/work-orders-list"}) — same screenKey
@@ -139,6 +140,9 @@ export const RECIPE_ITEM_COLUMNS = [
   'UnitId', 'Quantity', 'MarkerWidth', 'MarkerLength', 'M2Weight',
   'UD_Dia', 'UD_Guage', 'UD_FinishWidth', 'UD_FinishRoute', 'UD_Revision', 'UD_Component', 'UD_Placement', 'UD_Remarks',
   'Price', 'ForexId', 'ColorCardId', 'Wastage', 'NotForRequirement', 'IsFixQuantity',
+  // Trim "Select Size" (migration 20261223000000) — JSON text [{ size, quantity }]; read back as an
+  // array by listStoredBom, written by upsertBom (bom-size-quantities.util.ts).
+  'SizeQuantities',
 ] as const;
 
 // Effective BOM — the Work Order BOM fields a Style Card line supplies (exactly what
@@ -149,7 +153,7 @@ export const RECIPE_ITEM_COLUMNS = [
 export const BOM_INHERITED_FIELDS = [
   'quantity', 'wastage', 'unitId', 'price', 'colorCardId', 'isCutting', 'isMaster', 'explanation',
   'uD_Component', 'uD_Dia', 'uD_Guage', 'uD_FinishWidth', 'uD_FinishRoute', 'uD_Revision', 'uD_Placement', 'uD_Remarks',
-  'notForRequirement', 'isFixQuantity',
+  'notForRequirement', 'isFixQuantity', 'sizeQuantities',
 ] as const;
 const BOM_NUMERIC_FIELDS = new Set<string>(['quantity', 'wastage', 'unitId', 'price', 'isCutting', 'isMaster', 'notForRequirement', 'isFixQuantity']);
 // Requirements-only flags: a stored NULL is "not set" (never an override), so a write that does not
@@ -167,7 +171,8 @@ const BOM_CONSUMPTION_FIELDS = ['quantity', 'wastage'] as const;
 export const calculatedBomConsumption = (l: { quantity?: any; wastage?: any }) =>
   Math.round((Number(l.quantity) || 0) * (1 + (Number(l.wastage) || 0) / 100) * 10000) / 10000;
 const sameBomValue = (field: string, a: any, b: any) =>
-  BOM_NUMERIC_FIELDS.has(field)
+  field === 'sizeQuantities' ? sizeQuantitiesKey(a) === sizeQuantitiesKey(b)
+  : BOM_NUMERIC_FIELDS.has(field)
     ? Math.abs((Number(a) || 0) - (Number(b) || 0)) < 1e-6
     : String(a ?? '').trim() === String(b ?? '').trim();
 // Material identity used to line Work Order lines up with Style Card lines — the same
@@ -672,7 +677,8 @@ export class WorkOrderService {
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT ${RECIPE_ITEM_SELECT} FROM "MA_RecipeItem" WHERE "RecipeId" = ${recipeId} AND "IsDeleted" = 0 ORDER BY "RecId"
     `);
-    return sanitizeRawRow(rows);
+    // SizeQuantities is JSON text in this legacy table — every reader gets the array (or null).
+    return sanitizeRawRow(rows).map((r: any) => ({ ...r, sizeQuantities: readSizeQuantities(r.sizeQuantities) }));
   }
 
   // READ ONLY. Every (material, Material Color) of this Work Order's BOM type that has EVER been saved
@@ -799,6 +805,13 @@ export class WorkOrderService {
     // header and so turn "never initialized" into "intentionally empty" (the BOM tab saves all four
     // types, including ones the user never touched). Emptying an INITIALIZED type still writes.
     if (!(lines || []).length && !(await this.isBomInitialized(workOrderId, lineType))) return [];
+    // Select Size is validated BEFORE anything is written (a bad size list must not leave the BOM
+    // half-replaced); stored as JSON text, Trim lines only — any other type never keeps one.
+    lines = (lines || []).map((line) => {
+      if (line?.sizeQuantities === undefined) return line;
+      const sizes = lineType === 'trim' ? normalizeSizeQuantities(line.sizeQuantities) : null;
+      return { ...line, sizeQuantities: sizes ? JSON.stringify(sizes) : null };
+    });
     const before = currentUserId && companyId ? await this.listStoredBom(workOrderId, lineType) : null;
     const recipeId = await this.getOrCreateRecipeHeader(workOrderId, lineType, userId);
     const toDb = await this.recipeItemToDb();
@@ -871,6 +884,8 @@ export class WorkOrderService {
       uD_Remarks: l.process ?? undefined, // Process has no free-text column here — see RECIPE_ITEM_COLUMNS' own comment
       notForRequirement: l.notForRequirement ? 1 : 0,
       isFixQuantity: l.useFixQuantity ? 1 : 0,
+      // Trim "Select Size" — copied as it is (Trim lines only; none = every size).
+      sizeQuantities: l.lineType === 'trim' ? readSizeQuantities(l.sizeQuantities) ?? undefined : undefined,
       // MarkerWidth/MarkerLength/M2Weight are NOT transferred — StyleBomLine has no columns
       // for them at all (they're calculator-only inputs in StyleCard mode), so there is
       // nothing to copy; a Work Order user re-enters them directly if needed.

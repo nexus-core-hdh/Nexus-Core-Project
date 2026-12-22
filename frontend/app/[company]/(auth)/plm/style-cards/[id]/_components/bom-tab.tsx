@@ -36,6 +36,7 @@ import { useRecordDraft } from "@/hooks/use-record-draft";
 import { DraftNotice } from "@/components/forms/draft-notice";
 import { draftKey, readUiState, writeUiState } from "@/lib/drafts/record-drafts";
 import { STYLE_CARD_ENTITY, styleCardDraftScope } from "./draft-scope";
+import { SelectSizeDialog, sizeQuantitiesLabel, toSizeQuantities, type SizeQuantity } from "./select-size-dialog";
 export type BomRow = {
   id: string;
   lineType: string;
@@ -116,6 +117,10 @@ export type BomRow = {
   bodyColor: string;
   printColor: string;
   dyeingProcess: string;
+  // Trim "Select Size" (select-size-dialog.tsx): the sizes this Trim line applies to, each with its
+  // own quantity. [] = every size at the line's Quantity. Trim lines only; saved on every mode
+  // (StyleBomLine/SampleBomLine.sizeQuantities, MA_RecipeItem.SizeQuantities).
+  sizeQuantities: SizeQuantity[];
 };
 
 const LINE_TYPES = [
@@ -134,6 +139,7 @@ const blankRow = (lineType: string): BomRow => ({
   notForRequirement: false, useFixQuantity: false, printWastagePct: 0, forex: "", manProductCode: "",
   orderCondition: "", condition: "", reasonRevision: "", dyeingInstruction: "", remarks: "",
   category: "", bodyColor: "", printColor: "", dyeingProcess: "",
+  sizeQuantities: [],
 });
 
 // Choose Color multi-select — the ColorCard master (same `colors` list every other Choose Color
@@ -474,6 +480,7 @@ const UNAVAILABLE_TITLE: Partial<Record<ColKey, string>> = {
   routeCodeLine: "Already available as the BOM header's own Route/Route Code fields above — not duplicated per line.",
   routeNameLine: "Already available as the BOM header's own Route picker above — not duplicated per line.",
   knittedInVariants: "Available on the selected Fabric Card's own Yarn Recipe (Scissors icon) — not a per BOM-line field.",
+  selectSize: "Trim lines only — on the Trim tab, choose the sizes a trim applies to and each size's quantity.",
 };
 
 // Fabric Code/Name identify the line and always stay first & visible — same rule as the
@@ -863,6 +870,13 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
   // production colors the Material -> Production Color mapping panel below offers; a Work Order
   // with none entered yet simply has nothing to map (the material stays a plain/common row).
   const [productionColors, setProductionColors] = useState<{ color: string; quantity: number }[]>([]);
+  // Trim "Select Size": the sizes the dialog offers — the Work Order's own Manufacturing Quantity
+  // sizes (Work Order mode), else the Style / Sample Card's own "Select Sizes".
+  const [orderSizes, setOrderSizes] = useState<string[]>([]);
+  const [sizeDialogRowId, setSizeDialogRowId] = useState<string | null>(null);
+  const sizeOptions: string[] = isWorkOrderMode
+    ? orderSizes
+    : (Array.isArray(card?.sizes) ? card.sizes : []).map((s: any) => String(s ?? "").trim()).filter(Boolean);
 
   // Work Order / MA_RecipeItem line (listBom row, or a Transfer-from-Style-Card line of the same
   // shape) → grid row. fabricCode/fabricName/unit have no denormalized column there; they are
@@ -930,6 +944,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
             orderCondition: l.orderCondition || "", condition: l.condition || "", reasonRevision: l.reasonRevision || "",
             dyeingInstruction: l.dyeingInstruction || "", remarks: l.remarks || "", category: l.category || "",
             bodyColor: l.bodyColor || "", printColor: l.printColor || "", dyeingProcess: l.dyeingProcess || "",
+            sizeQuantities: l.lineType === "trim" ? toSizeQuantities(l.sizeQuantities) : [],
           };
         });
       } else {
@@ -940,6 +955,7 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
       else setRows(loadedRows);
       if (isWorkOrderMode) savedSnapshotRef.current = persistedSnapshot(loadedRows);
       setProductionColors(Array.isArray((mfgQty as any)?.byColor) ? (mfgQty as any).byColor : []);
+      setOrderSizes(Array.isArray((mfgQty as any)?.bySize) ? (mfgQty as any).bySize.map((s: any) => String(s?.size ?? "")).filter(Boolean) : []);
       setColors(Array.isArray(colorList) ? colorList : (colorList as any)?.data || []);
       setProcessCards(Array.isArray(pc) ? pc : (pc as any)?.data || []);
       setRouteCards(Array.isArray(routes) ? routes : (routes as any)?.data || []);
@@ -1338,6 +1354,19 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
     // D-classified legacy columns (see UNAVAILABLE_COLS/UNAVAILABLE_TITLE above) — one shared
     // placeholder instead of 12 near-identical cases, always "—", never editable, never sent on
     // save (renderCell never even reaches the switch below for these keys).
+    if (key === "selectSize" && r.lineType === "trim") {
+      const label = sizeQuantitiesLabel(r.sizeQuantities);
+      return (
+        <button
+          type="button" data-select-size-cell
+          className={cn("block h-7 w-full truncate rounded px-2 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", !r.sizeQuantities.length && "text-muted-foreground")}
+          title={r.sizeQuantities.length ? r.sizeQuantities.map((s) => `${s.size}: ${s.quantity}`).join("\n") : "All sizes — click to choose sizes and a quantity per size"}
+          onClick={() => setSizeDialogRowId(r.id)}
+        >
+          {label}
+        </button>
+      );
+    }
     if (UNAVAILABLE_COLS.includes(key)) {
       return <span className="block px-2 text-xs text-muted-foreground/60" title={UNAVAILABLE_TITLE[key] || "Not available — no existing source field or master for this legacy column."}>—</span>;
     }
@@ -2106,6 +2135,23 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
               const resolved = await resolveOrCreateColor(text);
               return resolved.colorCardId;
             }}
+          />
+        );
+      })()}
+
+      {sizeDialogRowId && (() => {
+        const targetRow = rows.find((r) => r.id === sizeDialogRowId);
+        if (!targetRow) return null;
+        return (
+          <SelectSizeDialog
+            open
+            materialLabel={targetRow.fabricCode || targetRow.fabricName || "Trim line"}
+            sizes={sizeOptions}
+            value={targetRow.sizeQuantities}
+            defaultQuantity={targetRow.quantity}
+            sourceLabel={isWorkOrderMode ? "Work Order" : isSampleMode ? "Sample Card" : "Style Card"}
+            onClose={() => setSizeDialogRowId(null)}
+            onSave={(list) => { update(targetRow.id, { sizeQuantities: list }); setSizeDialogRowId(null); }}
           />
         );
       })()}
