@@ -61,7 +61,7 @@ const data = () => {
   const priced = [...s.entries].reverse().find((e) => e.unitPrice != null);
   return { ...s.head, mode: s.mode, modeLabel: s.mode === "in" ? "Manufacturing IN" : "Manufacturing OUT", sizes: ["M", "L"], materialColumns: [], colorCells: {},
     qualityTypes: [{ id: 1, code: "A", name: "A Quality" }], lineOptions: s.mode === "in" ? s.lineOptions : null,
-    defaultUnitPrice: s.mode === "in" ? (priced ? priced.unitPrice : null) : null,
+    defaultUnitPrice: priced ? priced.unitPrice : null,
     entries: s.entries.map((e) => ({ ...e, total: e.sizes.M + e.sizes.L, amount: e.unitPrice == null ? null : (e.sizes.M + e.sizes.L) * e.unitPrice })),
     summary: { color: { color: "NAVY", cells: {}, bySize: { M: q(), L: q() }, totals: q(), byQuality: {} }, grandTotal: { bySize: { M: q(), L: q() }, totals: q(), byQuality: {} } } };
 };
@@ -176,11 +176,19 @@ describe("Order Manufacturing Entry: Line without a plan and price per piece (br
     assert.equal(await page.evaluate(`${rows}[1].querySelector('[data-ome-amount]').textContent`), "200.00");
   });
 
-  it("2. Manufacturing OUT: no Line, no price columns, and no price sent", async () => {
+  it("2. Manufacturing OUT: no Line, but the price per piece and Amount; Save sends the price", async () => {
     await boot(href("out"), fixture({ mode: "out", entries: [] }));
     await page.waitFor(`${rows}.length === 1`, { timeout: 30000, label: "the blank row" });
     const head = await page.evaluate(`[...document.querySelector('table').querySelectorAll('thead th')].map((t) => t.textContent.trim())`);
-    for (const h of ["Line", "Price / Pc", "Amount"]) assert.equal(head.includes(h), false, h);
-    assert.equal(await page.evaluate(`!!document.querySelector('[data-ome-total-amount]')`), false);
+    assert.equal(head.includes("Line"), false, "a line is booked on Manufacturing IN only");
+    for (const h of ["Price / Pc", "Amount"]) assert.ok(head.includes(h), h);
+    await type(sizeInput(0, "L"), "5");
+    await type(`${rows}[0].querySelector('[aria-label="Price per piece"]')`, "4");
+    await page.waitFor(`${rows}[0].querySelector('[data-ome-amount]').textContent === "20.00"`, { timeout: 5000, label: "amount" });
+    await page.click(btn("Save"));
+    await page.waitFor(`(window.__toasts || []).some(([k]) => k === "success")`, { timeout: 8000, label: "saved" });
+    const [put] = await reqs("PUT", "/order-manufacturing/entries$");
+    assert.equal(put.body.mode, "out");
+    assert.deepEqual([put.body.rows[0].unitPrice, put.body.rows[0].lineId, put.body.rows[0].lineProcessId], [4, undefined, undefined], "a price, no line");
   });
 });

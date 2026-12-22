@@ -57,7 +57,7 @@ export interface EntryRowDto {
   lineProcessId?: number | null;
   /** Manufacturing IN only: a production line chosen WITHOUT a TNA plan (lineProcessId null). Left out = unchanged. */
   lineId?: number | null;
-  /** Manufacturing IN only: price per piece -> MA_WorkOrderProduction.UnitPrice (company currency). Left out = unchanged. */
+  /** Price per piece -> MA_WorkOrderProduction.UnitPrice (company currency), every transaction kind. Left out = unchanged. */
   unitPrice?: number | null;
 }
 export interface SaveEntriesDto {
@@ -514,8 +514,8 @@ export class OrderManufacturingService {
       // Planned lines (approved allocations) come first; then, when an entry may name a line without a plan, the other
       // In Use lines of the Production Lines master (planned: false — no plan, balance or efficiency for those entries).
       lineOptions: lines?.options ?? null,
-      // Manufacturing IN: price per piece of the last priced entry of this order and process, offered for a new row.
-      defaultUnitPrice: m === 'in' ? [...entries].reverse().find((e) => e.unitPrice != null)?.unitPrice ?? (await this.lastUnitPrice(workOrderId, processId)) : null,
+      // Price per piece of the last priced entry of this order, process and transaction kind, offered for a new row.
+      defaultUnitPrice: [...entries].reverse().find((e) => e.unitPrice != null)?.unitPrice ?? (await this.lastUnitPrice(workOrderId, processId, def)),
       entries: entries.map(({ variantIdBySize: _v, ...e }) => {
         const f = e.factoryId != null ? names.get(e.factoryId) : undefined;
         const link = lines?.linkOf.get(e.id!);
@@ -621,11 +621,11 @@ export class OrderManufacturingService {
     return { options, linkOf, direct };
   }
 
-  /** Price per piece of the latest priced Manufacturing IN entry of this order and process (any colour). */
-  private async lastUnitPrice(workOrderId: number, processId: number): Promise<number | null> {
+  /** Price per piece of the latest priced entry of this order, process and transaction kind (any colour). */
+  private async lastUnitPrice(workOrderId: number, processId: number, def: { inOut: number; isRepair: number }): Promise<number | null> {
     const [r] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT p."UnitPrice" AS price FROM "MA_WorkOrderProduction" p JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
-      WHERE it."WorkOrderId" = ${workOrderId} AND p."ProcessId" = ${processId} AND p."IsDeleted" = 0 AND p."InOut" = 1 AND COALESCE(p."IsRepair", 0) = 0
+      WHERE it."WorkOrderId" = ${workOrderId} AND p."ProcessId" = ${processId} AND p."IsDeleted" = 0 AND p."InOut" = ${def.inOut} AND COALESCE(p."IsRepair", 0) = ${def.isRepair}
         AND p."UnitPrice" IS NOT NULL
       ORDER BY p."ProductionDate" DESC NULLS LAST, p."RecId" DESC LIMIT 1`);
     return r ? numOrNull(r.price) : null;
@@ -664,10 +664,10 @@ export class OrderManufacturingService {
     const existing = await this.loadEntries(workOrderId, processId, canonicalColor, dto.mode);
     const existingById = new Map(existing.map((e) => [e.id!, e]));
 
-    // Price per piece is entered on Manufacturing IN only; a row that sends none (or another transaction kind) keeps its price.
+    // Price per piece (every transaction kind); a row that sends none keeps its price.
     const incoming = (dto.rows || []).map((r) => {
       const n = this.normalizeRow(r, sizes);
-      if (dto.mode !== 'in' || r?.unitPrice === undefined) n.unitPrice = n.id != null ? existingById.get(n.id)?.unitPrice ?? null : null;
+      if (r?.unitPrice === undefined) n.unitPrice = n.id != null ? existingById.get(n.id)?.unitPrice ?? null : null;
       return n;
     });
     // New entries only for a process the Work Order's Route allows (when it restricts any); entries

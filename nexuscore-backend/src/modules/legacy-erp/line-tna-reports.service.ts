@@ -27,7 +27,7 @@ import { emptyProgress, lineDailyReady, lineDirectReady, lineProgress, lineStatu
 // Entries WITHOUT a plan (migration 20261222000000_line_entry_direct): an Order Manufacturing Entry booked to a line that
 // has no approved allocation for the order (WorkOrderLineActual."lineId", "lineProcessId" NULL). They count in the
 // production and expense figures (D, H, I teams and the Expense report) but never in plan, balance, efficiency or delay.
-// Expense = the entry's pieces × its price per piece (MA_WorkOrderProduction."UnitPrice", entered in Order Manufacturing
+// Expense = the entry's pieces × its price per piece (any transaction kind: IN, OUT, Repair sent / received) (MA_WorkOrderProduction."UnitPrice", entered in Order Manufacturing
 // Entry, company currency); an entry without a price adds no expense and is counted as unpriced.
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -660,7 +660,7 @@ export class LineTnaReportsService {
 
   // ─────────────────────────────── Production Expense ───────────────────────────────
 
-  /** Every Manufacturing IN entry of Order Manufacturing Entry in the date range (production date), with its line (planned,
+  /** Every Order Manufacturing Entry (IN, OUT, Repair sent / received) in the date range (production date), with its line (planned,
    *  without a plan, or none), pieces, price per piece and amount; totals per line, order and process. An entry without a
    *  price is listed and counted as unpriced — it adds no expense. */
   async expense(f: LineReportFilters) {
@@ -670,7 +670,7 @@ export class LineTnaReportsService {
     const j = await this.actualJoins();
     const where: Prisma.Sql[] = [
       Prisma.sql`wo."CompanyId" = ${ctx.legacyCompanyId}`, Prisma.sql`COALESCE(wo."IsDeleted", 0) = 0`, Prisma.sql`p."IsDeleted" = 0`,
-      Prisma.sql`p."InOut" = 1`, Prisma.sql`COALESCE(p."IsRepair", 0) = 0`,
+      Prisma.sql`p."InOut" IN (1, 2)`,
       Prisma.sql`p."ProductionDate" >= ${range.from}::date AND p."ProductionDate" < (${range.to}::date + 1)`,
     ];
     if (f.workOrderIds?.length) where.push(Prisma.sql`it."WorkOrderId" IN (${Prisma.join(f.workOrderIds)})`);
@@ -682,7 +682,7 @@ export class LineTnaReportsService {
         it."WorkOrderId"::int AS "workOrderId", wo."WorkOrderNo" AS "workOrderNo", acc."CurrentAccountName" AS customer,
         p."ProcessId"::int AS "processId", pr."ProcessName" AS "processName", pv.color, f."CurrentAccountName" AS "factoryName",
         l."RecId"::int AS "lineId", l."LineCode" AS "lineCode", l."LineName" AS "lineName", x."lineProcessId" IS NOT NULL AS planned,
-        COALESCE(pv.qty, 0)::float AS qty, p."UnitPrice"::float AS "unitPrice"
+        COALESCE(pv.qty, 0)::float AS qty, p."UnitPrice"::float AS "unitPrice", p."InOut"::int AS "inOut", COALESCE(p."IsRepair", 0)::int AS "isRepair"
       FROM "MA_WorkOrderProduction" p
       JOIN "MA_WorkOrderItem" it ON it."RecId" = p."WorkOrderItemId"
       JOIN "MA_WorkOrder" wo ON wo."RecId" = it."WorkOrderId"
@@ -708,6 +708,7 @@ export class LineTnaReportsService {
         customer: r.customer ?? null, processId: r.processId == null ? null : Number(r.processId), processName: r.processName ?? null, color: r.color ?? null,
         factoryName: r.factoryName ?? null, lineId: r.lineId == null ? null : Number(r.lineId), lineCode: r.lineCode ?? null, lineName: r.lineName ?? null,
         lineKind: r.lineId == null ? 'none' : r.planned ? 'planned' : 'without-plan', qty, unitPrice, amount: amountOf(qty, unitPrice),
+        mode: Number(r.inOut) === 1 ? (Number(r.isRepair) ? 'repair-received' : 'in') : (Number(r.isRepair) ? 'repair-sent' : 'out'),
       };
     });
     type E = (typeof list)[number];
@@ -727,7 +728,11 @@ export class LineTnaReportsService {
     const byProcess = groupBy(list, (r) => String(r.processId)).map((rs) => ({
       processId: rs[0].processId, processName: rs[0].processName, lines: new Set(rs.filter((r) => r.lineId != null).map((r) => r.lineId)).size, ...total(rs),
     })).sort((a, b) => String(a.processName).localeCompare(String(b.processName)));
-    return { today, range, truncated: rows.length > DETAIL_MAX_ROWS, rows: list, byLine, byOrder, byProcess, totals: { ...total(list), orders: byOrder.length, lines: byLine.filter((l) => l.lineId != null).length } };
+    const MODE_ORDER = ['in', 'out', 'repair-sent', 'repair-received'];
+    const MODE_LABEL: Record<string, string> = { in: 'Manufacturing IN', out: 'Manufacturing OUT', 'repair-sent': 'Sent (Repair)', 'repair-received': 'Received (Repair)' };
+    const byMode = groupBy(list, (r) => r.mode).map((rs) => ({ mode: rs[0].mode, modeLabel: MODE_LABEL[rs[0].mode], ...total(rs) }))
+      .sort((a, b) => MODE_ORDER.indexOf(a.mode) - MODE_ORDER.indexOf(b.mode));
+    return { today, range, truncated: rows.length > DETAIL_MAX_ROWS, rows: list, byLine, byOrder, byProcess, byMode, totals: { ...total(list), orders: byOrder.length, lines: byLine.filter((l) => l.lineId != null).length } };
   }
 
   // ─────────────────────────────── A / B / F: line figures for the existing order reports ───────────────────────────────

@@ -36,6 +36,7 @@ const P = (key: string, header: string) => C(key, header, { pct: true, width: 10
 const D = (key: string, header: string) => C(key, header, { date: true, width: 12 });
 const M = (key: string, header: string) => C(key, header, { money: true, width: 14 });
 const LINE_KIND: Record<string, string> = { planned: 'Planned', 'without-plan': 'Without plan', none: 'No line' };
+const MODE: Record<string, string> = { in: 'Manufacturing IN', out: 'Manufacturing OUT', 'repair-sent': 'Sent (Repair)', 'repair-received': 'Received (Repair)' };
 const STATUS: Record<string, string> = { completed: 'Completed', delayed: 'Delayed', 'in-progress': 'In Progress', due: 'Due', planned: 'Planned' };
 const LP_COLS = [C('workOrderNo', 'Order', { width: 14 }), C('customer', 'Customer', { width: 20 }), C('lineCode', 'Line', { width: 10 }),
   C('color', 'Colour'), C('size', 'Size'), N('itemNo', 'Item'), C('processName', 'Process', { width: 20 })];
@@ -181,9 +182,10 @@ export class LineTnaReportsController {
       case 'expense': {
         const sums = [N('entries', 'Entries'), N('qty', 'Pieces'), N('pricedQty', 'Priced Pieces'), M('avgPrice', 'Avg Price / Piece'), M('amount', 'Expense'), N('unpriced', 'Unpriced Entries')];
         return [
-          { name: 'Entries', columns: [D('date', 'Date'), C('documentNo', 'Document No'), C('workOrderNo', 'Order'), C('customer', 'Customer', { width: 20 }), C('processName', 'Process', { width: 20 }),
+          { name: 'Entries', columns: [D('date', 'Date'), C('modeText', 'Transaction', { width: 18 }), C('documentNo', 'Document No'), C('workOrderNo', 'Order'), C('customer', 'Customer', { width: 20 }), C('processName', 'Process', { width: 20 }),
             C('color', 'Colour'), C('factoryName', 'Factory', { width: 18 }), C('lineCode', 'Line'), C('lineKindText', 'Line Plan'), N('qty', 'Pieces'), M('unitPrice', 'Price / Piece'), M('amount', 'Amount')],
-            rows: d.rows.map((x: any) => ({ ...x, lineKindText: LINE_KIND[x.lineKind] ?? x.lineKind })) },
+            rows: d.rows.map((x: any) => ({ ...x, modeText: MODE[x.mode] ?? x.mode, lineKindText: LINE_KIND[x.lineKind] ?? x.lineKind })) },
+          { name: 'By transaction', columns: [C('modeLabel', 'Transaction', { width: 20 }), ...sums], rows: d.byMode },
           { name: 'By line', columns: [C('lineCode', 'Line'), C('lineName', 'Line Name', { width: 20 }), N('orders', 'Orders'), ...sums, N('withoutPlanQty', 'Pieces without Plan')],
             rows: d.byLine.map((x: any) => ({ ...x, lineCode: x.lineCode ?? '(no line)' })) },
           { name: 'By order', columns: [C('workOrderNo', 'Order'), C('customer', 'Customer', { width: 20 }), N('lines', 'Lines'), ...sums], rows: d.byOrder },

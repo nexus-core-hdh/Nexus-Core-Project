@@ -201,15 +201,16 @@ const REPORTS = {
       summary: { delayed: 1, behindPlan: 0, pastDelivery: 1, delayDays: 6, orders: 1, lines: 1 } },
     "expense": { today: "2026-12-21", range: { from: "2026-11-22", to: "2026-12-21" }, truncated: false,
       rows: [
-        { id: 501, date: "2026-12-20", documentNo: "D-1", workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 3, lineCode: "L3", lineName: "Line 3", lineKind: "without-plan", qty: 40, unitPrice: 12.5, amount: 500 },
-        { id: 502, date: "2026-12-19", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 1, lineCode: "L1", lineName: "Line 1", lineKind: "planned", qty: 100, unitPrice: 10, amount: 1000 },
-        { id: 503, date: "2026-12-18", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: null, lineCode: null, lineName: null, lineKind: "none", qty: 3, unitPrice: null, amount: null },
+        { id: 501, date: "2026-12-20", documentNo: "D-1", workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 3, lineCode: "L3", lineName: "Line 3", lineKind: "without-plan", qty: 40, unitPrice: 12.5, amount: 500, mode: "in" },
+        { id: 502, date: "2026-12-19", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: 1, lineCode: "L1", lineName: "Line 1", lineKind: "planned", qty: 100, unitPrice: 10, amount: 1000, mode: "in" },
+        { id: 503, date: "2026-12-18", documentNo: null, workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", processId: 3, processName: "Sewing", color: "NAVY", factoryName: null, lineId: null, lineCode: null, lineName: null, lineKind: "none", qty: 3, unitPrice: null, amount: null, mode: "out" },
       ],
       byLine: [
         { lineId: 1, lineCode: "L1", lineName: "Line 1", orders: 1, entries: 1, qty: 100, pricedQty: 100, amount: 1000, unpriced: 0, avgPrice: 10, withoutPlanQty: 0 },
         { lineId: 3, lineCode: "L3", lineName: "Line 3", orders: 1, entries: 1, qty: 40, pricedQty: 40, amount: 500, unpriced: 0, avgPrice: 12.5, withoutPlanQty: 40 },
         { lineId: null, lineCode: null, lineName: null, orders: 1, entries: 1, qty: 3, pricedQty: 0, amount: 0, unpriced: 1, avgPrice: null, withoutPlanQty: 0 },
       ],
+      byMode: [{ mode: "in", modeLabel: "Manufacturing IN", entries: 2, qty: 140, pricedQty: 140, amount: 1500, unpriced: 0, avgPrice: 10.7143 }, { mode: "out", modeLabel: "Manufacturing OUT", entries: 1, qty: 3, pricedQty: 0, amount: 0, unpriced: 1, avgPrice: null }],
       byOrder: [{ workOrderId: 10, workOrderNo: "WO-10", customer: "Acme", lines: 2, entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143 }],
       byProcess: [{ processId: 3, processName: "Sewing", lines: 2, entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143 }],
       totals: { entries: 3, qty: 143, pricedQty: 140, amount: 1500, unpriced: 1, avgPrice: 10.7143, orders: 1, lines: 2 } },
@@ -585,6 +586,8 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     assert.match(entries, /Without plan/);
     assert.match(entries, /Planned/);
     assert.match(entries, /1,000\.00/);
+    assert.match(entries, /Manufacturing OUT/);
+    assert.match(await page.evaluate(`document.querySelector('[data-report-table="expense-modes"]').innerText`), /Manufacturing IN[\s\S]*1,500\.00[\s\S]*Manufacturing OUT/);
     // Sort the entries by Amount: the unpriced one goes last either way.
     await page.click(`document.querySelector('[data-report-table="expense-entries"] [aria-label="Sort by Amount"]')`);
     assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-report-table="expense-entries"] [data-report-row]')].pop().getAttribute('data-report-row')`), "503");

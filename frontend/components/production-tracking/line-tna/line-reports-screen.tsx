@@ -28,11 +28,12 @@ export const LINE_REPORT_TABS: { key: LineReportKey; letter: string; title: stri
   { key: "delays", letter: "G", title: "Delays & Bottlenecks", hint: "Line processes past their planned end or behind their plan, and the processes where work piles up." },
   { key: "efficiency", letter: "H", title: "Line Efficiency", hint: "Good against planned in the period, quality, rework, downtime and capacity utilisation per line." },
   { key: "people", letter: "I", title: "Employee & Team", hint: "Output, quality and efficiency per employee (from the daily actuals), team and supervisor." },
-  { key: "expense", letter: "J", title: "Production Expense", hint: "Every Manufacturing IN entry of the period: pieces × price per piece (entered in Order Manufacturing Entry), per line, order and process. Entries without a price add nothing and are counted as unpriced." },
+  { key: "expense", letter: "J", title: "Production Expense", hint: "Every Order Manufacturing Entry of the period (IN, OUT, Repair): pieces × price per piece, per transaction, line, order and process. Entries without a price add nothing and are counted as unpriced." },
 ];
 const RANGED: LineReportKey[] = ["process-detail", "plan-vs-actual", "efficiency", "people", "expense"];
 export const fmtMoney = (n: number | null | undefined) => (n == null ? "—" : n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const LINE_KIND: Record<string, string> = { planned: "Planned", "without-plan": "Without plan", none: "No line" };
+const MODE_LABEL: Record<string, string> = { in: "Manufacturing IN", out: "Manufacturing OUT", "repair-sent": "Sent (Repair)", "repair-received": "Received (Repair)" };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const day = (offset = 0) => { const d = new Date(); d.setDate(d.getDate() + offset); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -479,8 +480,13 @@ function Expense({ d }: { d: any }) {
         <Stat label="Avg Price / Pc" value={fmtMoney(t.avgPrice)} /><Stat label="Entries" value={t.entries} />
         <Stat label="Lines" value={t.lines} /><Stat label="Unpriced entries" value={t.unpriced} tone={t.unpriced ? "bad" : undefined} />
       </div>
-      <Section title="By line" note={`${fmtDate(d.range.from)} – ${fmtDate(d.range.to)} · amounts in company currency · Avg price = expense ÷ priced pieces`}>
-        <ReportTable name="expense-lines" rows={d.byLine} rowKey={(r) => r.lineId ?? "none"} empty="No Manufacturing IN entries in this period." maxHeight="40vh" cols={[
+      <Section title="By transaction" note={`${fmtDate(d.range.from)} – ${fmtDate(d.range.to)} · amounts in company currency · Avg price = expense ÷ priced pieces`}>
+        <ReportTable name="expense-modes" rows={d.byMode ?? []} rowKey={(r) => r.mode} empty="No entries in this period." maxHeight="30vh" cols={[
+          { key: "modeLabel", header: "Transaction", className: "font-medium" }, ...sums,
+        ]} />
+      </Section>
+      <Section title="By line" note="Lines are booked on Manufacturing IN; other transactions show under No line.">
+        <ReportTable name="expense-lines" rows={d.byLine} rowKey={(r) => r.lineId ?? "none"} empty="No entries in this period." maxHeight="40vh" cols={[
           { key: "lineCode", header: "Line", className: "font-medium", cell: (r) => (r.lineId == null ? <span className="italic text-muted-foreground">No line</span> : r.lineCode) },
           { key: "lineName", header: "Name" }, { key: "orders", header: "Orders", num: true }, ...sums,
           { key: "withoutPlanQty", header: "Pieces w/o Plan", num: true, cell: (r) => (r.withoutPlanQty ? fmtNum(r.withoutPlanQty) : "") },
@@ -498,7 +504,8 @@ function Expense({ d }: { d: any }) {
       </Section>
       <Section title="Entries">
         <ReportTable name="expense-entries" rows={d.rows} rowKey={(r) => r.id} empty="No Manufacturing IN entries in this period." cols={[
-          { key: "date", header: "Date", cell: (r) => fmtDate(r.date), className: "whitespace-nowrap" }, { key: "documentNo", header: "Doc No" },
+          { key: "date", header: "Date", cell: (r) => fmtDate(r.date), className: "whitespace-nowrap" },
+          { key: "mode", header: "Transaction", cell: (r) => MODE_LABEL[r.mode] ?? r.mode ?? "—", className: "whitespace-nowrap" }, { key: "documentNo", header: "Doc No" },
           { key: "workOrderNo", header: "Order", className: "whitespace-nowrap font-medium" }, { key: "processName", header: "Process" }, { key: "color", header: "Colour" },
           { key: "factoryName", header: "Factory" },
           { key: "lineCode", header: "Line", cell: (r) => r.lineCode ?? "—" },

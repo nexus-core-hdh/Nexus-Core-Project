@@ -10,8 +10,8 @@
 // colour) first, then the other In Use lines of the Production Lines master marked "(without plan)" — an entry booked
 // to one of those counts as that line's production and expense but has no plan / efficiency. The Line column books the
 // SAME entry to a line (no second entry in Line Daily Production). Optional; a single approved line is preselected.
-// Manufacturing IN also has the price per piece (MA_WorkOrderProduction.UnitPrice) and its Amount (pieces × price);
-// a new row is offered the last price used for this order and process.
+// Every transaction kind (IN, OUT, Repair sent / received) has the price per piece (MA_WorkOrderProduction.UnitPrice)
+// and its Amount (pieces × price); a new row is offered the last price used for this order, process and kind.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkspaceRecordLabel } from "@/hooks/use-workspace-tab-title";
@@ -160,7 +160,7 @@ export default function ManufacturingEntryPage() {
 
   // The Line column: Manufacturing IN with Line-wise TNA set up and at least one line for this process / colour.
   const showLine = !!data?.lineOptions && (data.lineOptions.length > 0 || data.entries.some((e) => lineKeyOf(e) !== ""));
-  const showPrice = mode === "in";
+  const showPrice = true;
   const money = (n: number) => round(n, "amount").toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const rowTotal = (r: Draft) => (data ? data.sizes.reduce((a, s) => a + (Number(r.sizes[s]) || 0), 0) : 0);
   const rowAmount = (r: Draft) => (r.unitPrice === "" ? null : round(rowTotal(r) * Number(r.unitPrice), "amount"));

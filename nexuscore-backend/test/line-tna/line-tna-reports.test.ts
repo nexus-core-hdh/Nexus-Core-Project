@@ -398,14 +398,27 @@ describe('Line-wise reports and TNA dashboard (test database)', () => {
     await save([{ id: e40.id, date: '2026-11-10', sizes: { M: 40 } }]);
     const now = (await rows()).entries.find((e: any) => e.id === e40.id);
     assert.deepEqual([now.unitPrice, now.lineId, now.amount], [15, lines.L3, 600]);
-    // 5. Refusals: a planned line chosen without its plan, an unknown line, a negative price; a price on OUT is not taken.
+    // 5. Refusals: a planned line chosen without its plan, an unknown line, a negative price, a line on OUT.
     await assert.rejects(save([{ ...now, lineId: lines.L1 }]), /choose the planned line/);
     await assert.rejects(save([{ ...now, lineId: 99999999 }]), /not a production line of this company/);
     await assert.rejects(save([{ ...now, unitPrice: -1 }]), /Unit Price/);
     await assert.rejects(save([{ date: '2026-11-12', sizes: { M: 1 }, lineId: lines.L3 }], [], 'out'), /only be chosen on a Manufacturing IN/);
+    // OUT and Repair take a price too (each kind offers its own last price); the Expense report shows them by transaction.
     const out = await save([{ date: '2026-11-12', sizes: { M: 2 }, unitPrice: 9 }], [], 'out');
-    assert.equal(out.entries.find((e: any) => e.total === 2).unitPrice, null);
-    assert.equal(out.defaultUnitPrice, null);
+    const e2 = out.entries.find((e: any) => e.total === 2);
+    assert.deepEqual([e2.unitPrice, e2.amount, out.defaultUnitPrice], [9, 18, 9]);
+    assert.equal(e2.lineProcessId, undefined, 'still no line on OUT');
+    const rs = await save([{ date: '2026-11-12', sizes: { L: 4 }, unitPrice: 3 }], [], 'repair-sent');
+    assert.equal(rs.entries.find((e: any) => e.total === 4).amount, 12);
+    assert.equal((await rows('repair-received')).defaultUnitPrice, null, 'no price yet for that kind');
+    const ex = await asA(() => rep.expense(NOV()));
+    assert.deepEqual([ex.rows.find((r: any) => r.id === e2.id)!.mode, ex.rows.find((r: any) => r.id === e2.id)!.amount], ['out', 18]);
+    assert.equal(ex.byMode.find((m: any) => m.mode === 'out')!.amount, 18);
+    assert.equal(ex.byMode.find((m: any) => m.mode === 'repair-sent')!.amount, 12);
+    assert.equal(ex.totals.amount, Math.round(ex.byMode.reduce((t: number, m: any) => t + m.amount, 0) * 100) / 100);
+    // Leaving the price out of an OUT save keeps it.
+    await save([{ id: e2.id, date: '2026-11-12', sizes: { M: 2 } }], [], 'out');
+    assert.equal((await rows('out')).entries.find((e: any) => e.id === e2.id).unitPrice, 9);
     // 6. A blank trailing row that carries only the offered price is not saved.
     const before = (await rows()).entries.length;
     await save([{ unitPrice: 15, sizes: {} }]);

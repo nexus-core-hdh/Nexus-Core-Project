@@ -194,14 +194,14 @@ Order Manufacturing Entry, Manufacturing IN:
 Price / Pc:
 - The price is stored in the entry's own legacy column `MA_WorkOrderProduction."UnitPrice"`, which was unused until now. No new price column was added.
 - Amount = pieces × price, shown per row and as a total.
-- A new row is offered the last price used for this order and process. A blank row that carries only the offered price is not saved.
-- Price is entered on Manufacturing IN only. Other transaction kinds keep whatever price they have.
+- A new row is offered the last price used for this order, process and transaction kind. A blank row that carries only the offered price is not saved.
+- Price is entered on every transaction kind (IN, OUT, Sent / Received Repair; extended 2026-12-22 at the user's request). The Line column stays Manufacturing IN only.
 - Price and Amount are in the audit snapshot.
 
 Reports:
 - Entries without a plan count in D (Process Detail, marked "Without plan"), H (the line's good, "Good w/o Plan", Expense, Cost / Pc) and I (teams, using the line's own team).
 - They never count in plan, balance, efficiency, delay, Gantt or the dashboard plan figures.
-- A new report, **J. Production Expense**, lists every Manufacturing IN entry in the period with its line (planned, without plan, or none), pieces, price and amount. It totals these per line, order and process. Entries without a price are counted as unpriced. It has an Excel export.
+- A new report, **J. Production Expense**, lists every Order Manufacturing Entry in the period (IN, OUT and Repair, shown per entry as its Transaction) with its line (planned, without plan, or none), pieces, price and amount. It totals these per transaction, line, order and process. Entries without a price are counted as unpriced. It has an Excel export.
 
 Tests: `test:line-tna` (43), `test:line-tna-browser` (13), `test:om-entry-line-browser` (2, new).
 
