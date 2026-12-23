@@ -784,22 +784,22 @@ export const legacyErpApi = {
     // Fabric/Yarn Requirements — reuses the Work Order's own BOM (fabric) and Fabric Card Yarn
     // Recipe (yarn) as its data source; see fabric-yarn-requirements.service.ts.
     requirements: {
-      getGrid: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements?type=${type}`),
-      getSaved: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/saved?type=${type}`),
-      getTotal: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/total?type=${type}`),
+      getGrid: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements?type=${type}`),
+      getSaved: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/saved?type=${type}`),
+      getTotal: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/total?type=${type}`),
       // Real (regardless-of-IsDeleted) existence check on MA_Requirement — lets the Requirements
       // screen's own reload tell "never saved" apart from "saved, then explicitly Delete/Delete-All'd"
       // instead of silently falling back to a live BOM/Recipe preview of what was just deleted.
-      hasHistory: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/has-history?type=${type}`),
+      hasHistory: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/has-history?type=${type}`),
       getManufacturingQuantity: (workOrderId: number) => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/manufacturing-quantity`),
       // Which BOM Calculate uses (the Work Order's own copy or the Style Card's live BOM) and how
       // it differs from the Style Card's current BOM; refreshBomFromStyleCard replaces the Work
       // Order's own lines of that type with the Style Card's current ones.
-      getBomSource: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/bom-source?type=${type}`),
-      refreshBomFromStyleCard: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/refresh-bom-from-style-card?type=${type}`, {}),
+      getBomSource: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/bom-source?type=${type}`),
+      refreshBomFromStyleCard: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/refresh-bom-from-style-card?type=${type}`, {}),
       // Multi-Color BOM mapping validation — additive, non-fatal warnings only (see the service's
       // own comment on why Calculate/Save never throw for this).
-      getMappingWarnings: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/mapping-warnings?type=${type}`),
+      getMappingWarnings: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/mapping-warnings?type=${type}`),
       // inventoryId/colorCardId optional — when passed (clicking a specific item on the
       // Requirements/Total Requirements grid), scopes receipts down to exactly that material.
       // exactColor (Fabric Planning) — a row without a Material Color lists only receipts without one.
@@ -811,30 +811,30 @@ export const legacyErpApi = {
         const q = qs.toString();
         return api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/transactions${q ? `?${q}` : ""}`);
       },
-      calculate: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/calculate?type=${type}`, {}),
-      save: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/save?type=${type}`, {}),
+      calculate: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/calculate?type=${type}`, {}),
+      save: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/save?type=${type}`, {}),
       // Requirement locking — real, persistent, database-enforced (MA_WorkOrder's own per-type
       // lock-flag columns; see fabric-yarn-requirements.service.ts). Scoped per Work Order AND per
       // Requirement type, matching the existing 3 independent column triples.
-      getLockStatus: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/lock-status?type=${type}`),
-      lock: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/lock?type=${type}`, {}),
-      unlock: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/unlock?type=${type}`, {}),
+      getLockStatus: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.get(`/legacy-erp/work-orders/${workOrderId}/requirements/lock-status?type=${type}`),
+      lock: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/lock?type=${type}`, {}),
+      unlock: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/unlock?type=${type}`, {}),
       // Deletes exactly ONE saved Requirement record — recordId is a real MA_Requirement.RecId
       // (getSaved's own `id` field), never a bulk "delete everything of this type" call.
-      deleteRecord: (workOrderId: number, type: "fabric" | "trim" | "yarn", recordId: number | string) => api.delete(`/legacy-erp/work-orders/${workOrderId}/requirements/${recordId}?type=${type}`),
+      deleteRecord: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn", recordId: number | string) => api.delete(`/legacy-erp/work-orders/${workOrderId}/requirements/${recordId}?type=${type}`),
       // Scoped to exactly ONE Requirement type (whichever screen/tab this is called from) — never
       // deletes the other two types' records. See the backend's own comment on why this used to
       // be a bug (deleted all three types at once regardless of `type`).
-      deleteAll: (workOrderId: number, type: "fabric" | "trim" | "yarn") => api.delete(`/legacy-erp/work-orders/${workOrderId}/requirements/all?type=${type}`),
+      deleteAll: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.delete(`/legacy-erp/work-orders/${workOrderId}/requirements/all?type=${type}`),
       // Manual Material Color selection on this screen (Fabric/Trim only) — lineId is a live
       // requirement row's own `id` (a real MA_RecipeItem.id when the Work Order already owns this
       // lineType's BOM, or a StyleBomLine.id while still on the Style Card fallback; the backend
       // transparently promotes the fallback into a real, independently-editable BOM line on first edit).
-      setMaterialColor: (workOrderId: number, type: "fabric" | "trim", lineId: string | number, colorCardId: string | null) =>
+      setMaterialColor: (workOrderId: number, type: "fabric" | "trim" | "ornament", lineId: string | number, colorCardId: string | null) =>
         api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/material-color?type=${type}`, { lineId: String(lineId), colorCardId }),
       // Manual Consumption edit (this BOM line's own per-unit Quantity) — same fallback-promotion
       // rules as setMaterialColor above.
-      setConsumption: (workOrderId: number, type: "fabric" | "trim", lineId: string | number, quantity: number) =>
+      setConsumption: (workOrderId: number, type: "fabric" | "trim" | "ornament", lineId: string | number, quantity: number) =>
         api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/consumption?type=${type}`, { lineId: String(lineId), quantity }),
     },
   },

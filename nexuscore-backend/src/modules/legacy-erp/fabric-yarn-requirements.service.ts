@@ -29,14 +29,18 @@ import { readSizeQuantities, takesSizes } from './bom-size-quantities.util';
 // values below are a new, explicit convention this file introduces (documented, not inferred),
 // matching the same 1-based-per-lineType style work-order.service.ts's own
 // RECIPE_TYPE_BY_LINE_TYPE uses. Trim added as 3 (not 2, to avoid disturbing the already-shipped
-// Yarn=2 meaning) rather than reassigning existing values.
-export const REQUIREMENT_TYPE = { fabric: 1, yarn: 2, trim: 3 } as const;
+// Yarn=2 meaning) rather than reassigning existing values. Ornament added as 4 (2026-12-23,
+// user-confirmed: calculated like Trim — one row per line against the whole Will-Be-Cut).
+export const REQUIREMENT_TYPE = { fabric: 1, yarn: 2, trim: 3, ornament: 4 } as const;
 export type RequirementTab = keyof typeof REQUIREMENT_TYPE;
 // The Requirements-grid tabs that map directly onto an existing Work Order BOM lineType (see
 // work-order.service.ts's own BomLineType/RECIPE_TYPE_BY_LINE_TYPE) — i.e. everything except
 // "yarn", which instead explodes Fabric rows through their own Yarn Recipe (see
 // getYarnRequirements below).
-type DirectBomTab = Extract<RequirementTab, 'fabric' | 'trim'>;
+type DirectBomTab = Extract<RequirementTab, 'fabric' | 'trim' | 'ornament'>;
+// Trim and Ornament: no Production Color dependence — one row per line against the whole order.
+const isWholeOrderTab = (t: string) => t === 'trim' || t === 'ornament';
+const TAB_LABEL: Record<RequirementTab, string> = { fabric: 'Fabric', yarn: 'Yarn', trim: 'Trim', ornament: 'Ornament' };
 
 const REQUIREMENT_TABLE = 'MA_Requirement';
 
@@ -683,7 +687,8 @@ export class FabricYarnRequirementsService {
       // Color. Fabric (and Yarn, exploded from Fabric) keep the colour-wise scopes.
       // "Select Size": only the chosen sizes, each at its own quantity, within each scope (sizeScope).
       type Scope = { quantity: number; matchedColor: string | null; raw?: number; consumption?: number; sizes?: any[] };
-      const baseScopes: Scope[] = lineType === 'trim'
+      // ORNAMENT (2026-12-23, user-confirmed): the same rule as Trim.
+      const baseScopes: Scope[] = isWholeOrderTab(lineType)
         ? [{ quantity: mfgQty.total, matchedColor: null }]
         : this.resolveApplicableQuantityScopes(l.variant2, l.colorCardId, mfgQty);
       const scopes: Scope[] = baseScopes.map((s) => this.sizeScope(l, s, mfgQty) ?? s);
@@ -928,7 +933,7 @@ export class FabricYarnRequirementsService {
   // Public — surfaced as its own endpoint (additive, does not change any existing response shape)
   // so the frontend can show a warning banner before/alongside Calculate without risking any
   // existing caller of getMaterialRequirements/getYarnRequirements/getTotalRequirements.
-  private async buildSizeWarnings(lines: any[], mfgQty: { bySize: Map<string, number>; hasAny: boolean }, kind: 'Trim' | 'Fabric'): Promise<string[]> {
+  private async buildSizeWarnings(lines: any[], mfgQty: { bySize: Map<string, number>; hasAny: boolean }, kind: string): Promise<string[]> {
     if (!mfgQty.hasAny) return [];
     const names = await this.resolveInventoryNames(lines.map((l: any) => l.inventoryId));
     const warnings: string[] = [];
@@ -959,8 +964,8 @@ export class FabricYarnRequirementsService {
     const lines = await this.resolveRequirementBomLines(workOrderId, tab);
     // Trim has no Production Color mapping (one row per line against the whole order), so no colour
     // warnings — but a "Select Size" size this Work Order doesn't have is charged 0, so it is listed.
-    const sizeWarnings = await this.buildSizeWarnings(lines, mfgQty, tab === 'trim' ? 'Trim' : 'Fabric');
-    const colorWarnings = tab === 'trim' ? sizeWarnings : [...(await this.buildMappingWarnings(lines, mfgQty)), ...sizeWarnings];
+    const sizeWarnings = await this.buildSizeWarnings(lines, mfgQty, TAB_LABEL[tab]);
+    const colorWarnings = isWholeOrderTab(tab) ? sizeWarnings : [...(await this.buildMappingWarnings(lines, mfgQty)), ...sizeWarnings];
     const { unresolvedIds, ambiguousIds } = await this.resolveRequirementUnits(lines.map((l: any) => l.inventoryId));
     const unitWarnings = this.buildUnitWarnings(lines.map((l: any) => ({ inventoryId: l.inventoryId, inventoryCode: null })), unresolvedIds, ambiguousIds);
     return [...colorWarnings, ...unitWarnings];
@@ -1369,11 +1374,14 @@ export class FabricYarnRequirementsService {
       ? { isLocked: Prisma.raw('"IsYRequirementLocked"'), lockedAt: Prisma.raw('"YRequirementLockedAt"'), lockedBy: Prisma.raw('"YRequirementLockedBy"') }
       : tab === 'trim'
       ? { isLocked: Prisma.raw('"IsTRequirementLocked"'), lockedAt: Prisma.raw('"TRequirementLockedAt"'), lockedBy: Prisma.raw('"TRequirementLockedBy"') }
+      // Ornament's own lock (migration 20261223010000) — never shares Trim's.
+      : tab === 'ornament'
+      ? { isLocked: Prisma.raw('"IsORequirementLocked"'), lockedAt: Prisma.raw('"ORequirementLockedAt"'), lockedBy: Prisma.raw('"ORequirementLockedBy"') }
       : { isLocked: Prisma.raw('"IsRequirementLocked"'), lockedAt: Prisma.raw('"RequirementLockedAt"'), lockedBy: Prisma.raw('"RequirementLockedBy"') };
   }
 
   private tabLabel(tab: RequirementTab) {
-    return tab === 'yarn' ? 'Yarn' : tab === 'trim' ? 'Trim' : 'Fabric';
+    return TAB_LABEL[tab];
   }
 
   // Mirrors RolesGuard's own permission-check query (Role -> RolePermission -> Permission via

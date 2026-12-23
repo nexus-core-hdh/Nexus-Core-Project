@@ -200,3 +200,32 @@ describe('Fabric BOM "Select Size" — sizes within each Production Color, and Y
     await assert.rejects(requirements.setConsumptionForLine(wo, 'fabric', String(own[0].id), 5, 1, 'u1'), /quantity per size/);
   });
 });
+
+describe('Ornament Requirements (user-confirmed 2026-12-23: calculated like Trim)', () => {
+  test('one row per line against the whole order, sizes honoured, own type 4, own lock, Trim untouched', async () => {
+    const { wo } = await world();
+    const bead = await one(Prisma.sql`INSERT INTO "IM_Item" ("CompanyId", "InventoryCode", "InventoryName", "AccessCode", "IsDeleted") VALUES (1, ${uniq('BEAD')}, 'Bead', 'ORNAMENT', 0) RETURNING "RecId" as id`);
+    // Variant-2 Red is NOT on the order (Navy only) — Ornament, like Trim, ignores Production Color.
+    await http('PUT', `/${wo}/bom/ornament`, [
+      { inventoryId: bead, variant1: 'FRONT', variant2: 'Red', quantity: 2 },
+      { inventoryId: bead, variant1: 'BACK', quantity: 9, sizeQuantities: [{ size: '2Y', quantity: 1 }, { size: '9Y', quantity: 1 }] },
+    ]);
+    const rows = await requirements.getMaterialRequirements(wo, 'ornament', { requirements: true });
+    // FRONT: 600 pcs × 2 = 1200. BACK: 2Y 100 × 1 = 100 (9Y not on the order → 0).
+    assert.deepEqual(rows.map((r: any) => [r.variant1, r.applicableQuantity, r.quantity]), [['FRONT', 600, 1200], ['BACK', 100, 100]]);
+    const warnings = await requirements.getMappingWarnings(wo, 'ornament');
+    assert.ok(warnings.some((w) => /^Ornament .*9Y/.test(w)), JSON.stringify(warnings));
+    assert.ok(!warnings.some((w) => /Red/.test(w)), 'no colour warnings for Ornament');
+
+    await requirements.save(wo, 'ornament', 1, 'u1');
+    const saved = await prisma.$queryRaw<any[]>`SELECT r."RequirementType" t, SUM(r."Quantity")::float q FROM "MA_Requirement" r JOIN "MA_WorkOrderItem" i ON i."RecId" = r."WorkOrderItemId" WHERE i."WorkOrderId" = ${wo} AND r."IsDeleted" = 0 GROUP BY 1`;
+    assert.deepEqual(saved.map((s) => [Number(s.t), s.q]), [[4, 1300]]);
+    assert.equal(await requirements.hasSavedHistory(wo, 'trim'), false, 'Trim keeps its own records');
+
+    // Ornament's own lock: locking it never locks Trim.
+    await requirements.lockRequirement(wo, 'ornament', 'u1');
+    assert.equal((await requirements.getLockStatus(wo, 'ornament', 'u1') as any).isLocked, true);
+    assert.equal((await requirements.getLockStatus(wo, 'trim', 'u1') as any).isLocked, false);
+    await assert.rejects(requirements.save(wo, 'ornament', 1, 'u1'), /lock/i);
+  });
+});

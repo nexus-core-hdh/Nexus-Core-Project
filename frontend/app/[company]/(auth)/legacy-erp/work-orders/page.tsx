@@ -1493,12 +1493,13 @@ export default function WorkOrderPage() {
   // the destination tab's own persisted href correctly in sync from the moment it's first opened —
   // the same mechanism this screen's own Save/Copy/Edit fixes already rely on, so this can't
   // reintroduce that class of stale-href bug.
-  const REQUIREMENT_TYPES: { type: "fabric" | "yarn" | "trim"; label: string }[] = [
+  const REQUIREMENT_TYPES: { type: "fabric" | "yarn" | "trim" | "ornament"; label: string }[] = [
     { type: "fabric", label: "Fabric Requirements" },
     { type: "yarn", label: "Yarn Requirements" },
     { type: "trim", label: "Trim Requirements" },
+    { type: "ornament", label: "Ornament Requirements" },
   ];
-  const openRequirements = (type: "fabric" | "yarn" | "trim", label: string) => {
+  const openRequirements = (type: "fabric" | "yarn" | "trim" | "ornament", label: string) => {
     if (!woId) return;
     navigateOrOpenTab(router, `/legacy-erp/fabric-yarn-requirements?type=${type}&id=${woId}`, { title: label });
   };

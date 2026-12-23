@@ -35,7 +35,7 @@ const STUBS = {
       workOrders: loose({
         get: () => out({ id: 249, workOrderNo: "W/O-000216", styleCardId: null }),
         requirements: loose({
-          getSaved: () => out(window.__req.saved),
+          getSaved: (_id, type) => ((window.__types = window.__types || []).push(type), out(window.__req.saved)),
           hasHistory: () => out(true),
           getTransactions: () => out([]),
           getManufacturingQuantity: () => out(window.__req.mfg),
@@ -50,10 +50,10 @@ const STUBS = {
   "@/lib/api": `exports.settingsApi = { getCurrentSettings: async () => ({ tablePreferences: {} }), updateCurrentSettings: async () => ({}) };`,
   "@/lib/auth": `exports.getCurrentUser = () => ({ id: "u1", name: "Tester" }); exports.getAuthToken = () => "t";`,
   "@/lib/app-navigation": `exports.useRouter = () => ({ push() {}, replace() {}, back() {} }); exports.usePathname = () => "/legacy-erp/fabric-yarn-requirements"; exports.useSelectedLayoutSegments = () => null;`,
-  "@/hooks/use-workspace-search-params": `const p = new URLSearchParams("type=trim&id=249"); exports.useWorkspaceSearchParams = () => p;`,
+  "@/hooks/use-workspace-search-params": `const p = new URLSearchParams(window.__reqQuery || "type=trim&id=249"); exports.useWorkspaceSearchParams = () => p;`,
   "@/components/layout/workspace/workspace-tab-context": `exports.useWorkspaceTabContext = () => null;`,
   "@/lib/store/workspace-store": `const s = { closeTab() {}, tabs: [], activeKey: null }; exports.useWorkspaceStore = (sel) => (sel ? sel(s) : s);`,
-  "@/hooks/use-workspace-tab-title": `exports.useWorkspaceTabTitle = () => {};`,
+  "@/hooks/use-workspace-tab-title": `exports.useWorkspaceTabTitle = (t) => { window.__title = t; };`,
   "@/lib/workspace/navigate": `exports.navigateOrOpenTab = () => {};`,
   "@/hooks/use-decimal-parameters": `const api = { round: (v) => Math.round(Number(v) * 1e4) / 1e4, format: (v) => String(v), ensureLoaded: () => {}, refresh: () => {}, loaded: true, loading: false };
     exports.useDecimalParameters = () => api;`,
@@ -63,6 +63,7 @@ const STUBS = {
 
 const browser = findBrowser();
 let page;
+const pageHtml = (css, js, query) => `<!doctype html><meta charset="utf-8"><style>${css.replace(/<\/style/g, "<\\/style")}</style><body><div id="root"></div><script>window.__req = ${JSON.stringify(REQ)}; window.__reqQuery = ${JSON.stringify(query)};</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`;
 
 describe("Requirements screen: Select Size sizes", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
   before(async () => {
@@ -95,5 +96,21 @@ describe("Requirements screen: Select Size sizes", { skip: browser ? false : "no
 
   it("Production Quantities lists Will-Be-Cut by size", async () => {
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-mfg-sizes] span.rounded-full')].map((c) => c.textContent.trim())`), ["3Y: 1,116", "4Y: 1,484", "5Y: 1,532"]);
+  });
+});
+
+// Ornament Requirements (2026-12-23): the same screen, ?type=ornament — its own title and its own type on every call.
+describe("Requirements screen: Ornament", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  let orn;
+  before(async () => {
+    const js = bundle(path.join(FRONTEND, "scripts", "fixtures", "requirements-sizes.harness.tsx"), { stubs: STUBS });
+    orn = await openPage(pageHtml("", js, "type=ornament&id=249"), { width: 1450, height: 900 });
+    await orn.waitFor(`document.querySelectorAll('[data-req-sizes]').length === 2`, { timeout: 20000, label: "ornament requirements loaded" });
+  });
+  after(async () => { await orn?.close(); });
+  it("opens as Ornament Requirements and asks the server for type=ornament", async () => {
+    assert.equal(await orn.evaluate(`window.__title`), "Ornament Requirements - W/O-000216");
+    assert.deepEqual([...new Set(await orn.evaluate(`window.__types`))], ["ornament"]);
+    assert.deepEqual(await orn.evaluate(`[...document.querySelectorAll('[data-req-sizes]')].map((s) => s.textContent.trim())`), ["3Y", "All Sizes"]);
   });
 });

@@ -4,9 +4,9 @@ import { FabricYarnRequirementsService, RequirementTab } from './fabric-yarn-req
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Permissions, PermissionModule } from '../../common/decorators/permissions.decorator';
 
-const asTab = (q?: string): RequirementTab => (q === 'yarn' || q === 'trim' ? q : 'fabric');
+const asTab = (q?: string): RequirementTab => (q === 'yarn' || q === 'trim' || q === 'ornament' ? q : 'fabric');
 
-@ApiTags('Legacy ERP - Fabric/Trim/Yarn Requirements')
+@ApiTags('Legacy ERP - Fabric/Trim/Ornament/Yarn Requirements')
 @PermissionModule('requirements', 'Fabric/Yarn/Trim requirements')
 @Controller('legacy-erp/work-orders/:id/requirements')
 export class FabricYarnRequirementsController {

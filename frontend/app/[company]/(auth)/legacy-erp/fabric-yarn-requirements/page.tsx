@@ -48,7 +48,8 @@ import { openTransactionReceipt, buildTransactionRowActions } from "./_component
 
 interface StyleCardLookupRow extends CardLookupRow { raw: any }
 
-type RequirementTab = "fabric" | "trim" | "yarn";
+// Ornament (2026-12-23): calculated like Trim — one row per line against the whole order.
+type RequirementTab = "fabric" | "trim" | "ornament" | "yarn";
 
 interface RequirementRow {
   id: string | number;
@@ -169,7 +170,7 @@ interface BomDifference {
   fields: BomOverrideField[];
 }
 interface BomSource {
-  tab: RequirementTab; lineType: "fabric" | "trim"; styleCardId: string | null; styleNumber: string | null;
+  tab: RequirementTab; lineType: "fabric" | "trim" | "ornament"; styleCardId: string | null; styleNumber: string | null;
   styleCardUpdatedAt: string | null; source: "effective" | "work-order" | "style-card" | "none";
   inSync: boolean; differences: BomDifference[];
 }
@@ -220,8 +221,8 @@ export default function FabricYarnRequirementsPage() {
   useEffect(() => { ensureLoaded(); }, [ensureLoaded]);
 
   const typeParam = searchParams.get("type");
-  const type: RequirementTab = typeParam === "yarn" || typeParam === "trim" ? typeParam : "fabric";
-  const title = type === "yarn" ? "Yarn Requirements" : type === "trim" ? "Trim Requirements" : "Fabric Requirements";
+  const type: RequirementTab = typeParam === "yarn" || typeParam === "trim" || typeParam === "ornament" ? typeParam : "fabric";
+  const title = type === "yarn" ? "Yarn Requirements" : type === "trim" ? "Trim Requirements" : type === "ornament" ? "Ornament Requirements" : "Fabric Requirements";
   const initialId = searchParams.get("id");
 
   const [workOrderId, setWorkOrderId] = useState<number | null>(initialId ? Number(initialId) : null);
