@@ -36,6 +36,7 @@ import { useRecordDraft } from "@/hooks/use-record-draft";
 import { DraftNotice } from "@/components/forms/draft-notice";
 import { draftKey, readUiState, writeUiState } from "@/lib/drafts/record-drafts";
 import { STYLE_CARD_ENTITY, styleCardDraftScope } from "./draft-scope";
+import { ColorCardFormDialog } from "../../../general-definitions/color-cards/color-card-form-dialog";
 import { SelectSizeDialog, sizeQuantitiesLabel, takesSizes, toSizeQuantities, type SizeQuantity } from "./select-size-dialog";
 export type BomRow = {
   id: string;
@@ -147,13 +148,17 @@ const blankRow = (lineType: string): BomRow => ({
 // full set of selected ColorCard ids; applyMultiColorSelection (above) is what turns that into
 // one BOM row per color — this component itself never touches `rows` directly, so it stays a
 // plain, reusable "pick some cards" dialog with no BOM-specific logic of its own.
-function ColorMultiSelectDialog({ open, materialLabel, colors, initialSelectedIds, onClose, onApply, onCreateColor }: {
+function ColorMultiSelectDialog({ open, materialLabel, colors, initialSelectedIds, onClose, onApply, onCreateColor, onColorAdded }: {
   open: boolean; materialLabel: string; colors: any[]; initialSelectedIds: string[];
   onClose: () => void; onApply: (ids: string[]) => void; onCreateColor: (text: string) => Promise<string>;
+  /** "Add Color": the Color Card master's own Add form saved a card — the parent adds it to `colors`, so it shows here at once. */
+  onColorAdded: (card: any) => void;
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set(initialSelectedIds));
   const [search, setSearch] = useState("");
   const [creating, setCreating] = useState(false);
+  // "Add Color" — opens the Color Card master's Add form (color-card-form-dialog.tsx), code pre-filled from the search box.
+  const [addOpen, setAddOpen] = useState(false);
   const term = search.trim().toLowerCase();
   const filtered = term
     ? colors.filter((c: any) => (c.code || "").toLowerCase().includes(term) || (c.name || "").toLowerCase().includes(term))
@@ -217,10 +222,23 @@ function ColorMultiSelectDialog({ open, materialLabel, colors, initialSelectedId
           </div>
           <p className="text-[11px] text-muted-foreground">{selected.size} color{selected.size === 1 ? "" : "s"} selected.</p>
         </div>
-        <DialogFooter>
-          <Button variant="outline" size="sm" onClick={onClose}>Cancel</Button>
-          <Button size="sm" onClick={() => onApply(Array.from(selected))}>Apply</Button>
+        <DialogFooter className="sm:justify-between">
+          <Button variant="outline" size="sm" data-add-color onClick={() => setAddOpen(true)}>
+            <Plus className="mr-1 h-3.5 w-3.5" />Add Color
+          </Button>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={onClose}>Cancel</Button>
+            <Button size="sm" onClick={() => onApply(Array.from(selected))}>Apply</Button>
+          </div>
         </DialogFooter>
+        <ColorCardFormDialog open={addOpen} editing={null} initial={{ code: search.trim().toUpperCase(), name: search.trim() }}
+          onClose={() => setAddOpen(false)}
+          onSaved={(card) => {
+            onColorAdded(card);
+            if (card?.id) setSelected((prev) => new Set(prev).add(String(card.id)));
+            setSearch("");
+            setAddOpen(false);
+          }} />
       </DialogContent>
     </Dialog>
   );
@@ -2134,6 +2152,10 @@ export function BomTab({ styleCardId, sampleCardId, card, onReloadCard, workOrde
             onCreateColor={async (text) => {
               const resolved = await resolveOrCreateColor(text);
               return resolved.colorCardId;
+            }}
+            onColorAdded={(card) => {
+              // Added to the shared list at once — this dialog and every Choose Color cell show it without a reload.
+              if (card?.id) setColors((prev) => (prev.some((c: any) => String(c.id) === String(card.id)) ? prev : [...prev, card]));
             }}
           />
         );

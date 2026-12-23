@@ -43,6 +43,10 @@ const STUBS = {
         },
       }),
       styleCards: loose({ update: (id, d) => out({ id, ...d }) }),
+      colors: loose({
+        list: () => out([{ id: "c1", code: "NAVY", name: "Navy", color: "#000080", inUse: true }]),
+        create: (d) => { log(["createColor", d]); return out({ id: "c-new", ...d }); },
+      }),
     });
     exports.legacyErpApi = loose({});
     exports.fetchAllPages = async () => [];`,
@@ -172,5 +176,33 @@ describe("Style Card BOM: Trim \"Select Size\"", { skip: browser ? false : "no C
     await tab("Process");
     assert.equal(await page.evaluate(`document.querySelectorAll('#screen [data-select-size-cell]').length`), 0);
     assert.ok(await page.evaluate(`!![...document.querySelectorAll('#screen span[title]')].find((s) => s.title.startsWith('Not for Process lines'))`));
+  });
+
+  it("Choose Material Colors → Add Color opens the Color Card form; the saved colour is listed and ticked at once", async () => {
+    const COLOR_DIALOG = `[...document.querySelectorAll('[role=dialog]')].find((d) => d.textContent.includes('Choose Material Colors'))`;
+    await page.click(`document.querySelector('#screen button[title="Choose one or more Material Colors for this item"]')`);
+    await page.waitFor(`!!${COLOR_DIALOG}`, { label: "colour dialog" });
+    assert.deepEqual(await page.evaluate(`[...${COLOR_DIALOG}.querySelectorAll('label')].map((l) => l.textContent.trim())`), ["NAVY — Navy"]);
+    await shot("choose-colors.png");
+    await page.click(`${COLOR_DIALOG}.querySelector('[data-add-color]')`);
+    await page.waitFor(`!!document.querySelector('[data-color-card-form]')`, { label: "Color Card form" });
+    // The Color Card master's own form: every field it has.
+    const labels = await page.evaluate(`[...document.querySelectorAll('[data-color-card-form] label')].map((l) => l.textContent.trim())`);
+    assert.deepEqual(labels, ["Code *", "Name *", "Explanation", "Access Code", "Color", "Do NOT Use for Variant Matrix", "In Use"]);
+    const set = (aria, value) => page.evaluate(`(() => { const el = document.querySelector('[data-color-card-form] input[aria-label="${aria}"]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await set("Color code", "teal 1");
+    await set("Color name", "Teal");
+    await page.evaluate(`window.__calls = []`);
+    await page.click(`[...document.querySelectorAll('[data-color-card-form] button')].find((b) => b.textContent.trim() === 'Save')`);
+    await page.waitFor(`(window.__calls || []).some((c) => c[0] === 'createColor')`, { label: "colour created" });
+    const [, sent] = await page.evaluate(`window.__calls.find((c) => c[0] === 'createColor')`);
+    assert.deepEqual({ ...sent, branchId: undefined }, { code: "TEAL 1", name: "Teal", explanation: "", accessCode: "", color: "#000000", doNotUseForVariantMatrix: false, inUse: true, branchId: undefined });
+    await page.waitFor(`!document.querySelector('[data-color-card-form]') && [...${COLOR_DIALOG}.querySelectorAll('label')].length === 2`, { label: "new colour listed" });
+    const rows = await page.evaluate(`[...${COLOR_DIALOG}.querySelectorAll('label')].map((l) => [l.textContent.trim(), l.querySelector('[role=checkbox]').getAttribute('aria-checked')])`);
+    assert.deepEqual(rows, [["NAVY — Navy", "false"], ["TEAL 1 — Teal", "true"]]);
+    await shot("add-color.png");
+    await page.click(`[...${COLOR_DIALOG}.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Apply')`);
+    await page.waitFor(`document.querySelector('#screen button[title="Choose one or more Material Colors for this item"]').textContent.trim() === 'TEAL 1'`, { label: "cell shows the new colour" });
   });
 });
