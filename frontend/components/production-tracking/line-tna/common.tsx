@@ -29,6 +29,8 @@ export interface OrderProcess {
   durationDays: number; durationRule: DurationRule; quantityBasis: "allocation" | "manual"; unitId: number | null; unitCode: string | null;
   dailyCapacity: number | null; mandatory: boolean; dependencyCondition: DepCondition; parallelGroup: string | null; previousOrderNo: string | null;
   deps: TnaDependency[];
+  /** Current Production Plan dates of this process (workspace only); null = not planned yet. */
+  planStart?: string | null; planEnd?: string | null;
 }
 export interface Allocation {
   id: number; lineId: number; lineCode: string; lineName: string; lineDailyCapacity: number | null; quantity: number;
@@ -101,6 +103,12 @@ export const GANTT_STATUS_TONE: Record<GanttStatus, { bar: string; text: string;
 };
 
 export const fmtNum = (n: number | null | undefined) => (n == null ? "—" : (Math.round(n * 100) / 100).toLocaleString("en-US"));
+/** "23 Sep" — day and month only, for compact chips (fmtDate carries the year). */
+export const fmtDayMonth = (d: string | null | undefined) => {
+  if (!d) return "—";
+  const [y, m, day] = d.slice(0, 10).split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, day)).toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" });
+};
 export const fmtDate = (d: string | null | undefined) => {
   if (!d) return "—";
   const [y, m, day] = d.slice(0, 10).split("-").map(Number);

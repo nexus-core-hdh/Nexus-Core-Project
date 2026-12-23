@@ -33,7 +33,7 @@ import { cn } from "@/lib/utils";
 import { DURATION_RULE_LABEL, describeDependencies } from "@/lib/production-tna/types";
 import { PageHeader } from "../shared";
 import { TnaLookup } from "../tna/tna-lookup";
-import { NoAccess, fmtDate, fmtNum, useLineTnaAccess, type Allocation, type Preview, type Workspace } from "./common";
+import { NoAccess, fmtDate, fmtDayMonth, fmtNum, useLineTnaAccess, type Allocation, type Preview, type Workspace } from "./common";
 
 const OPEN_KEY = "line-tna-open-order";
 let keySeq = 0;
@@ -321,9 +321,13 @@ export function LineTnaScreen() {
               <div className="flex flex-wrap gap-1.5" data-order-processes>
                 {ws.processes.map((p) => (
                   <span key={p.id} className={cn("inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs", !p.mandatory && "border-dashed")}
-                    title={`${DURATION_RULE_LABEL[p.durationRule]}${p.durationRule === "fixed" ? ` · ${p.durationDays} d` : p.dailyCapacity ? ` · ${fmtNum(p.dailyCapacity)}/day` : ""} · follows: ${describeDependencies(p.deps, p.dependencyCondition)}`}>
+                    data-process-item={p.itemNo}
+                    title={`${p.planStart ? `Plan ${fmtDate(p.planStart)} – ${fmtDate(p.planEnd)} · ` : "Not planned yet · "}${DURATION_RULE_LABEL[p.durationRule]}${p.durationRule === "fixed" ? ` · ${p.durationDays} d` : p.dailyCapacity ? ` · ${fmtNum(p.dailyCapacity)}/day` : ""} · follows: ${describeDependencies(p.deps, p.dependencyCondition)}`}>
                     <b className="tabular-nums">{p.itemNo}</b> {p.processName}
                     <span className="text-muted-foreground">· {p.durationRule === "fixed" ? `${p.durationDays}d` : p.durationRule === "line" ? "line cap." : "qty÷cap."}</span>
+                    <span className={cn("tabular-nums", p.planStart ? "text-foreground/80" : "text-muted-foreground italic")} data-process-plan>
+                      · {p.planStart ? (p.planStart === p.planEnd ? fmtDayMonth(p.planStart) : `${fmtDayMonth(p.planStart)} – ${fmtDayMonth(p.planEnd)}`) : "not planned"}
+                    </span>
                     {!p.mandatory && <span className="text-muted-foreground">(optional)</span>}
                   </span>
                 ))}

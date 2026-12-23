@@ -241,6 +241,11 @@ describe('Line-wise Production TNA (test database)', () => {
     assert.deepEqual([sewPlan.start, sewPlan.end], ['2027-01-10', '2027-01-19']);
     const finPlan = plan.find((r) => r.processId === fin)!;
     assert.deepEqual([finPlan.start, finPlan.end], ['2027-01-16', '2027-01-20']);
+    // The workspace shows each process with its Production Plan dates (the same rows).
+    const wsPlan = (await asA(() => lt.workspace(wo.id))).processes as any[];
+    const sewWs = wsPlan.find((p) => p.processId === sew)!;
+    assert.deepEqual([sewWs.planStart, sewWs.planEnd], ['2027-01-10', '2027-01-19']);
+    assert.ok(wsPlan.every((p) => p.planStart && p.planEnd && p.planStart <= p.planEnd), JSON.stringify(wsPlan.map((p) => [p.itemNo, p.planStart, p.planEnd])));
     for (const r of plan) assert.equal(r.quantity, planBefore.find((b) => b.processId === r.processId)?.quantity ?? null, 'quantities untouched');
     // A second approve has nothing left to approve.
     await assert.rejects(asA(() => lt.approve(wo.id, { confirm: true }, USER)), /no draft line allocation/);

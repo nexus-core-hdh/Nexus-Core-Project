@@ -459,6 +459,21 @@ export class LineTnaService {
     const { snaps, today } = await this.tracking.snapshotsFor([workOrderId]);
     const snap = snaps[0];
     const processes = assignment ? await this.orderProcesses(Number(assignment.id)) : [];
+    // Each process's current Production Plan dates (MA_WorkOrderPlan — the "Now" of Approve's plan changes),
+    // spanning every plan row of that process; null = not planned yet. Display only.
+    if (processes.length) {
+      const span = new Map<number, { start: string | null; end: string | null }>();
+      for (const p of (await this.plans.plansFor([workOrderId])).get(workOrderId) ?? []) {
+        const cur = span.get(p.processId);
+        const min = (a: string | null | undefined, b: string | null | undefined) => (!a ? b ?? null : !b ? a : a < b ? a : b);
+        const max = (a: string | null | undefined, b: string | null | undefined) => (!a ? b ?? null : !b ? a : a > b ? a : b);
+        span.set(p.processId, { start: min(cur?.start, p.start), end: max(cur?.end, p.end) });
+      }
+      for (const p of processes as (OrderProcess & { planStart?: string | null; planEnd?: string | null })[]) {
+        p.planStart = span.get(p.processId)?.start ?? null;
+        p.planEnd = span.get(p.processId)?.end ?? null;
+      }
+    }
     const allocations = await this.allocations(workOrderId, assignment ? Number(assignment.id) : null);
     const daily = await lineDailyReady(this.prisma);
     for (const a of allocations as any[]) {

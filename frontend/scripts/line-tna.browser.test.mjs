@@ -220,7 +220,7 @@ const fixture = (over = {}) => ({
   access: ALL, ver: 1, lines: [ln(1, { allocations: 1 }), ln(2, { dailyCapacity: null })], teams: [],
   workOrder: { id: 10, no: "WO-10", customer: "Acme", style: { code: "ST-1", name: "Polo" }, orderDate: "2026-12-01", deliveryDate: "2027-01-20", orderQty: 20000, orderQtySource: "items", closed: false },
   assignment: { id: 3, tnaId: 1, tnaNo: "T1", tnaExplanation: "x", startDate: "2026-12-21" },
-  processes: [proc(1, "Cutting"), proc(2, "Accessories", { mandatory: false, quantityBasis: "manual", unitCode: "KG" }), proc(3, "Sewing", { durationRule: "line", deps: [{ itemNo: 1, type: "FS", lagDays: 1 }] })],
+  processes: [proc(1, "Cutting", { planStart: "2026-12-21", planEnd: "2026-12-23" }), proc(2, "Accessories", { mandatory: false, quantityBasis: "manual", unitCode: "KG", planStart: "2026-12-22", planEnd: "2026-12-22" }), proc(3, "Sewing", { durationRule: "line", deps: [{ itemNo: 1, type: "FS", lagDays: 1 }] })],
   allocations: [],
   gantt: { today: "2026-12-19", workingDays: [1, 2, 3, 4, 5, 6], truncated: false,
     rows: [g(1, 10, 1, 1, "2026-12-14", "2026-12-16", { status: "delayed", delayDays: 3, critical: true }), g(2, 10, 1, 2, "2026-12-17", "2026-12-22", { critical: true, deps: [{ itemNo: 1, type: "FS", lagDays: 0 }] }), g(3, 10, 2, 1, "2026-12-15", "2026-12-18", { status: "completed", latestFinish: "2026-12-22", floatDays: 3 })],
@@ -275,6 +275,9 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     await boot(`${B}/line-tna?wo=10`, fixture());
     await page.waitFor(`!!document.querySelector('[data-allocation-grid]')`, { timeout: 20000, label: "order" });
     assert.equal(await page.evaluate(`${btn("Approve")}.disabled`), true, "no approval without a preview");
+    // Each order process shows its Production Plan dates next to its duration (one day = one date; none = not planned).
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-process-plan]')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim())`), ["· 21 Dec – 23 Dec", "· 22 Dec", "· not planned"]);
+    assert.match(await page.evaluate(`document.querySelector('[data-process-item="1"]').title`), /^Plan 21 Dec 2026 – 23 Dec 2026 · /);
     await press("Add Line");
     assert.equal(await page.evaluate(`${label("Line row 1 Quantity")}.value`), "20000");
     assert.equal(await page.evaluate(`${label("Line row 1 Planned Start")}.value`), "2026-12-21", "the TNA start");
