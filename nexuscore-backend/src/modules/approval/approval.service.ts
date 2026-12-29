@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { clearProgress, levelBlock, loadBands, loadProgress, startProgress, userRoles, type Progress } from './approval-matrix';
 
 export type ApprovalStatus = 'draft' | 'pending_approval' | 'approved' | 'rejected' | 'completed';
 
@@ -19,6 +20,8 @@ export interface ApprovalAuditContext {
   parentEntityType?: string | null;
   parentEntityId?: string | null;
   parentDocumentNo?: string | null;
+  /** The document's total — picks its Approval Matrix amount band (unknown → the strictest band). */
+  amount?: number | null;
 }
 
 // Centralized approval policy engine (General Settings -> Approval Configuration). Generic on
@@ -95,8 +98,12 @@ export class ApprovalService {
     return this.prisma.approvalConfiguration.findUnique({ where: { screenKey } });
   }
 
-  getStatus(screenKey: string, transactionId: string) {
-    return this.prisma.approvalRequest.findUnique({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+  /** The request plus, on a screen with an Approval Matrix, its level progress (levels, current level, who approved). */
+  async getStatus(screenKey: string, transactionId: string) {
+    const row = await this.prisma.approvalRequest.findUnique({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+    if (!row) return row;
+    const progress = await loadProgress(this.prisma, screenKey, transactionId);
+    return { ...row, progress: progress && progress.levels.length ? progress : null };
   }
 
   /**
@@ -111,7 +118,10 @@ export class ApprovalService {
     if (!row) return row;
     const submittedByCurrentUser = !!userId && row.submittedBy === userId;
     const selfAllowed = submittedByCurrentUser ? !!(await this.getConfig(screenKey))?.selfApprovalAllowed : false;
-    return { ...row, submittedByCurrentUser, selfDecisionBlocked: row.status === 'pending_approval' && submittedByCurrentUser && !selfAllowed };
+    // Approval Matrix: may this user approve the CURRENT level? (their role, and not a level they approved already)
+    const levelBlocked = row.status === 'pending_approval' && row.progress && userId
+      ? levelBlock(row.progress, userId, await userRoles(this.prisma, userId)) : null;
+    return { ...row, submittedByCurrentUser, selfDecisionBlocked: row.status === 'pending_approval' && submittedByCurrentUser && !selfAllowed, levelBlocked };
   }
 
   // Create/Modify -> Submit -> Pending Approval. Idempotent per (screenKey, transactionId): a
@@ -135,6 +145,8 @@ export class ApprovalService {
         decidedBy: null, decidedAt: null, remarks: null,
       },
     });
+    // Approval Matrix: the document starts at level 1 of its amount band (none configured → single step, as before).
+    await startProgress(client, screenKey, transactionId, ctx?.amount);
     await this.writeAudit(screenKey, transactionId, 'submit', userId, { status: previousStatus }, { status: 'pending_approval' }, tx, ctx);
     return row;
   }
@@ -169,6 +181,34 @@ export class ApprovalService {
     // deciding an already-decided transaction a second time (an already-Approved row can never
     // be Approved again, and stock/business posting — done only after this succeeds by the
     // caller — can never fire twice for the same transaction).
+    // Approval Matrix: an approval only clears the current level; the document is approved after the last one.
+    let progress: Progress | null = null;
+    if (newStatus === 'approved') {
+      progress = await loadProgress(client, screenKey, transactionId);
+      // Submitted before the matrix was set up: route it now (bands exist → level 1).
+      if (!progress && (await loadBands(client, screenKey)).length) progress = await startProgress(client, screenKey, transactionId, ctx?.amount);
+      if (progress && progress.levels.length) {
+        const who = await userRoles(client, userId);
+        const blocked = levelBlock(progress, userId, who);
+        if (blocked) throw new ForbiddenException(blocked);
+        const step = { level: progress.currentLevel, userId, userName: who.name, at: new Date().toISOString(), remarks: remarks ?? null };
+        if (progress.currentLevel < progress.levels.length) {
+          const moved: number = await client.$executeRaw(Prisma.sql`
+            UPDATE "ApprovalProgress" SET steps = steps || ${JSON.stringify([step])}::jsonb, "currentLevel" = "currentLevel" + 1, "updatedAt" = now()
+            WHERE "screenKey" = ${screenKey} AND "transactionId" = ${transactionId} AND "currentLevel" = ${progress.currentLevel}`);
+          if (!moved) throw new BadRequestException('This level was already approved by another request.');
+          const next = progress.levels[progress.currentLevel];
+          await this.writeAudit(screenKey, transactionId, 'approve-level', userId, { status: 'pending_approval', level: progress.currentLevel },
+            { status: 'pending_approval', levelApproved: progress.currentLevel, of: progress.levels.length, next: next.roleNames.join(' or '), remarks: remarks ?? null }, tx, ctx);
+          const row = await client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+          return { ...row, progress: { ...progress, currentLevel: progress.currentLevel + 1, steps: [...progress.steps, step] } };
+        }
+        await client.$executeRaw(Prisma.sql`
+          UPDATE "ApprovalProgress" SET steps = steps || ${JSON.stringify([step])}::jsonb, "updatedAt" = now()
+          WHERE "screenKey" = ${screenKey} AND "transactionId" = ${transactionId}`);
+        progress = { ...progress, steps: [...progress.steps, step] };
+      }
+    }
     const { count } = await client.approvalRequest.updateMany({
       where: { screenKey, transactionId, status: 'pending_approval' },
       data: { status: newStatus, decidedBy: userId, decidedAt: new Date(), remarks: remarks ?? null },
@@ -176,8 +216,11 @@ export class ApprovalService {
     if (count === 0) {
       throw new BadRequestException('This transaction was already decided by another request.');
     }
+    // A rejection sends the document back to the start: the next submission begins at level 1 again.
+    if (newStatus === 'rejected') await clearProgress(client, screenKey, transactionId);
     await this.writeAudit(screenKey, transactionId, newStatus, userId, { status: 'pending_approval' }, { status: newStatus, remarks: remarks ?? null }, tx, ctx);
-    return client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+    const row = await client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
+    return { ...row, progress };
   }
 
   // Approved -> Draft (Unapprove): reopens a decided-approved transaction for correction; the next
@@ -196,6 +239,7 @@ export class ApprovalService {
       data: { status: 'draft', decidedBy: null, decidedAt: null, remarks: null },
     });
     if (count === 0) throw new BadRequestException('This transaction was already changed by another request.');
+    await clearProgress(client, screenKey, transactionId);
     await this.writeAudit(screenKey, transactionId, 'unapprove', userId, { status: 'approved' }, { status: 'draft' }, tx, ctx);
     return client.approvalRequest.findUniqueOrThrow({ where: { screenKey_transactionId: { screenKey, transactionId } } });
   }

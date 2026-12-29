@@ -31,6 +31,8 @@ export interface OrderProcess {
   deps: TnaDependency[];
   /** Current Production Plan dates of this process (workspace only); null = not planned yet. */
   planStart?: string | null; planEnd?: string | null;
+  /** Quantity of the lines (approved + draft / approved only) that run this process. */
+  allocated?: number; approvedQty?: number;
 }
 export interface Allocation {
   id: number; lineId: number; lineCode: string; lineName: string; lineDailyCapacity: number | null; quantity: number;

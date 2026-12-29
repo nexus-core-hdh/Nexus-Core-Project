@@ -6,6 +6,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AssignInput, ProductionTnaService, TnaHeaderInput } from './production-tna.service';
 import { ProductionTnaExportService } from './production-tna-export.service';
+import { userGrants } from '../../common/security/user-permissions';
 
 // Production TNA (Time & Action) — the screen under Production Tracking. Its own permission module, synced into the
 // permission catalog at startup and granted to the "Full access" role; grantable per role from Roles & Permissions:
@@ -37,8 +38,7 @@ export class ProductionTnaController {
   @Get('access')
   @AllowAuthenticated()
   async access(@CurrentUser('id') userId: string) {
-    const roles = await this.prisma.userRole.findMany({ where: { userId }, include: { role: { include: { permissions: { include: { permission: true } } } } } });
-    const granted = new Set(roles.flatMap((r) => r.role.permissions.map((p) => `${p.permission.module}:${p.permission.action}`)));
+    const { permissions: granted } = await userGrants(this.prisma, userId);
     return {
       read: granted.has('production-tna:read'), create: granted.has('production-tna:create'),
       update: granted.has('production-tna:update'), delete: granted.has('production-tna:delete'),

@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { userGrants } from '../../common/security/user-permissions';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { itemUnitNameLateral } from '../legacy-erp/inventory-card.service';
 import { legacyCompanyOrNull } from '../legacy-erp/legacy-company-scope';
@@ -232,11 +233,7 @@ export class CostingService {
   // RBAC) — used to tell the screens whether to offer Lock / Unlock, and as a second check inside
   // unlock() in case a future route reaches it without the guard.
   private async userHasPermission(userId: string, module: string, action: string): Promise<boolean> {
-    const userRoles = await this.prisma.userRole.findMany({
-      where: { userId },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-    return userRoles.some((ur) => ur.role.permissions.some((rp) => rp.permission.module === module && rp.permission.action === action));
+    return (await userGrants(this.prisma, userId)).permissions.has(`${module}:${action}`);
   }
 
   // ── Lookup (Work Order → Detail → Initial Cost) ──────────────────────────────────────────────

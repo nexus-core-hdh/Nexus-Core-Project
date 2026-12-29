@@ -155,10 +155,10 @@ export const useScreenIndexStore = create<ScreenIndexState>((set, get) => ({
       // phase), so without this merge the Module Launcher's "Finance" section only ever showed
       // whatever the backend happens to seed under that title (currently just one legacy item).
       // Production Tracking is also client-merged (no menu-items rows), shown only with production-tracking:read.
-      const { read: canReadTracking } = await loadProductionTrackingAccess();
+      const { read: canReadTracking, taskCenter: canTaskCenter } = await loadProductionTrackingAccess();
       const { read: canReadSamples } = await loadSampleProductionAccess();
       const communication = await loadCommunicationAccess();
-      const groups = mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking), canReadSamples), communication);
+      const groups = mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(mergeFinanceErpModule(mergeAdministrationExtras(transformedMenus)), canReadTracking, !!canTaskCenter), canReadSamples), communication);
 
       set({ rawEntries: flattenMenuTree(groups), rawGroups: groups, rawLoaded: true });
     } catch (error) {

@@ -97,6 +97,8 @@ import { ProductionTnaService } from './production-tna.service';
 import { ProductionTnaExportService } from './production-tna-export.service';
 import { LineTnaController } from './line-tna.controller';
 import { LineTnaService } from './line-tna.service';
+import { TaskCenterController } from './task-center.controller';
+import { TaskCenterService } from './task-center.service';
 import { LineTnaExportService } from './line-tna-export.service';
 import { LineTnaDailyController } from './line-tna-daily.controller';
 import { LineTnaDailyService } from './line-tna-daily.service';
@@ -194,6 +196,7 @@ import { AuditModule } from '../audit/audit.module';
     LineTnaController,
     LineTnaDailyController,
     LineTnaReportsController,
+    TaskCenterController,
     OrderManufacturingController,
     WorkOrderController,
     FabricPlanningController,
@@ -261,6 +264,7 @@ import { AuditModule } from '../audit/audit.module';
     ProductionTnaExportService,
     LineTnaService,
     LineTnaExportService,
+    TaskCenterService,
     LineTnaDailyService,
     LineTnaReportsService,
     CompanyCalendarService,

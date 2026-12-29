@@ -11,6 +11,7 @@ import { toBaseAmount, applyUnitFactor } from './unit-conversion.util';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { WORK_ORDER_SCREEN_KEY, calculatedBomConsumption } from './work-order.service';
 import { readSizeQuantities, takesSizes } from './bom-size-quantities.util';
+import { userGrants } from '../../common/security/user-permissions';
 
 // Fabric/Trim/Yarn Requirements — NOT a new entity. Reuses the exact same Work Order BOM data
 // (MA_Recipe/MA_RecipeItem, already served by WorkOrderService.listBom) as its Requirements
@@ -1392,11 +1393,7 @@ export class FabricYarnRequirementsService {
   // to be locked, is the CALLER unlock-authorized" from inside the service layer, and where the
   // lock-status endpoint needs to tell the frontend whether the CURRENT viewer could unlock it.
   private async userHasPermission(userId: string, module: string, action: string): Promise<boolean> {
-    const userRoles = await this.prisma.userRole.findMany({
-      where: { userId },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-    return userRoles.some((ur) => ur.role.permissions.some((rp) => rp.permission.module === module && rp.permission.action === action));
+    return (await userGrants(this.prisma, userId)).permissions.has(`${module}:${action}`);
   }
 
   // Real DB round trip, scoped to this exact Work Order + Requirement type — never global state.

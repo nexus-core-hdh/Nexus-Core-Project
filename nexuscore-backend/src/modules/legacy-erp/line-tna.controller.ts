@@ -6,6 +6,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AllocationInput, LineInput, LineTnaService, TeamInput } from './line-tna.service';
 import { LineTnaExportService } from './line-tna-export.service';
+import { userGrants } from '../../common/security/user-permissions';
 
 // Line-wise Production TNA (Phase A) — its own permission module, synced into the permission catalog at startup and
 // granted to the "Full access" role; grantable per role from Roles & Permissions:
@@ -41,8 +42,7 @@ export class LineTnaController {
   @Get('access')
   @AllowAuthenticated()
   async access(@CurrentUser('id') userId: string) {
-    const roles = await this.prisma.userRole.findMany({ where: { userId }, include: { role: { include: { permissions: { include: { permission: true } } } } } });
-    const granted = new Set(roles.flatMap((r) => r.role.permissions.map((p) => `${p.permission.module}:${p.permission.action}`)));
+    const { permissions: granted } = await userGrants(this.prisma, userId);
     return {
       read: granted.has('line-tna:read'), create: granted.has('line-tna:create'), update: granted.has('line-tna:update'),
       delete: granted.has('line-tna:delete'), approve: granted.has('line-tna:approve'),

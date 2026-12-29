@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
 import { usePathname, useSelectedLayoutSegments } from "@/lib/app-navigation";
+import { ScreenGate } from "@/components/access/screen-gate";
 import { findWorkspaceModule, isWorkspaceRoute } from "@/lib/workspace/registry";
 import { RouteScreenSlot } from "@/lib/workspace/route-screens";
 
@@ -19,6 +21,8 @@ const FULL_WIDTH_PATHS = new Set<string>(["/crm/deals/dashboards/create"]);
 
 export function ContentContainer({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  // Users & Roles page guard: a governed screen without View shows "no access" (components/access/screen-gate.tsx).
+  const search = useSearchParams()?.toString() ?? "";
   const fullWidth = pathname ? FULL_WIDTH_PATHS.has(pathname) : false;
   // Workspace-registered routes render exclusively through the keep-mounted
   // WorkspaceContentStack (see lib/workspace/registry.tsx) instead of the real
@@ -73,7 +77,7 @@ export function ContentContainer({ children }: { children: React.ReactNode }) {
           <WorkspaceContentStack />
           {registerPath && <RouteScreenSlot path={registerPath}>{children}</RouteScreenSlot>}
         </>
-      ) : children}
+      ) : <ScreenGate href={`${pathname ?? ""}${search ? `?${search}` : ""}`}>{children}</ScreenGate>}
     </div>
   );
 }

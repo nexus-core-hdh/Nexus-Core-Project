@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "@/lib/app-navigation";
+import { ScreenGate } from "@/components/access/screen-gate";
 import { clearRouteScreenFailure, requestRouteScreen, useRouteScreen } from "@/lib/workspace/route-screens";
 
 import { cn } from "@/lib/utils";
@@ -99,7 +100,9 @@ export function WorkspaceContentStack() {
               key={`${mount.key}:${mount.href}`}
               value={{ tabKey: tab.key, params: new URLSearchParams(query ?? "") }}
             >
-              {Component ? <Component /> : <RouteLoadedScreen path={mod.path} href={tab.href} active={active} />}
+              <ScreenGate href={tab.href}>
+                {Component ? <Component /> : <RouteLoadedScreen path={mod.path} href={tab.href} active={active} />}
+              </ScreenGate>
             </WorkspaceTabContext.Provider>
           </div>
         );

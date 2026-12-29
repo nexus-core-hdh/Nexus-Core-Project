@@ -1,5 +1,6 @@
 "use client";
 
+import { ApprovalLevelsNote } from "@/components/access/approval-levels";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
@@ -285,8 +286,10 @@ export default function InventoryReceiptPage() {
     if (isDirty) { toast.error("Save your changes before approving."); return; }
     setApproving(true);
     try {
-      applyApproval(await client.approve(receiptId));
-      toast.success(`${cfg.label} approved`);
+      const h: any = await client.approve(receiptId);
+      applyApproval(h);
+      // Approval Matrix: only this level may have been cleared — the next level's approvers decide next.
+      toast.success(Number(h?.isApproved) ? `${cfg.label} approved` : "Your level is approved — sent to the next level");
       await refreshApprovalStatus(receiptId);
     } catch (e: any) {
       toast.error(e.message || "Approval failed");
@@ -605,6 +608,7 @@ export default function InventoryReceiptPage() {
                   : "Draft"}
               </Badge>
             )}
+            <ApprovalLevelsNote status={approvalStatus as any} />
             {mode === "view" && !isApproved && (
               <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal">
                 <Lock className="h-2.5 w-2.5" />View Only

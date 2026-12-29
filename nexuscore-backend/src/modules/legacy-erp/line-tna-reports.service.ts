@@ -746,12 +746,20 @@ export class LineTnaReportsService {
     const today = localToday();
     const { rows } = await this.lineProcesses(ctx, { workOrderIds }, null);
     const all = await this.enrich(ctx, rows, today);
+    // Lines that leave a mandatory process to another line (processes split over lines) hand their work over: they count
+    // toward allocated / finished only when they also run the order's last piece-based process.
+    const allocIds = [...new Set(all.map((r) => r.allocationId))];
+    const handsOver = new Set<number>(allocIds.length ? (await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT a.id FROM "WorkOrderLineAllocation" a WHERE a.id IN (${Prisma.join(allocIds)})
+        AND EXISTS (SELECT 1 FROM "WorkOrderTnaLine" tl WHERE tl."assignmentId" = a."assignmentId" AND tl.mandatory AND tl."itemNo" = ANY(a."skipItemNos"))`)).map((r) => Number(r.id)) : []);
     const out: Record<number, unknown> = {};
     for (const rs of groupBy(all, (r) => String(r.workOrderId))) {
       const allocs = groupBy(rs, (r) => String(r.allocationId));
+      const lastItem = Math.max(-Infinity, ...rs.filter((r) => r.unitId == null && r.plannedQty != null).map((r) => r.itemNo));
       let finished = 0;
       let allocated = 0;
       for (const a of allocs) {
+        if (handsOver.has(a[0].allocationId) && !a.some((r) => r.itemNo === lastItem)) continue;
         allocated += a[0].lineQty;
         const last = a.filter((r) => r.unitId == null && r.plannedQty != null).sort((x, y) => (x.plannedEnd < y.plannedEnd ? 1 : x.plannedEnd > y.plannedEnd ? -1 : y.itemNo - x.itemNo))[0];
         if (last) finished += Math.min(last.good, last.plannedQty ?? 0);

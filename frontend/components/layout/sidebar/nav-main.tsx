@@ -97,6 +97,7 @@ import {
   Scaling,
   ScrollText,
   SlidersHorizontal,
+  ShieldCheck,
 } from "lucide-react";
 import Link from "@/components/app-link";
 import { usePathname, useRouter } from "@/lib/app-navigation";
@@ -115,6 +116,8 @@ import { loadProductionTrackingAccess, mergeProductionTrackingModule } from "@/l
 import { loadSampleProductionAccess, mergeSampleProductionModule } from "@/lib/sample-production/nav";
 import { loadCommunicationAccess, mergeCommunicationModule, NO_COMMUNICATION_ACCESS } from "@/lib/email/nav";
 import { moveToAdministration } from "./administration-screens";
+import { filtersScreens, screenKey, useMyAccess } from "@/lib/access/access";
+import type { MyAccess } from "@/lib/nexuscore-api";
 
 export type NavItem = {
   title: string;
@@ -166,6 +169,15 @@ function filterNavItemsDeep(items: NavItem[]): NavItem[] {
       items: i.items ? filterNavItemsDeep(i.items) : undefined,
     }))
     .filter((i) => (i.items ? i.items.length > 0 || i.href !== "#" : true));
+}
+
+/** Keeps only the screens the Users & Roles matrix opens for a managed user (admin / legacy users: unchanged). */
+export function filterNavByAccess(groups: NavGroup[], me: MyAccess | null): NavGroup[] {
+  if (!filtersScreens(me)) return groups;
+  const keep = (items: NavItem[]): NavItem[] => items
+    .map((i) => ({ ...i, items: i.items ? keep(i.items) : undefined }))
+    .filter((i) => (i.items?.length ?? 0) > 0 || (!!i.href && i.href !== "#" && !!me.screens[screenKey(i.href)]?.includes("view")));
+  return groups.map((g) => ({ ...g, items: keep(g.items) })).filter((g) => g.items.length > 0);
 }
 
 function filterNavGroups(groups: NavGroup[]): NavGroup[] {
@@ -658,6 +670,12 @@ export const defaultNavItems: NavGroup[] = [
 // than appended as a second same-titled group, which used to render as two separate
 // "Administration" buttons back when the API had no group of that name yet.
 const administrationExtraItems: NavItem[] = [
+  // ERP-wide Users & Roles (screen-level access matrix) — components/access/users-roles-screen.tsx.
+  {
+    title: "Users & Roles",
+    href: "/administration/users-roles",
+    icon: ShieldCheck,
+  },
   {
     title: "Pricing Plans",
     href: "/pages/pricing-plans",
@@ -710,10 +728,12 @@ export function NavMain() {
   const [launcherGroupTitle, setLauncherGroupTitle] = React.useState<string | null>(null);
   // Production Tracking menu: only for users with production-tracking:read (asked once per page load).
   const [ptRead, setPtRead] = React.useState(false);
-  React.useEffect(() => { let live = true; void loadProductionTrackingAccess().then((a) => { if (live) setPtRead(a.read); }); return () => { live = false; }; }, []);
+  const [tcRead, setTcRead] = React.useState(false);
+  React.useEffect(() => { let live = true; void loadProductionTrackingAccess().then((a) => { if (live) { setPtRead(a.read); setTcRead(!!a.taskCenter); } }); return () => { live = false; }; }, []);
   const [spRead, setSpRead] = React.useState(false);
   React.useEffect(() => { let live = true; void loadSampleProductionAccess().then((a) => { if (live) setSpRead(a.read); }); return () => { live = false; }; }, []);
   const [commAccess, setCommAccess] = React.useState(NO_COMMUNICATION_ACCESS);
+  const myAccess = useMyAccess();
   React.useEffect(() => { let live = true; void loadCommunicationAccess().then((a) => { if (live) setCommAccess(a); }); return () => { live = false; }; }, []);
 
   // Load menu items from API
@@ -848,8 +868,10 @@ export function NavMain() {
     // Production Tracking is merged after the user's sidebar selection (which predates it), so a user
     // allowed to read it always sees it — see lib/production-tracking/nav.ts.
     // Sample Management (PLM) the same way — see lib/sample-production/nav.ts.
-    return mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead), spRead), commAccess);
-  }, [navItems, customEntityPages, selectedSidebarItems, ptRead, spRead, commAccess]);
+    const merged = mergeCommunicationModule(mergeSampleProductionModule(mergeProductionTrackingModule(filterNavByUserSelection(withFinanceErp, selectedSidebarItems), ptRead, tcRead), spRead), commAccess);
+    // Users & Roles matrix: a managed user sees only the screens (and so the modules) the matrix opens for them.
+    return filterNavByAccess(merged, myAccess);
+  }, [navItems, customEntityPages, selectedSidebarItems, ptRead, tcRead, spRead, commAccess, myAccess]);
 
   // Whether `pathname` falls anywhere inside a group's item tree — used only to give the
   // module trigger button (which opens the ModuleLauncher dialog, it never navigates directly)

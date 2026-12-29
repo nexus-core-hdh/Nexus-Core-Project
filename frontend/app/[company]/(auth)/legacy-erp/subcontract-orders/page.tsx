@@ -1,5 +1,6 @@
 "use client";
 
+import { ApprovalLevelsNote } from "@/components/access/approval-levels";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
@@ -149,7 +150,7 @@ export default function SubcontractOrderPage() {
     try {
       const r: any = await client.approve(orderId);
       setForm((p) => ({ ...p, isApproved: r.isApproved }));
-      toast.success("Approved");
+      toast.success(Number(r?.isApproved) ? "Approved" : "Your level is approved — sent to the next level");
       await refreshApprovalStatus(orderId);
     } catch (e: any) {
       toast.error(e.message || "Approval failed");
@@ -403,6 +404,7 @@ export default function SubcontractOrderPage() {
                     : "Draft"}
                 </Badge>
               )}
+              <ApprovalLevelsNote status={approvalStatus as any} />
               {readOnly && (
                 <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal">
                   <Lock className="h-2.5 w-2.5" />View Only

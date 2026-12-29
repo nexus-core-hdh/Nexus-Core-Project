@@ -133,7 +133,8 @@ export const FINANCE_ERP_NAV_GROUP: NavGroup = {
       href: "#",
       icon: SlidersHorizontal,
       items: [
-        { title: "Users & Roles", href: `${BASE}/settings/users-roles`, icon: UsersRound },
+        // The ERP-wide Users & Roles (Administration) — the old Finance mock screen is no longer linked.
+        { title: "Users & Roles", href: "/administration/users-roles", icon: UsersRound },
         { title: "Company Profile / Multi-Branch", href: `${BASE}/settings/company-profile`, icon: Building },
         { title: "Tax Configuration", href: `${BASE}/settings/tax-configuration`, icon: Percent },
         { title: "Numbering Series", href: `${BASE}/settings/numbering-series`, icon: ListOrdered },

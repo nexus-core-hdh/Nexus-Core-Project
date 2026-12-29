@@ -30,6 +30,7 @@
     "test:sample-flow": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/sample-flow/*.test.ts\"",
     "test:critical-path": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/critical-path/*.test.ts\"",
     "test:line-tna": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/line-tna/*.test.ts\"",
+    "test:task-center": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/task-center/*.test.ts\"",
     "test:production-tna": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/production-tna/*.test.ts\" \"test/replan/*.test.ts\"",
     "test:plm-cards": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/plm-cards/*.test.ts\"",
     "test:plm-templates": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/plm-templates/*.test.ts\"",
@@ -74,7 +75,9 @@
     "prisma:studio": "prisma studio",
     "prisma:seed": "ts-node prisma/seed.ts",
     "fix:fabric-card-yarn-names": "ts-node scripts/fix-fabric-card-yarn-names.ts",
-    "test:report-schedules": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/report-schedules/*.test.ts\""
+    "test:report-schedules": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/report-schedules/*.test.ts\"",
+    "test:access": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/access/*.test.ts\"",
+    "test:approval-matrix": "ts-node -T test/packing-list/prepare-test-db.ts && node --test --test-concurrency=1 -r ts-node/register/transpile-only \"test/approval-matrix/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

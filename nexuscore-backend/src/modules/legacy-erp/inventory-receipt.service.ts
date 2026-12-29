@@ -700,7 +700,7 @@ export class InventoryReceiptService {
     const header = await this.get(id, receiptType);
     // An approved (locked) receipt isn't resubmitted — Unapprove reopens it.
     await this.assertReceiptUnlocked(id);
-    return this.approvalSvc.submit(screenKeyFor(receiptType), String(id), userId, undefined, this.approvalCtx(header, receiptType, companyId));
+    return this.approvalSvc.submit(screenKeyFor(receiptType), String(id), userId, undefined, await this.approvalCtx(header, receiptType, companyId));
   }
 
   async approve(id: number, userId: string, remarks: string | undefined, receiptType: number = RECEIPT_TYPE, companyId?: string) {
@@ -721,10 +721,14 @@ export class InventoryReceiptService {
     // IsApproved UPDATE fails, the ApprovalRequest decision rolls back too, so the two can never
     // observably diverge (approval-required transaction can never sit "approved" with stock
     // still gated, or "not approved" with stock already counting it).
+    // Approval Matrix: an approval that only clears a level (more levels to go) leaves the receipt pending.
+    let final = true;
     await this.prisma.$transaction(async (tx) => {
       if (approvalRequired) {
-        await this.approvalSvc.approve(screenKey, String(id), userId, remarks, tx, this.approvalCtx(header, receiptType, companyId));
+        const r = await this.approvalSvc.approve(screenKey, String(id), userId, remarks, tx, await this.approvalCtx(header, receiptType, companyId));
+        final = r.status === 'approved';
       }
+      if (!final) return;
       // Number(userId)||1 matches this file's own existing UpdatedBy convention everywhere else
       // (the legacy column is a small numeric id with no real mapping to NexusCore's uuid users);
       // the real approver is in the AuditLog row below / the ApprovalRequest decision.
@@ -749,7 +753,7 @@ export class InventoryReceiptService {
     const approvalRequired = await this.approvalSvc.isApprovalRequired(screenKey);
     await this.prisma.$transaction(async (tx) => {
       if (approvalRequired) {
-        await this.approvalSvc.submit(screenKey, String(id), userId, tx, this.approvalCtx(header, receiptType, companyId));
+        await this.approvalSvc.submit(screenKey, String(id), userId, tx, await this.approvalCtx(header, receiptType, companyId));
       }
       await tx.$executeRaw(Prisma.sql`
         UPDATE "IM_Receipt" SET "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL,
@@ -774,7 +778,7 @@ export class InventoryReceiptService {
 
   async reject(id: number, userId: string, remarks: string, receiptType: number = RECEIPT_TYPE, companyId?: string) {
     const header = await this.get(id, receiptType);
-    return this.approvalSvc.reject(screenKeyFor(receiptType), String(id), userId, remarks, undefined, this.approvalCtx(header, receiptType, companyId));
+    return this.approvalSvc.reject(screenKeyFor(receiptType), String(id), userId, remarks, undefined, await this.approvalCtx(header, receiptType, companyId));
   }
 
   // Real entity identity for an approval transition audit row — see ApprovalAuditContext's own
@@ -782,9 +786,13 @@ export class InventoryReceiptService {
   // bypass. `companyId` optional/undefined (e.g. a caller not yet updated) makes ApprovalService
   // fall back to its own pre-existing behavior, same "additive, never a hard requirement"
   // convention as every other audit integration in this file.
-  private approvalCtx(header: any, receiptType: number, companyId?: string): import('../approval/approval.service').ApprovalAuditContext | undefined {
-    if (!companyId) return undefined;
-    return { companyId, entityType: 'IM_Receipt', documentNo: header?.receiptNo ?? null };
+  private async approvalCtx(header: any, receiptType: number, companyId?: string): Promise<import('../approval/approval.service').ApprovalAuditContext | undefined> {
+    // The receipt total picks its Approval Matrix amount band.
+    const [{ total }] = await this.prisma.$queryRaw<{ total: number | null }[]>`
+      SELECT SUM(COALESCE("NetItemTotal", 0))::float8 AS total FROM "IM_ReceiptItem" WHERE "InventoryReceiptId" = ${Number(header?.id)} AND COALESCE("IsDeleted", 0) = 0`;
+    const amount = total == null ? null : Number(total);
+    if (!companyId) return { amount } as any;
+    return { companyId, entityType: 'IM_Receipt', documentNo: header?.receiptNo ?? null, amount };
   }
 
   /** The receipt's approval status; with `userId` (the logged-in user) it also says whether that user is

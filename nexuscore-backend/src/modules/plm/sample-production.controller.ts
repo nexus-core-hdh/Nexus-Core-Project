@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { SampleProductionService, type RegisterQuery } from './sample-production.service';
 import { sampleProductionReady } from './sample-production-schema';
 import { SampleProductionExportService } from './sample-production-export.service';
+import { userGrants } from '../../common/security/user-permissions';
 
 // Sample Production Tracking (PLM → Sample Management). Every route needs an explicit sample-production
 // permission (synced into the permission catalog at startup and granted to the "Full access" role; grantable to
@@ -31,8 +32,7 @@ export class SampleProductionController {
   @Get('access')
   @AllowAuthenticated()
   async access(@CurrentUser('id') userId: string) {
-    const roles = await this.prisma.userRole.findMany({ where: { userId }, include: { role: { include: { permissions: { include: { permission: true } } } } } });
-    const granted = new Set(roles.flatMap((r) => r.role.permissions.map((p) => `${p.permission.module}:${p.permission.action}`)));
+    const { permissions: granted } = await userGrants(this.prisma, userId);
     // `ready`: the Sample Production tables exist (the PLM Template editor shows its Unit / QC columns only then).
     return { ...Object.fromEntries(ACTIONS.map((a) => [a, granted.has(`sample-production:${SP[a].action}`)])), ready: await sampleProductionReady(this.prisma) };
   }

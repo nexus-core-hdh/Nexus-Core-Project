@@ -3,7 +3,8 @@
 // Production Tracking → Line-wise TNA. One Production Order at a time:
 //   1. pick an order that has a TNA (Production TNA → Assign to Order);
 //   2. allocate its quantity to production lines (drafts: line, qty, colour / size / lot, planned start, target
-//      completion, supervisor, team, optional processes skipped, per-line quantities of "manual" processes);
+//      completion, supervisor, team, the processes the line runs — any subset, so e.g. Knitting on one line and Dyeing
+//      on another; each process's lines total ≤ the order quantity — and per-line quantities of "manual" processes);
 //   3. Preview Schedule — the server schedules every draft on its line (duration rule, capacity, working days,
 //      FS / SS / FF / SF + lag, AND / OR, critical path) and lists errors, warnings (delivery date, target date,
 //      capacity conflicts with other orders on the line) and the Production Plan dates that will change;
@@ -128,11 +129,27 @@ export function LineTnaScreen() {
   const approved = ws?.allocations.filter((a) => a.status === "approved") ?? [];
   const cancelled = ws?.allocations.filter((a) => a.status === "cancelled") ?? [];
   const orderQty = ws?.totals.orderQty ?? 0;
-  const draftTotal = drafts.reduce((t, d) => t + (Number(d.quantity) || 0), 0);
-  const approvedTotal = ws?.totals.approved ?? 0;
-  const remaining = Math.round((orderQty - approvedTotal - draftTotal) * 10000) / 10000;
-  const optional = ws?.processes.filter((p) => !p.mandatory) ?? [];
-  const manual = ws?.processes.filter((p) => p.quantityBasis === "manual") ?? [];
+  const processes = ws?.processes ?? [];
+  // A line runs any subset of the processes, so quantities are counted per process: each process's lines never total
+  // more than the order; the order figures follow the least-covered mandatory process (= plain sums when every line runs everything).
+  const coverage = processes.map((p) => {
+    const ap = approved.filter((a) => !a.skipItemNos.includes(p.itemNo)).reduce((t, a) => t + a.quantity, 0);
+    const dr = drafts.filter((d) => !d.skipItemNos.includes(p.itemNo)).reduce((t, d) => t + (Number(d.quantity) || 0), 0);
+    return { p, approved: ap, draft: dr, total: Math.round((ap + dr) * 10000) / 10000 };
+  });
+  const basis = coverage.some((c) => c.p.mandatory) ? coverage.filter((c) => c.p.mandatory) : coverage;
+  const least = basis.length ? basis.reduce((m, c) => (c.total < m.total ? c : m), basis[0]) : null;
+  const approvedTotal = least ? Math.min(...basis.map((c) => c.approved)) : ws?.totals.approved ?? 0;
+  const draftTotal = least ? Math.max(0, least.total - approvedTotal) : drafts.reduce((t, d) => t + (Number(d.quantity) || 0), 0);
+  const over = coverage.filter((c) => c.total - orderQty > 1e-6);
+  const overBy = over.reduce((m, c) => Math.max(m, c.total - orderQty), 0);
+  const remaining = least ? Math.round((orderQty - least.total) * 10000) / 10000 : Math.round((orderQty - approvedTotal - draftTotal) * 10000) / 10000;
+  const manual = processes.filter((p) => p.quantityBasis === "manual");
+  const processLabel = (skip: number[]) => {
+    const runs = processes.filter((p) => !skip.includes(p.itemNo));
+    if (!skip.length || runs.length === processes.length) return "All";
+    return runs.length <= 3 ? runs.map((p) => p.processName).join(", ") : `${runs.length} of ${processes.length}`;
+  };
   const canEdit = !!access?.update && !!ws?.assignment && !ws.workOrder.closed;
 
   const patch = (key: string, p: Partial<Draft>) => { setDrafts((ds) => ds.map((d) => (d.key === key ? { ...d, ...p } : d))); setPreview(null); };
@@ -155,10 +172,12 @@ export function LineTnaScreen() {
       if (!(Number(d.quantity) > 0)) out.push(`${at}: quantity must be more than 0`);
       if (!d.plannedStart) out.push(`${at}: enter the planned start`);
       if (d.targetEnd && d.plannedStart && d.targetEnd < d.plannedStart) out.push(`${at}: target completion is before the planned start`);
+      if (processes.length && processes.every((p) => d.skipItemNos.includes(p.itemNo))) out.push(`${at}: tick at least one process`);
     });
-    if (remaining < -1e-6) out.push(`The lines total more than the order quantity ${fmtNum(orderQty)} (over by ${fmtNum(-remaining)}).`);
+    for (const c of over) out.push(`${c.p.processName}: the lines running it total ${fmtNum(c.total)} — more than the order quantity ${fmtNum(orderQty)} (over by ${fmtNum(c.total - orderQty)}).`);
     return out;
-  }, [drafts, remaining, orderQty]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drafts, ws, orderQty]);
 
   const saveDrafts = async (): Promise<Workspace | null> => {
     if (!ws) return null;
@@ -303,10 +322,10 @@ export function LineTnaScreen() {
               <Stat label="Approved on lines" value={fmtNum(approvedTotal)} tone="text-emerald-700 dark:text-emerald-300" />
               <Stat label="Draft" value={fmtNum(draftTotal)} tone="text-blue-700 dark:text-blue-300" />
               <Stat label="Not allocated" value={fmtNum(Math.max(0, remaining))} tone={remaining > 0 ? "text-amber-700 dark:text-amber-300" : undefined} />
-              <Stat label="Over-allocated" value={remaining < 0 ? fmtNum(-remaining) : "0"} tone={remaining < 0 ? "text-destructive" : undefined} />
+              <Stat label="Over-allocated" value={overBy > 0 ? fmtNum(overBy) : "0"} tone={overBy > 0 ? "text-destructive" : undefined} />
             </div>
             <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted" aria-label="Allocated share of the order">
-              <div className={cn("h-full", remaining < 0 ? "bg-destructive" : "bg-primary")} style={{ width: `${pct}%` }} />
+              <div className={cn("h-full", overBy > 0 ? "bg-destructive" : "bg-primary")} style={{ width: `${pct}%` }} />
             </div>
             {!ws.assignment && (
               <p className="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
@@ -329,9 +348,20 @@ export function LineTnaScreen() {
                       · {p.planStart ? (p.planStart === p.planEnd ? fmtDayMonth(p.planStart) : `${fmtDayMonth(p.planStart)} – ${fmtDayMonth(p.planEnd)}`) : "not planned"}
                     </span>
                     {!p.mandatory && <span className="text-muted-foreground">(optional)</span>}
+                    {(() => {
+                      const c = coverage.find((x) => x.p.itemNo === p.itemNo);
+                      if (!c) return null;
+                      return (
+                        <span className={cn("tabular-nums", c.total - orderQty > 1e-6 ? "text-destructive" : c.total >= orderQty - 1e-6 ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300")}
+                          title="Quantity of the lines that run this process / order quantity" data-process-coverage>
+                          · {fmtNum(c.total)}/{fmtNum(orderQty)}
+                        </span>
+                      );
+                    })()}
                   </span>
                 ))}
               </div>
+              <p className="mt-1.5 text-[11px] text-muted-foreground">Each line runs the processes ticked in its <b>Processes</b> cell — e.g. Knitting on one line and Garment Dyeing on another. Every process&apos;s lines together cover the order quantity.</p>
             </section>
           )}
 
@@ -381,7 +411,7 @@ export function LineTnaScreen() {
                         <td className="font-medium">{a.lineCode} — {a.lineName}</td><td className="text-right tabular-nums">{fmtNum(a.quantity)}</td>
                         <td>{a.color ?? ""}</td><td>{a.size ?? ""}</td><td>{a.lotNo ?? ""}</td>
                         <td>{fmtDate(a.plannedStart)}</td><td>{fmtDate(a.targetEnd)}</td><td>{a.supervisorName ?? "—"}</td><td>{a.teamName ?? "—"}</td>
-                        <td>{a.skipItemNos.length ? `${a.skipItemNos.length} skipped` : "All"}</td><td className="truncate" title={a.remarks ?? undefined}>{a.remarks ?? ""}</td>
+                        <td title={processes.filter((p) => !a.skipItemNos.includes(p.itemNo)).map((p) => `${p.itemNo}. ${p.processName}`).join("\n")}>{processLabel(a.skipItemNos)}</td><td className="truncate" title={a.remarks ?? undefined}>{a.remarks ?? ""}</td>
                         <td className={cn("tabular-nums", a.plannedFinish && ws.workOrder.deliveryDate && a.plannedFinish > ws.workOrder.deliveryDate && "font-medium text-destructive")}>{fmtDate(a.plannedFinish)}</td>
                         <td className="whitespace-nowrap">
                           {access?.approve && ws.dailyReady && !ws.workOrder.closed && (
@@ -417,27 +447,38 @@ export function LineTnaScreen() {
                             onChange={(o) => patch(d.key, { teamId: o ? Number(o.id) : null, teamLabel: (o?.name as string) ?? "" })} />
                         </td>
                         <td>
-                          {optional.length || manual.length ? (
+                          {processes.length ? (
                             <Popover>
                               <PopoverTrigger asChild>
-                                <button type="button" className={cn(cell, "text-left")} aria-label={`Line row ${i + 1} Processes`}>
-                                  {d.skipItemNos.length ? `${d.skipItemNos.length} skipped` : "All"}{manual.length ? ` · ${manual.filter((p) => (d.manualQty[String(p.itemNo)] ?? "") !== "").length}/${manual.length} qty` : ""}
+                                <button type="button" className={cn(cell, "truncate text-left", processes.every((p) => d.skipItemNos.includes(p.itemNo)) && "border-destructive")}
+                                  aria-label={`Line row ${i + 1} Processes`} title={processes.filter((p) => !d.skipItemNos.includes(p.itemNo)).map((p) => `${p.itemNo}. ${p.processName}`).join("\n")}>
+                                  {processes.every((p) => d.skipItemNos.includes(p.itemNo)) ? "None" : processLabel(d.skipItemNos)}{manual.length ? ` · ${manual.filter((p) => (d.manualQty[String(p.itemNo)] ?? "") !== "").length}/${manual.length} qty` : ""}
                                 </button>
                               </PopoverTrigger>
                               <PopoverContent className="w-80 space-y-3 p-3" align="start">
-                                {optional.length > 0 && (
-                                  <div>
-                                    <p className="mb-1 text-xs font-semibold">Optional processes on this line</p>
-                                    {optional.map((p) => (
+                                <div>
+                                  <div className="mb-1 flex items-center justify-between">
+                                    <p className="text-xs font-semibold">Processes on this line</p>
+                                    {canEdit && (
+                                      <span className="flex gap-2 text-[11px]">
+                                        <button type="button" className="text-primary hover:underline" onClick={() => patch(d.key, { skipItemNos: [] })}>All</button>
+                                        <button type="button" className="text-primary hover:underline" onClick={() => patch(d.key, { skipItemNos: processes.map((p) => p.itemNo) })}>None</button>
+                                      </span>
+                                    )}
+                                  </div>
+                                  {processes.map((p) => {
+                                    const c = coverage.find((x) => x.p.itemNo === p.itemNo);
+                                    return (
                                       <label key={p.itemNo} className="flex items-center gap-2 py-0.5 text-xs">
                                         <Checkbox checked={!d.skipItemNos.includes(p.itemNo)} disabled={!canEdit} aria-label={`Line row ${i + 1} run ${p.processName}`}
                                           onCheckedChange={(v) => patch(d.key, { skipItemNos: v === true ? d.skipItemNos.filter((x) => x !== p.itemNo) : [...d.skipItemNos, p.itemNo] })} />
-                                        {p.itemNo}. {p.processName}
+                                        <span className="flex-1">{p.itemNo}. {p.processName}{!p.mandatory && <span className="text-muted-foreground"> (optional)</span>}</span>
+                                        {c && <span className="tabular-nums text-muted-foreground">{fmtNum(c.total)}/{fmtNum(orderQty)}</span>}
                                       </label>
-                                    ))}
-                                    <p className="mt-1 text-[11px] text-muted-foreground">Unticked = skipped; its successors follow its predecessors.</p>
-                                  </div>
-                                )}
+                                    );
+                                  })}
+                                  <p className="mt-1 text-[11px] text-muted-foreground">Tick the processes this line runs; leave the others to other lines (Add Line). The next line&apos;s Planned Start should come after this line finishes.</p>
+                                </div>
                                 {manual.length > 0 && (
                                   <div>
                                     <p className="mb-1 text-xs font-semibold">Planned quantity per process</p>

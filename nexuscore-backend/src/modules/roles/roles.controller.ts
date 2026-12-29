@@ -4,6 +4,8 @@ import { RolesService } from './roles.service';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRolePermissionsDto } from './dto/update-permissions.dto';
 import { AllowAuthenticated, Permissions } from '../../common/decorators/permissions.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { AccessService } from '../access/access.service';
 
 const MANAGE_ROLES = { module: 'roles', action: 'manage' };
 
@@ -63,27 +65,23 @@ export class RolesController {
 @ApiTags('Permission Settings')
 @Controller('permission-settings')
 export class PermissionSettingsController {
-  // Returns { hasPermission: true } for all authenticated users.
-  // Fine-grained ACL can be layered on later without a frontend change.
+  constructor(private readonly access: AccessService) {}
+
+  // The frontend's screen check (sidebar clicks, Module Launcher, screen search), answered from the Users & Roles
+  // screen matrix (AccessService.check). Admin and users still on an unmanaged role keep seeing every screen.
+  @AllowAuthenticated()
   @Get('check')
-  checkResourcePermission(@Query('resourcePath') _resourcePath: string) {
-    return { hasPermission: true };
+  async checkResourcePermission(@Query('resourcePath') resourcePath: string, @CurrentUser('id') userId: string) {
+    const r = await this.access.check(userId, [resourcePath]);
+    return { hasPermission: !!r[resourcePath] };
   }
 
-  // Same no-op logic as `check`, batched: callers that need to check many
-  // resource paths at once (e.g. building a permission-filtered screen index
-  // across the whole menu) can do it in one request instead of one per path —
-  // avoids tripping the global rate limiter on what would otherwise be dozens
-  // of individual round trips for what is, today, always the same answer.
+  // Batched form of `check` — one request for the whole menu (the global rate limiter makes one request per screen fail).
   // A read, so any signed-in user may call it.
   @AllowAuthenticated()
   @Post('check-batch')
-  checkResourcePermissionsBatch(@Body('resourcePaths') resourcePaths: string[]) {
-    const result: Record<string, boolean> = {};
-    for (const path of resourcePaths ?? []) {
-      result[path] = true;
-    }
-    return { permissions: result };
+  async checkResourcePermissionsBatch(@Body('resourcePaths') resourcePaths: string[], @CurrentUser('id') userId: string) {
+    return { permissions: await this.access.check(userId, Array.isArray(resourcePaths) ? resourcePaths.slice(0, 5000) : []) };
   }
 
   @Get('matrix')

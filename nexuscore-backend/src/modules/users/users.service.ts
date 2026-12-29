@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { randomInt } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { invalidateAccessCache, userGrants } from '../../common/security/user-permissions';
 import { AuditService } from '../audit/audit.service';
 import { CreateUserWithRoleDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
@@ -239,6 +240,7 @@ export class UsersService {
       create: { userId, roleId, assignedBy },
       update: { assignedBy },
     });
+    invalidateAccessCache();
 
     return { message: `Role "${role.name}" assigned to user` };
   }
@@ -246,6 +248,7 @@ export class UsersService {
   async removeRole(userId: string, roleId: string) {
     try {
       await this.prisma.userRole.delete({ where: { userId_roleId: { userId, roleId } } });
+      invalidateAccessCache();
     } catch {
       throw new BadRequestException('Role not assigned to user');
     }
@@ -253,19 +256,6 @@ export class UsersService {
   }
 
   async getPermissions(userId: string) {
-    const userRoles = await this.prisma.userRole.findMany({
-      where: { userId },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-
-    const permissions = [
-      ...new Set(
-        userRoles.flatMap((ur) =>
-          ur.role.permissions.map((rp) => `${rp.permission.module}:${rp.permission.action}`),
-        ),
-      ),
-    ];
-
-    return { data: permissions };
+    return { data: [...(await userGrants(this.prisma, userId)).permissions] };
   }
 }

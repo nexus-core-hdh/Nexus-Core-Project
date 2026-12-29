@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
-import { PermissionModule } from '../../common/decorators/permissions.decorator';
+import { PermissionModule, Permissions } from '../../common/decorators/permissions.decorator';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PlmDefinitionsService } from './plm-definitions.service';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -61,6 +61,8 @@ export class PlmDefinitionsController {
   // Employee Cards
   @Get('employee-cards') async listEmployees(@CurrentUser() u: any, @Query('branchId') b?: string, @Query('departmentId') d?: string) { return this.svc.listEmployees(b || u.branchId, d, await this.svc.masterListScope('employeeCard', u, b)); }
   @Post('employee-cards') async createEmployee(@Body() dto: any, @CurrentUser() u: any) { return this.svc.createEmployee(await this.svc.masterCreateData('employeeCard', dto, u)); }
+  // Login User picker (Task Center): the company's logins — only for those who may edit Employee Cards.
+  @Get('employee-cards/login-users') @Permissions({ module: 'plm', action: 'update' }) loginUsers(@CurrentUser() u: any) { return this.svc.loginUsers(u); }
   @Get('employee-cards/:id') async getEmployee(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'read'); return this.svc.getEmployee(id); }
   @Put('employee-cards/:id') async updateEmployee(@Param('id') id: string, @Body() dto: any, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'write'); return this.svc.updateEmployee(id, await this.svc.masterUpdateData('employeeCard', id, dto, u)); }
   @Delete('employee-cards/:id') async deleteEmployee(@Param('id') id: string, @CurrentUser() u: any) { await this.svc.assertMasterInCompany('employeeCard', id, u, 'write'); return this.svc.deleteEmployee(id); }

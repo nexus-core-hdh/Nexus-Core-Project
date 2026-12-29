@@ -9,6 +9,7 @@ import { ProductionTrackingExportService, TrackingReport } from './production-tr
 import { ISSUE_KINDS, IssueKind, ProductionTrackingReportsService } from './production-tracking-reports.service';
 import { ProductionPlanService, PlanRowInput } from './production-plan.service';
 import type { OrderStatus } from './production-tracking.calc';
+import { userGrants } from '../../common/security/user-permissions';
 
 // Production Tracking (top-level menu). Every read needs production-tracking:read and every
 // Production Plan write production-tracking:update — both synced into the permission catalog at
@@ -82,9 +83,9 @@ export class ProductionTrackingController {
   @Get('access')
   @AllowAuthenticated()
   async access(@CurrentUser('id') userId: string) {
-    const roles = await this.prisma.userRole.findMany({ where: { userId }, include: { role: { include: { permissions: { include: { permission: true } } } } } });
-    const granted = new Set(roles.flatMap((r) => r.role.permissions.map((p) => `${p.permission.module}:${p.permission.action}`)));
-    return { read: granted.has('production-tracking:read'), updatePlan: granted.has('production-tracking:update') };
+    const { permissions: granted } = await userGrants(this.prisma, userId);
+    // taskCenter: the sidebar's Production TNA section also shows (with Task Center only) for task-center:read alone.
+    return { read: granted.has('production-tracking:read'), updatePlan: granted.has('production-tracking:update'), taskCenter: granted.has('task-center:read') };
   }
 
   @Get('overview') @Permissions(PT_READ)

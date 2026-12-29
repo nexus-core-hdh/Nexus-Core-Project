@@ -44,6 +44,7 @@ import { WorkOrderSummaryService } from '../legacy-erp/work-order-summary.servic
 import { ORDER_SUMMARY_WORK_ORDER_FIELD, orderSummarySections } from './work-order-summary.report';
 import { currentLegacyCompany } from '../legacy-erp/legacy-company-scope';
 import { accountingSchemaReady, ACCOUNTING_SCHEMA_MISSING } from '../legacy-erp/accounting-schema';
+import { userGrants } from '../../common/security/user-permissions';
 import {
   OM_ENTRY_FIELDS, OM_ENTRY_SOURCE_KEY, OM_ENTRY_VIEW_SIZES, OM_ENTRY_VIEW_SUMMARY, OrderManufacturingContext, orderManufacturingEntrySections,
 } from './order-manufacturing-entry.report';
@@ -305,13 +306,8 @@ export class ReportBuilderService {
 
   private async capabilities(module: string, user: ReportUser) {
     const permission = reportModule(module).permission;
-    const roles = await this.prisma.userRole.findMany({
-      where: { userId: user.id },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-    const granted = new Set(
-      roles.flatMap((r) => r.role.permissions.filter((rp) => rp.permission.module === permission).map((rp) => rp.permission.action)),
-    );
+    const all = (await userGrants(this.prisma, user.id)).permissions;
+    const granted = new Set([...all].filter((p) => p.startsWith(`${permission}:`)).map((p) => p.slice(permission.length + 1)));
     return {
       view: granted.has('view'),
       create: granted.has('create'),

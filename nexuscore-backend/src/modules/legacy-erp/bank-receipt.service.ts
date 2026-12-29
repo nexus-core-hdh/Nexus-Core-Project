@@ -305,7 +305,9 @@ export class BankReceiptService {
   }
 
   async get(id: number) {
-    return this.findOne(Prisma.sql`h."RecId" = ${id}`);
+    const h = await this.findOne(Prisma.sql`h."RecId" = ${id}`);
+    // The screen submits after Save and offers Approve only while pending when approval is on (Approval Matrix).
+    return { ...h, approvalRequired: this.approvalSvc ? await this.approvalSvc.isApprovalRequired(SCREEN_KEY) : false };
   }
 
   // ── Approval (General Settings › Approval Configuration) ──────────────────────────────────
@@ -316,8 +318,13 @@ export class BankReceiptService {
   // route). Approval is NOT posting: an approved receipt is read-only but has no GL effect until it is
   // posted (bank-receipt-posting.service.ts).
 
-  private approvalCtx(header: any, companyId?: string): ApprovalAuditContext | undefined {
-    return companyId ? { companyId, entityType: 'BankReceipt', documentNo: header?.receiptNo ?? null } : undefined;
+  private async approvalCtx(header: any, companyId?: string): Promise<ApprovalAuditContext | undefined> {
+    // The receipt's amount (its debit or credit side, whichever is larger) picks its Approval Matrix amount band.
+    const [{ total }] = await this.prisma.$queryRaw<{ total: number | null }[]>(Prisma.sql`
+      SELECT GREATEST(SUM(COALESCE("Debit", 0)), SUM(COALESCE("Credit", 0)))::float8 AS total
+      FROM "FI_BankReceiptItem" WHERE "BankReceiptId" = ${Number(header?.id)} AND "IsDeleted" = 0`);
+    const amount = total == null ? null : Number(total);
+    return companyId ? { companyId, entityType: 'BankReceipt', documentNo: header?.receiptNo ?? null, amount } : ({ amount } as any);
   }
 
   private approvals(): ApprovalService {
@@ -338,7 +345,7 @@ export class BankReceiptService {
   async submitForApproval(id: number, userId: string, companyId?: string) {
     const header = await this.get(id);
     if (header.readOnlyReason) throw new ConflictException(`Bank receipt ${header.receiptNo} is ${header.readOnlyReason}`);
-    return this.approvals().submit(SCREEN_KEY, String(id), userId, undefined, this.approvalCtx(header, companyId));
+    return this.approvals().submit(SCREEN_KEY, String(id), userId, undefined, await this.approvalCtx(header, companyId));
   }
 
   async approve(id: number, userId: string, remarks: string | undefined, companyId?: string) {
@@ -353,7 +360,10 @@ export class BankReceiptService {
       const [{ n }] = await tx.$queryRaw<{ n: number }[]>(Prisma.sql`
         SELECT count(*)::int as n FROM "FI_BankReceiptItem" WHERE "BankReceiptId" = ${id} AND "IsDeleted" = 0`);
       if (!n) throw new BadRequestException('Add at least one line before approving.');
-      if (approvalRequired) await this.approvals().approve(SCREEN_KEY, String(id), userId, remarks, tx, this.approvalCtx(header, companyId));
+      if (approvalRequired) {
+        const r = await this.approvals().approve(SCREEN_KEY, String(id), userId, remarks, tx, await this.approvalCtx(header, companyId));
+        if (r.status !== 'approved') return; // Approval Matrix: a level cleared, more to go — still pending
+      }
       await tx.$executeRaw(Prisma.sql`
         UPDATE "FI_BankReceipt" SET "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1}, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
         WHERE "RecId" = ${id}`);
@@ -375,7 +385,7 @@ export class BankReceiptService {
       }
       if (h.isCancelled || h.isClosed) throw new ConflictException(`Bank receipt ${h.receiptNo} is ${h.isCancelled ? 'cancelled' : 'closed'}`);
       // As Inventory Receipts: with a configuration it goes back to Pending Approval.
-      if (approvalRequired) await this.approvals().submit(SCREEN_KEY, String(id), userId, tx, this.approvalCtx(header, companyId));
+      if (approvalRequired) await this.approvals().submit(SCREEN_KEY, String(id), userId, tx, await this.approvalCtx(header, companyId));
       await tx.$executeRaw(Prisma.sql`
         UPDATE "FI_BankReceipt" SET "IsApproved" = 0, "ApprovedAt" = NULL, "ApprovedBy" = NULL, "UpdatedAt" = now(), "UpdatedBy" = ${Number(userId) || 1}
         WHERE "RecId" = ${id}`);
@@ -386,7 +396,7 @@ export class BankReceiptService {
 
   async reject(id: number, userId: string, remarks: string, companyId?: string) {
     const header = await this.get(id);
-    return this.approvals().reject(SCREEN_KEY, String(id), userId, remarks, undefined, this.approvalCtx(header, companyId));
+    return this.approvals().reject(SCREEN_KEY, String(id), userId, remarks, undefined, await this.approvalCtx(header, companyId));
   }
 
   async getApprovalStatus(id: number) {

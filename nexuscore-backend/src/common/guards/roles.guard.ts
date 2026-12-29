@@ -5,6 +5,7 @@ import {
   resolveRequiredPermissions,
 } from '../decorators/permissions.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
+import { userGrants } from '../security/user-permissions';
 
 /**
  * Server-side RBAC on the existing Role -> RolePermission -> Permission(module, action) model.
@@ -35,16 +36,8 @@ export class RolesGuard implements CanActivate {
     }
     if (resolution.kind === 'authenticated') return true;
 
-    const userRoles = await this.prisma.userRole.findMany({
-      where: { userId: user.id },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-
-    const granted = new Set(
-      userRoles.flatMap((ur) =>
-        ur.role.permissions.map((rp) => `${rp.permission.module}:${rp.permission.action}`),
-      ),
-    );
+    // Role grants, or for roles managed by the Users & Roles screen matrix the grants derived from their screens.
+    const { permissions: granted } = await userGrants(this.prisma, user.id);
 
     const hasAll = resolution.permissions.every((p) => granted.has(`${p.module}:${p.action}`));
     if (!hasAll) throw new ForbiddenException('Insufficient permissions');

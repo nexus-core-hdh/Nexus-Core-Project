@@ -123,6 +123,8 @@ export class PlmDefinitionsService {
     const { id: _id, ...data } = dto ?? {};
     data.branchId = await branchForCreate(this.prisma, user, data.branchId);
     await assertRefsInCompany(this.prisma, data, user, MASTER_REFS[model] ?? {});
+    if (model === 'employeeCard') await this.cleanLoginUser(data, user, null);
+    else delete data.userId;
     return data;
   }
   /** The data an update may write: never another company's branch (nor clearing it), and its links stay the company's. */
@@ -131,6 +133,7 @@ export class PlmDefinitionsService {
     const { id: _id, ...data } = dto ?? {};
     await assertBranchChangeInCompany(this.prisma, data, user, saved?.branchId);
     await assertRefsInCompany(this.prisma, data, user, MASTER_REFS[model] ?? {}, saved ?? {});
+    if (model === 'employeeCard') await this.cleanLoginUser(data, user, id);
     return data;
   }
 
@@ -278,8 +281,28 @@ export class PlmDefinitionsService {
   }
 
   // ── Employee Cards ────────────────────────────────────────────────────────────
+  // Login User (Task Center, user decision 2026-12-28): EmployeeCard.userId names the NexusCore login that IS this
+  // employee — the Task Center's My / Department tasks follow it. It must be a user of the same company, and one
+  // login is one employee (a second card naming it is refused).
+  private async cleanLoginUser(data: any, user: ScopeUser, employeeId: string | null) {
+    if (!('userId' in data)) return;
+    const v = data.userId == null || String(data.userId).trim() === '' ? null : String(data.userId).trim();
+    data.userId = v;
+    if (!v) return;
+    const u = await this.prisma.user.findFirst({ where: { id: v, companyId: user.companyId }, select: { id: true } });
+    if (!u) throw new BadRequestException('Login User is not a user of this company');
+    const taken = await this.prisma.employeeCard.findFirst({ where: { userId: v, ...(employeeId ? { id: { not: employeeId } } : {}) }, select: { name: true, employeeNumber: true } });
+    if (taken) throw new ConflictException(`This login is already linked to employee ${taken.employeeNumber} ${taken.name}`);
+  }
+  /** The company's active logins for the Login User picker, each with the employee it is linked to (if any). */
+  async loginUsers(user: ScopeUser) {
+    const users = await this.prisma.user.findMany({ where: { companyId: user.companyId, isActive: true }, select: { id: true, name: true, email: true }, orderBy: { name: 'asc' } });
+    const linked = users.length ? await this.prisma.employeeCard.findMany({ where: { userId: { in: users.map((u) => u.id) } }, select: { id: true, userId: true, name: true, employeeNumber: true } }) : [];
+    const by = new Map(linked.map((e) => [e.userId, e]));
+    return users.map((u) => ({ ...u, employee: by.has(u.id) ? { id: by.get(u.id)!.id, name: by.get(u.id)!.name, employeeNumber: by.get(u.id)!.employeeNumber } : null }));
+  }
   async listEmployees(branchId?: string, departmentId?: string, scope?: Record<string, unknown>) {
-    return this.prisma.employeeCard.findMany({
+    const rows = await this.prisma.employeeCard.findMany({
       where: {
         ...(scope ?? (branchId ? { branchId } : {})),
         ...(departmentId ? { departmentId } : {}),
@@ -287,6 +310,10 @@ export class PlmDefinitionsService {
       include: { department: { select: { id: true, name: true } } },
       orderBy: { name: 'asc' },
     });
+    const ids = [...new Set(rows.map((r) => r.userId).filter(Boolean) as string[])];
+    const users = ids.length ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true } }) : [];
+    const by = new Map(users.map((u) => [u.id, u]));
+    return rows.map((r) => ({ ...r, loginUser: r.userId ? by.get(r.userId) ?? null : null }));
   }
   async createEmployee(dto: any) {
     return this.prisma.employeeCard.create({

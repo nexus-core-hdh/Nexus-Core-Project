@@ -244,7 +244,7 @@ export function TnaSheet({ tna, canUpdate, reloadKey }: {
   );
 }
 
-function MilestoneDialog({ order, line: l, today, canUpdate, onClose, onSaved }: {
+export function MilestoneDialog({ order, line: l, today, canUpdate, onClose, onSaved }: {
   order: TnaTrackingOrder; line: TnaTrackingLine; today: string; canUpdate: boolean; onClose: () => void; onSaved: () => void;
 }) {
   const m = l.milestone;

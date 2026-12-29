@@ -1,5 +1,6 @@
 "use client";
 
+import { ApprovalLevelsNote } from "@/components/access/approval-levels";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { BookCheck, CheckCircle2, FilePlus2, List, Lock, Pencil, RefreshCw, RotateCcw, Save, Search, Trash2, Undo2 } from "lucide-react";
@@ -61,6 +62,7 @@ interface Header {
   debit: number; credit: number;
   readOnlyReason: string | null;
   isApproved?: boolean;
+  approvalRequired?: boolean;
   isLocked?: boolean;
   glReceiptId?: number | null;
 }
@@ -178,11 +180,25 @@ export default function BankReceiptPage() {
     setFindNo(h.receiptNo ?? "");
   };
 
+  const [approval, setApproval] = useState<any | null>(null);
+  /** With approval on (Approval Matrix): the request's status and level progress. */
+  const loadApproval = async (id: number, h: Header | null) => {
+    if (!h?.approvalRequired) { setApproval(null); return; }
+    setApproval(await client.approvalStatus(id).catch(() => null));
+  };
+  /** After a Save with approval on, the receipt goes (back) to Pending Approval, as Inventory Receipts do. */
+  const submitIfRequired = async (id: number) => {
+    const h: Header = await client.get(id);
+    if (h.approvalRequired && !h.isApproved) await client.submitForApproval(id).catch((e: any) => toast.error(e?.message || "Could not send the receipt for approval"));
+    await loadApproval(id, h);
+  };
   const load = async (id: number) => {
     setLoading(true);
     setLoadError(null);
     try {
-      apply(await client.get(id));
+      const h: Header = await client.get(id);
+      apply(h);
+      await loadApproval(id, h);
     } catch (e: any) {
       setLoadError(e?.message || "Could not load the bank receipt");
     } finally {
@@ -213,6 +229,7 @@ export default function BankReceiptPage() {
         const left = (await grid.current?.savePending()) ?? 0;
         if (left) toast.warning(`Saved; ${left} line(s) need a bank account and are not saved yet`);
         else toast.success("Saved");
+        await submitIfRequired(receiptId);
       } else {
         const created: Header = await client.create({ ...headerDto(form), receiptType, receiptNo: form.receiptNo.trim() || undefined });
         apply(created);
@@ -221,6 +238,7 @@ export default function BankReceiptPage() {
         apply(await client.get(created.id));
         if (failed) toast.warning(`Bank receipt ${created.receiptNo} created; ${failed} line(s) need a bank account and were not saved`);
         else toast.success(`Bank receipt ${created.receiptNo} created`);
+        await submitIfRequired(created.id);
       }
     } catch (e: any) {
       toast.error(e?.message || "Could not save the bank receipt");
@@ -258,7 +276,8 @@ export default function BankReceiptPage() {
       setBusy(null);
     }
   };
-  const approve = () => run("approve", () => client.approve(receiptId!), () => `Bank receipt ${header?.receiptNo} approved`);
+  const approve = () => run("approve", () => client.approve(receiptId!),
+    (r) => (r?.isApproved ? `Bank receipt ${header?.receiptNo} approved` : "Your level is approved — sent to the next level"));
   const unapprove = () => run("unapprove", () => client.unapprove(receiptId!), () => `Bank receipt ${header?.receiptNo} unapproved`);
   const openPostDialog = async () => {
     if (!receiptId) return;
@@ -329,11 +348,17 @@ export default function BankReceiptPage() {
             {status}
           </Badge>
         )}
+        {header?.approvalRequired && !header.isApproved && (
+          <Badge variant="secondary" className="h-5 text-[11px] font-normal" data-testid="br-approval">
+            {approval?.status === "pending_approval" ? "Pending Approval" : approval?.status === "rejected" ? "Rejected" : "Not sent for approval"}
+          </Badge>
+        )}
+        <ApprovalLevelsNote status={approval} />
         <div className="ml-auto flex flex-wrap items-center gap-1">
           <ListButton href={BANK_RECEIPTS_LIST_PATH} className={btn} />
           {receiptType && <Button variant="outline" size="sm" className={btn} onClick={() => navigateOrOpenTab(router, `${BANK_RECEIPT_PATH}?mode=create&receiptType=${receiptType}`)}><FilePlus2 className="mr-1 h-3.5 w-3.5" />New</Button>}
           {/* Approval / posting: saved receipts only, never while there are unsaved edits. */}
-          {header && !header.isApproved && !header.readOnlyReason && mode !== "view" && (
+          {header && !header.isApproved && !header.readOnlyReason && mode !== "view" && (!header.approvalRequired || approval?.status === "pending_approval") && (
             <Button variant="outline" size="sm" className={btn} onClick={approve} disabled={!!busy || loading || dirty} data-testid="br-approve"
               title={dirty ? "Save your changes first" : "Approve this receipt (it becomes read-only)"}><CheckCircle2 className="mr-1 h-3.5 w-3.5" />Approve</Button>
           )}

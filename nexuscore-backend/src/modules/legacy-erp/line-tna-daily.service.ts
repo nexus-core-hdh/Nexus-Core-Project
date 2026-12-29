@@ -684,11 +684,12 @@ export class LineTnaDailyService {
       if (quantity > movable + EPS) {
         throw new BadRequestException(`Line ${src.lineCode} has produced ${fmt(started)} of its ${fmt(Number(a.qty))} — at most ${fmt(Math.max(0, movable))} can move.`);
       }
-      // The target: an existing draft of the same line / colour / size / lot grows; an approved one is refused; else a new draft.
+      // The target: an existing draft of the same line / colour / size / lot / processes grows; an approved one is refused; else a new draft.
       const [same] = await tx.$queryRaw<any[]>(Prisma.sql`
         SELECT id, status FROM "WorkOrderLineAllocation" WHERE "workOrderId" = ${workOrderId} AND "lineId" = ${toLineId} AND status <> 'cancelled'
           AND lower(COALESCE(color, '')) = lower(COALESCE(${src.color}::text, '')) AND lower(COALESCE(size, '')) = lower(COALESCE(${src.size}::text, ''))
-          AND lower(COALESCE("lotNo", '')) = lower(COALESCE(${src.lotNo}::text, '')) FOR UPDATE`);
+          AND lower(COALESCE("lotNo", '')) = lower(COALESCE(${src.lotNo}::text, ''))
+          AND "skipItemNos" = ${(src.skipItemNos ?? []).map(Number)}::int[] FOR UPDATE`);
       if (same?.status === 'approved') {
         throw new ConflictException(`Line ${line.LineCode} already has an approved allocation of this colour / size / lot — give the moved quantity its own lot, or reallocate into a new line.`);
       }

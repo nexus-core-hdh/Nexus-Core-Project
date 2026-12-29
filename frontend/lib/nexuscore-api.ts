@@ -174,7 +174,9 @@ export const plmApi = {
   measurementDefs: { list: () => api.get(plm('/measurement-definitions')), create: (d: any) => api.post(plm('/measurement-definitions'), d), update: (id: string, d: any) => api.put(plm(`/measurement-definitions/${id}`), d), delete: (id: string) => api.delete(plm(`/measurement-definitions/${id}`)) },
   departments: { list: (q?: any) => api.get(plm('/department-cards', q)), create: (d: any) => api.post(plm('/department-cards'), d), get: (id: string) => api.get(plm(`/department-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/department-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/department-cards/${id}`)), employees: (id: string) => api.get(plm(`/department-cards/${id}/employees`)) },
   processCards: { list: (q?: any) => api.get(plm('/process-cards', q)), create: (d: any) => api.post(plm('/process-cards'), d), get: (id: string) => api.get(plm(`/process-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/process-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/process-cards/${id}`)) },
-  employees: { list: (q?: any) => api.get(plm('/employee-cards', q)), create: (d: any) => api.post(plm('/employee-cards'), d), get: (id: string) => api.get(plm(`/employee-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/employee-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/employee-cards/${id}`)) },
+  employees: { list: (q?: any) => api.get(plm('/employee-cards', q)), create: (d: any) => api.post(plm('/employee-cards'), d), get: (id: string) => api.get(plm(`/employee-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/employee-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/employee-cards/${id}`)),
+    /** Login User picker (Task Center): the company's logins, each with the employee it is linked to. Needs plm:update. */
+    loginUsers: () => api.get<{ id: string; name: string; email: string; employee: { id: string; name: string; employeeNumber: string } | null }[]>(plm('/employee-cards/login-users')) },
   resources: { list: (q?: any) => api.get(plm('/resource-cards', q)), create: (d: any) => api.post(plm('/resource-cards'), d), get: (id: string) => api.get(plm(`/resource-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/resource-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/resource-cards/${id}`)) },
   activityTypes: { list: (q?: any) => api.get(plm('/activity-type-cards', q)), create: (d: any) => api.post(plm('/activity-type-cards'), d), get: (id: string) => api.get(plm(`/activity-type-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/activity-type-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/activity-type-cards/${id}`)) },
   colors: { list: (q?: any) => api.get(plm('/color-cards', q)), create: (d: any) => api.post(plm('/color-cards'), d), get: (id: string) => api.get(plm(`/color-cards/${id}`)), update: (id: string, d: any) => api.put(plm(`/color-cards/${id}`), d), delete: (id: string) => api.delete(plm(`/color-cards/${id}`)) },
@@ -1955,7 +1957,7 @@ async function downloadGetFile(path: string, fallbackName: string) {
 }
 const PT = '/legacy-erp/production-tracking';
 export const productionTrackingApi = {
-  access: () => api.get<{ read: boolean; updatePlan: boolean }>(`${PT}/access`),
+  access: () => api.get<{ read: boolean; updatePlan: boolean; taskCenter?: boolean }>(`${PT}/access`),
   overview: (f: Record<string, any>) => api.get(`${PT}/overview${trackingQuery(f)}`),
   orders: (f: Record<string, any>) => api.get(`${PT}/orders${trackingQuery(f)}`),
   order: (id: number) => api.get(`${PT}/orders/${id}`),
@@ -2041,3 +2043,73 @@ export const lineTnaApi = {
 };
 export type LineReportKey = 'line-tracking' | 'process-detail' | 'plan-vs-actual' | 'delays' | 'efficiency' | 'people' | 'expense';
 export type LineReportQuery = { from?: string; to?: string; status?: string; employeeId?: string; workOrderIds?: string; lineIds?: string; processIds?: string; teamIds?: string };
+
+// ── Users & Roles — ERP-wide screen access (backend: modules/access, common/security/screen-access.ts) ──────────
+export interface MyAccess { ready: boolean; admin: boolean; legacy: boolean; screens: Record<string, string[]>; governed: string[] }
+export interface AccessNode { key: string; kind: 'module' | 'submodule' | 'screen'; parentKey: string | null; title: string; href: string | null; actions: string[]; backend: string[] }
+export interface AccessRole { id: string; name: string; description: string | null; isSystem: boolean; managed: boolean; users: number; grants: number; legacyPermissions: number }
+export interface AccessOverride { nodeKey: string; action: string; effect: 'grant' | 'deny' }
+export const accessApi = {
+  me: () => api.get<MyAccess>('/access/me'),
+  catalog: () => api.get<{ nodes: AccessNode[]; labels: Record<string, string> }>('/access/catalog'),
+  syncCatalog: (nodes: { key: string; kind: string; parentKey: string | null; title: string; href: string | null; sortOrder: number }[]) =>
+    api.post<{ nodes: AccessNode[]; labels: Record<string, string> }>('/access/catalog/sync', { nodes }),
+  coverage: () => api.get<any>('/access/coverage'),
+  roles: () => api.get<AccessRole[]>('/access/roles'),
+  createRole: (body: { name: string; description?: string | null; copyFromRoleId?: string | null }) => api.post<AccessRole>('/access/roles', body),
+  updateRole: (id: string, body: { name?: string; description?: string | null }) => api.put<AccessRole>(`/access/roles/${id}`, body),
+  deleteRole: (id: string) => api.delete(`/access/roles/${id}`),
+  matrix: (id: string) => api.get<{ role: { id: string; name: string; isSystem: boolean; managed: boolean }; grants: Record<string, string[]> }>(`/access/roles/${id}/matrix`),
+  saveMatrix: (id: string, grants: Record<string, string[]>) => api.put<{ role: any; grants: Record<string, string[]> }>(`/access/roles/${id}/matrix`, { grants }),
+  users: () => api.get<any[]>('/access/users'),
+  setUserRoles: (id: string, roleIds: string[]) => api.put<any>(`/access/users/${id}/roles`, { roleIds }),
+  overrides: (id: string) => api.get<AccessOverride[]>(`/access/users/${id}/overrides`),
+  saveOverrides: (id: string, overrides: AccessOverride[]) => api.put<AccessOverride[]>(`/access/users/${id}/overrides`, { overrides }),
+  effective: (id: string) => api.get<any>(`/access/users/${id}/effective`),
+};
+
+// ── Approval Matrix (Users & Access Control → Approval Matrix; backend modules/approval/approval-matrix*) ──
+export interface ApprovalMatrixLevel { level: number; roleIds: string[] }
+export interface ApprovalMatrixBand { id?: string; upToAmount: number | null; levels: ApprovalMatrixLevel[] }
+export interface ApprovalMatrixScreen {
+  screenKey: string; screenName: string; group: string; approvalRequired: boolean; selfApprovalAllowed: boolean;
+  updatedAt: string | null; bands: ApprovalMatrixBand[]; pending: number;
+}
+/** A document's walk through its approval levels (ApprovalProgress), as approval-status endpoints return it. */
+export interface ApprovalProgressInfo {
+  amount: number | null; currentLevel: number;
+  levels: { level: number; roleIds: string[]; roleNames: string[] }[];
+  steps: { level: number; userId: string; userName: string | null; at: string; remarks: string | null }[];
+}
+export const approvalMatrixApi = {
+  list: () => api.get<{ screens: ApprovalMatrixScreen[]; roles: { id: string; name: string; isSystem: boolean }[] }>('/approval-matrix'),
+  save: (body: { screenKey: string; approvalRequired: boolean; selfApprovalAllowed: boolean; bands: ApprovalMatrixBand[] }) =>
+    api.put<ApprovalMatrixScreen>('/approval-matrix', body),
+};
+
+// Production TNA → Task Center (backend legacy-erp/task-center.controller.ts): read-only — Order TNA + Line-wise TNA
+// processes as tasks; My / Department / Company scopes, each with its own right.
+export type TaskScope = 'my' | 'department' | 'company';
+export type TaskStatus = 'not-started' | 'in-progress' | 'completed' | 'overdue' | 'on-hold';
+export interface TaskAssignee { kind: 'supervisor' | 'team' | 'resource'; id: string; name: string; employeeIds: string[] }
+export interface TaskCounts { total: number; inProgress: number; notStarted: number; completed: number; overdue: number; onHold: number; completedToday: number }
+export interface TaskEmployee { id: string; name: string; employeeNumber: string; departmentId: string | null; departmentName: string | null }
+export interface TaskItem {
+  key: string; kind: 'order' | 'line'; id: number; workOrderId: number; workOrderNo: string | null; customer: string | null;
+  style: { code: string | null; name: string | null }; deliveryDate: string | null; tnaId: number | null; tnaNo: string | null;
+  itemNo: number; processId: number; processCode: string | null; processName: string; activity: string | null;
+  line: { id: number; code: string | null; name: string | null; quantity: number | null } | null;
+  department: { id: string; name: string } | null; assignees: TaskAssignee[];
+  plannedStart: string | null; plannedEnd: string | null; actualStart: string | null; actualEnd: string | null;
+  plannedQty: number | null; completedQty: number | null; unit: string | null; progress: number | null;
+  status: TaskStatus; delayDays: number; onHold: boolean; holdReason: string | null;
+  milestone: { status: string | null; round: number | null; label: string | null; submittedAt: string | null; doneAt: string | null; remarks: string | null } | null;
+  hasProduction: boolean; mine: boolean;
+}
+export interface TaskList { scope: TaskScope; today: string; truncated: boolean; employee: TaskEmployee | null; counts: Partial<Record<TaskScope, TaskCounts>>; tasks: TaskItem[] }
+export interface TaskCenterAccess { read: boolean; department: boolean; company: boolean; holdAndMilestone: boolean; openTna: boolean; openLineDaily: boolean; employee: TaskEmployee | null }
+const TASK_CENTER = '/legacy-erp/task-center';
+export const taskCenterApi = {
+  access: () => api.get<TaskCenterAccess>(`${TASK_CENTER}/access`),
+  tasks: (scope: TaskScope) => api.get<TaskList>(`${TASK_CENTER}/${scope}`),
+};

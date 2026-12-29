@@ -486,9 +486,24 @@ export class LineTnaService {
       FROM "WorkOrderLineReallocation" r JOIN "WorkOrderLineAllocation" fa ON fa.id = r."fromAllocationId" JOIN "MA_Line" fl ON fl."RecId" = fa."lineId"
       JOIN "MA_Line" tl ON tl."RecId" = r."toLineId" WHERE r."workOrderId" = ${workOrderId} ORDER BY r."createdAt" DESC`)) : [];
     const live = allocations.filter((a) => a.status !== 'cancelled');
-    const allocated = live.reduce((t, a) => t + Number(a.quantity), 0);
-    const approved = live.filter((a) => a.status === 'approved').reduce((t, a) => t + Number(a.quantity), 0);
     const orderQty = snap?.orderQty ?? 0;
+    // Each process's quantity on lines; the order totals follow the least-covered mandatory process (= the plain sum
+    // when every line runs every process).
+    const coverage = processes.map((p) => {
+      const runs = live.filter((a) => !a.skipItemNos.includes(p.itemNo));
+      return {
+        itemNo: p.itemNo, mandatory: p.mandatory,
+        allocated: runs.reduce((t, a) => t + Number(a.quantity), 0),
+        approved: runs.filter((a) => a.status === 'approved').reduce((t, a) => t + Number(a.quantity), 0),
+      };
+    });
+    const basis = coverage.some((c) => c.mandatory) ? coverage.filter((c) => c.mandatory) : coverage;
+    const allocated = basis.length ? Math.min(...basis.map((c) => c.allocated)) : live.reduce((t, a) => t + Number(a.quantity), 0);
+    const approved = basis.length ? Math.min(...basis.map((c) => c.approved)) : live.filter((a) => a.status === 'approved').reduce((t, a) => t + Number(a.quantity), 0);
+    for (const p of processes as (OrderProcess & { allocated?: number; approvedQty?: number })[]) {
+      const c = coverage.find((x) => x.itemNo === p.itemNo)!;
+      p.allocated = c.allocated; p.approvedQty = c.approved;
+    }
     return {
       today,
       workOrder: {
@@ -554,12 +569,13 @@ export class LineTnaService {
         const teamId = this.posInt(raw.teamId, `${at}: Team`);
         await this.assertEmployees([supervisorEmployeeId], ctx, `${at}: Supervisor`);
         await this.assertTeam(teamId, ctx, tx);
-        const skip = [...new Set((raw.skipItemNos ?? []).map(Number))];
+        const skip = [...new Set((raw.skipItemNos ?? []).map(Number))].sort((x, y) => x - y);
+        // A line runs any subset of the processes (e.g. Knitting on one line, Dyeing on another). A mandatory process
+        // may be left to another line; only an optional one may be left out by every line.
         for (const s of skip) {
-          const p = processes.find((x) => x.itemNo === s);
-          if (!p) throw new BadRequestException(`${at}: skipped process ${s} is not on this order's TNA`);
-          if (p.mandatory) throw new BadRequestException(`${at}: ${p.processName} is mandatory and cannot be skipped`);
+          if (!processes.some((x) => x.itemNo === s)) throw new BadRequestException(`${at}: skipped process ${s} is not on this order's TNA`);
         }
+        if (processes.length && processes.every((p) => skip.includes(p.itemNo))) throw new BadRequestException(`${at}: tick at least one process for line ${line.LineCode}`);
         const manualQty: Record<string, number> = {};
         for (const [k, v] of Object.entries(raw.manualQty ?? {})) {
           if (v == null || v === '') continue;
@@ -573,15 +589,25 @@ export class LineTnaService {
       }
       // No two live allocations for the same line + colour + size + lot.
       const keyOf = (a: any) => `${a.lineId}|${(a.color ?? '').toLowerCase()}|${(a.size ?? '').toLowerCase()}|${(a.lotNo ?? '').toLowerCase()}`;
-      const seen = new Map<string, string>();
-      for (const a of [...approved, ...clean]) {
+      // Allowed when the two rows share no process (e.g. the line knits first and packs later).
+      const seen = new Map<string, Set<number>>();
+      for (const a of [...approved.map((x) => ({ ...x, skip: (x.skipItemNos ?? []).map(Number) })), ...clean]) {
         const k = keyOf(a);
-        if (seen.has(k)) throw new ConflictException(`Line ${a.lineCode} is allocated twice for the same colour / size / lot — merge the quantities into one row.`);
-        seen.set(k, a.lineCode);
+        const runs = processes.filter((p) => !a.skip.includes(p.itemNo)).map((p) => p.itemNo);
+        const had = seen.get(k) ?? new Set<number>();
+        if (runs.some((i) => had.has(i)) || (!processes.length && seen.has(k))) {
+          throw new ConflictException(`Line ${a.lineCode} runs the same process twice for the same colour / size / lot — merge the quantities into one row.`);
+        }
+        for (const i of runs) had.add(i);
+        seen.set(k, had);
       }
-      const total = approved.reduce((t, a) => t + Number(a.quantity), 0) + clean.reduce((t, a) => t + a.quantity, 0);
-      if (total - orderQty > 1e-6) {
-        throw new BadRequestException(`The lines total ${fmt(total)} — more than the order quantity ${fmt(orderQty)} (over by ${fmt(total - orderQty)}).`);
+      // Per process: the lines that run it never total more than the order quantity.
+      const live = [...approved.map((a) => ({ quantity: Number(a.quantity), skip: (a.skipItemNos ?? []).map(Number) })), ...clean];
+      for (const p of processes) {
+        const total = live.filter((a) => !a.skip.includes(p.itemNo)).reduce((t, a) => t + a.quantity, 0);
+        if (total - orderQty > 1e-6) {
+          throw new BadRequestException(`${p.processName}: the lines running it total ${fmt(total)} — more than the order quantity ${fmt(orderQty)} (over by ${fmt(total - orderQty)}).`);
+        }
       }
       const keep = new Set(clean.filter((c) => c.id != null).map((c) => c.id));
       const removed = drafts.filter((d) => !keep.has(Number(d.id)));
@@ -635,6 +661,28 @@ export class LineTnaService {
     // Order delivery date.
     for (const s of scheduled) {
       if (s.finish && snap?.deliveryDate && s.finish > snap.deliveryDate) warnings.push(`Line ${s.lineCode} finishes on ${s.finish}, after the order's delivery date ${snap.deliveryDate}.`);
+    }
+    // Processes split over lines: a process whose finish-to-start predecessor runs on another line should start after
+    // that line finishes it (the earliest such line — handovers can start the next line before every line is done).
+    const otherFinish = new Map<string, string[]>(); // `${allocationId}|${itemNo}` → planned end
+    for (const r of sanitizeRawRow(await db.$queryRaw<any[]>(Prisma.sql`
+      SELECT lp."allocationId", lp."itemNo", to_char(lp."plannedEnd", 'YYYY-MM-DD') AS "end"
+      FROM "WorkOrderLineProcess" lp JOIN "WorkOrderLineAllocation" x ON x.id = lp."allocationId" AND x.status = 'approved'
+      WHERE x."workOrderId" = ${workOrderId}`)) as any[]) otherFinish.set(`${r.allocationId}|${r.itemNo}`, [r.end]);
+    for (const s of scheduled) for (const p of s.processes) otherFinish.set(`${s.allocationId}|${p.itemNo}`, [p.plannedEnd]);
+    for (const s of scheduled) {
+      const own = new Set(s.processes.map((p) => p.itemNo));
+      for (const p of s.processes) {
+        const orig = processes.find((x) => x.itemNo === p.itemNo);
+        for (const d of orig?.deps ?? []) {
+          if (own.has(d.itemNo) || d.type !== 'FS') continue;
+          const ends = [...otherFinish.entries()].filter(([k]) => k.endsWith(`|${d.itemNo}`) && !k.startsWith(`${s.allocationId}|`)).map(([, v]) => v[0]).filter(Boolean).sort();
+          if (ends.length && p.plannedStart <= ends[0]) {
+            const pred = processes.find((x) => x.itemNo === d.itemNo);
+            warnings.push(`Line ${s.lineCode}: ${p.processName} starts on ${p.plannedStart}, but ${pred?.processName ?? `process ${d.itemNo}`} on the other line${ends.length === 1 ? '' : 's'} finishes on ${ends[0]} at the earliest — move this line's planned start later.`);
+          }
+        }
+      }
     }
     // Capacity: other approved allocations whose line-capacity processes overlap on the same line.
     for (const s of scheduled) {

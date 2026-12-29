@@ -18,6 +18,7 @@ import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { AuthModule } from './modules/auth/auth.module';
 import { UsersModule } from './modules/users/users.module';
 import { RolesModule } from './modules/roles/roles.module';
+import { AccessModule } from './modules/access/access.module';
 import { CompanyModule } from './modules/company/company.module';
 import { BranchModule } from './modules/branch/branch.module';
 import { FabricModule } from './modules/fabric/fabric.module';
@@ -83,6 +84,7 @@ import { ReportSchedulesModule } from './modules/report-schedules/report-schedul
     AuthModule,
     UsersModule,
     RolesModule,
+    AccessModule,
     CompanyModule,
     BranchModule,
 

@@ -1,6 +1,6 @@
 // Line-wise Production TNA (Phase A) — the REAL services over the throwaway test database: template dependencies
 // (several predecessors, FF + lag, parallel / optional processes, circular refused), Production Lines and Teams, a
-// 20,000 pcs order allocated to three lines (over-allocation, duplicates and mandatory skips refused), independent
+// 20,000 pcs order allocated to three lines (per-process over-allocation and duplicates refused; processes split over lines), independent
 // line-wise TNAs scheduled by line capacity and by quantity ÷ daily capacity, critical path and float, the Production
 // Plan spanned over the lines only after confirmation, capacity conflicts between orders, cancellation (history kept,
 // refused once production started), the order's TNA locked while lines exist, the Grand Chart + exports, permissions
@@ -168,7 +168,7 @@ describe('Line-wise Production TNA (test database)', () => {
     assert.equal((await asB(() => lt.listLines())).filter((x: any) => Object.values(lines).includes(x.id)).length, 0);
   });
 
-  test('3. allocation: total ≤ order quantity, no duplicate line, mandatory processes cannot be skipped', async () => {
+  test('3. allocation: per-process total ≤ order quantity, no line running a process twice, processes split over lines', async () => {
     wo = await order();
     await asA(() => tna.assign(tnaId, { workOrderId: wo.id, startDate: START }, USER));
     const ws = await asA(() => lt.workspace(wo.id));
@@ -176,8 +176,15 @@ describe('Line-wise Production TNA (test database)', () => {
     assert.equal(ws.processes.length, 5);
     const alloc = (code: string, quantity: number, extra: any = {}) => ({ lineId: lines[code], quantity, plannedStart: START, ...extra });
     await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000), alloc('L2', 7000), alloc('L3', 6000)] }, USER)), /more than the order quantity 20,000 \(over by 1,000\)/);
-    await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000), alloc('L1', 7000)] }, USER)), /allocated twice/);
-    await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000, { skipItemNos: [4] })] }, USER)), /mandatory and cannot be skipped/);
+    await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000), alloc('L1', 7000)] }, USER)), /runs the same process twice/);
+    await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000, { skipItemNos: [1, 2, 3, 4, 5] })] }, USER)), /tick at least one process/);
+    // Processes split over lines: L1 runs 1–2, L2 runs 3–5, each for the whole order; L1 may come back for a disjoint set.
+    const split = await asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 20000, { skipItemNos: [3, 4, 5] }), alloc('L2', 20000, { skipItemNos: [1, 2] })] }, USER));
+    assert.equal(split.totals.allocated, 20000);
+    assert.equal(split.totals.remaining, 0);
+    assert.deepEqual(split.processes.map((p: any) => p.allocated), [20000, 20000, 20000, 20000, 20000]);
+    await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 20000, { skipItemNos: [3, 4, 5] }), alloc('L2', 20000, { skipItemNos: [1] })] }, USER)), /the lines running it total 40,000/);
+    await asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 20000, { skipItemNos: [3, 4, 5] }), alloc('L1', 20000, { skipItemNos: [1, 2] })] }, USER));
     await assert.rejects(asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 0)] }, USER)), /more than 0/);
     // Partial allocation is allowed.
     const partial = await asA(() => lt.saveDrafts(wo.id, { allocations: [alloc('L1', 8000)] }, USER));

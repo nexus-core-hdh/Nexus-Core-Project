@@ -1,5 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { invalidateAccessCache } from '../../common/security/user-permissions';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRolePermissionsDto } from './dto/update-permissions.dto';
 
@@ -21,6 +22,7 @@ export class RolesService {
       },
       include: { permissions: { include: { permission: true } } },
     });
+    invalidateAccessCache();
     return { data: role, message: 'Role created' };
   }
 
@@ -96,6 +98,7 @@ export class RolesService {
       });
       ids.push(row.id);
     }
+    invalidateAccessCache();
     if (opts.grantToSystemRoles && ids.length) {
       const systemRoles = await this.prisma.role.findMany({ where: { isSystem: true }, select: { id: true } });
       for (const role of systemRoles) {

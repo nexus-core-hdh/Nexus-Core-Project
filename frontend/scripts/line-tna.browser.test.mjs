@@ -289,6 +289,8 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     await set("Line row 1 Quantity", "8000");
     await page.click(label("Line row 1 Processes"));
     await page.waitFor(`!!${label("Line row 1 Accessories quantity")}`, { label: "manual quantity" });
+    // Every process (mandatory too) can be ticked per line — processes are split over lines.
+    assert.ok(await page.evaluate(`!!${label("Line row 1 run Cutting")} && !!${label("Line row 1 run Sewing")}`), "mandatory processes are tickable per line");
     await set("Line row 1 Accessories quantity", "120.5");
     await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
     await press("Preview Schedule");

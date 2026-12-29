@@ -1,5 +1,6 @@
 "use client";
 
+import { ApprovalLevelsNote } from "@/components/access/approval-levels";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "@/lib/app-navigation";
 import { Button } from "@/components/ui/button";
@@ -172,7 +173,7 @@ export default function PurchaseOrderPage() {
     try {
       const r: any = await legacyErpApi.purchaseOrders.approve(poId);
       setForm((p) => ({ ...p, isApproved: r.isApproved }));
-      toast.success("Approved");
+      toast.success(Number(r?.isApproved) ? "Approved" : "Your level is approved — sent to the next level");
       await refreshApprovalStatus(poId);
     } catch (e: any) {
       toast.error(e.message || "Approval failed");
@@ -448,6 +449,7 @@ export default function PurchaseOrderPage() {
                     : "Draft"}
                 </Badge>
               )}
+              <ApprovalLevelsNote status={approvalStatus as any} />
               {readOnly && (
                 <Badge variant="secondary" className="h-5 gap-1 text-[11px] font-normal" data-testid="po-lock-badge"
                   title={viewOnly ? undefined : approvalStatus?.status === "approved" ? "Approved orders are locked — Unapprove to edit." : "Locked until the order is approved or rejected."}>

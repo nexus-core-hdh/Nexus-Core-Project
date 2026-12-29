@@ -682,7 +682,9 @@ export class PurchaseOrderService {
     // column flip — happen in one atomic transaction, same reasoning as
     // inventory-receipt.service.ts's own approve(): neither can commit without the other.
     const rows = await this.prisma.$transaction(async (tx) => {
-      await this.approvalSvc.approve(screenKeyFor(receiptType), String(id), userId, remarks, tx, this.approvalCtx(header, receiptType, companyId));
+      const r = await this.approvalSvc.approve(screenKeyFor(receiptType), String(id), userId, remarks, tx, this.approvalCtx(header, receiptType, companyId));
+      // Approval Matrix: only a level was cleared (more levels to go) — the order stays pending, its columns unchanged.
+      if (r.status !== 'approved') return tx.$queryRaw<any[]>(Prisma.sql`SELECT ${HEADER_SELECT} FROM "IM_OrderReceipt" WHERE "RecId" = ${id}`);
       return tx.$queryRaw<any[]>(Prisma.sql`
         UPDATE "IM_OrderReceipt" SET
           "IsApproved" = 1, "ApprovedAt" = now(), "ApprovedBy" = ${Number(userId) || 1},
@@ -738,8 +740,10 @@ export class PurchaseOrderService {
   // pre-existing behavior, same "additive, never a hard requirement" convention as every other
   // audit integration in this file.
   private approvalCtx(header: any, receiptType: number, companyId?: string): import('../approval/approval.service').ApprovalAuditContext | undefined {
-    if (!companyId) return undefined;
-    return { companyId, entityType: this.entityTypeFor(receiptType), documentNo: header?.receiptNo ?? null };
+    // The order's Grand Total picks its Approval Matrix amount band.
+    const amount = header?.grandTotal == null || header.grandTotal === '' ? null : Number(header.grandTotal);
+    if (!companyId) return { amount } as any;
+    return { companyId, entityType: this.entityTypeFor(receiptType), documentNo: header?.receiptNo ?? null, amount };
   }
 
   // --- Detail lines (the grid) ------------------------------------------------------------

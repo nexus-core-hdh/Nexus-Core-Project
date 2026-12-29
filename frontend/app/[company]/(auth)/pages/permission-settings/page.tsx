@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { permissionSettingsApi } from "@/lib/api";
 import { getCurrentUser } from "@/lib/auth";
+import { getClientCompanySlug, withCompanySlug } from "@/lib/company-path";
 import { toast } from "sonner";
 import { Loader2, Save, ChevronRight, ChevronDown, LayoutGrid, List, Layers, Table2, HelpCircle } from "lucide-react";
 import { PermissionTreeNode, PermissionData } from "./components/permission-tree-node";
@@ -1053,6 +1054,11 @@ export default function PermissionSettingsPage() {
 
   return (
     <div className="space-y-4 h-[calc(100vh-8rem)] flex flex-col">
+      <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" data-moved-to-users-roles>
+        Screen access for the whole ERP (CRM included) is now set in{" "}
+        <a className="font-semibold underline" href={withCompanySlug("/administration/users-roles", getClientCompanySlug())}>Administration → Users &amp; Roles</a>.
+        The settings on this page are no longer used.
+      </div>
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-lg font-bold tracking-tight">Access permissions</h1>

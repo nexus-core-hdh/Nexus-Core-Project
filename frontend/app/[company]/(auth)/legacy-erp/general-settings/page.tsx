@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { approvalConfigApi } from "@/lib/nexuscore-api";
+import { getClientCompanySlug, withCompanySlug } from "@/lib/company-path";
 import { toast } from "sonner";
 import { Settings, ShieldCheck } from "lucide-react";
 
@@ -78,6 +79,12 @@ export default function GeneralSettingsPage() {
           <h1 className="text-lg font-semibold leading-tight tracking-tight">General Settings</h1>
           <p className="mt-0.5 text-xs text-muted-foreground">Approval Configuration — control which Legacy ERP screens require approval before completion</p>
         </div>
+      </div>
+
+      <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" data-moved-to-approval-matrix>
+        Approval levels, amount bands and approver roles for Purchase / Subcontract Orders, Inventory Receipts and Bank Receipts are now set in{" "}
+        <a className="font-semibold underline" href={withCompanySlug("/administration/users-roles", getClientCompanySlug())}>Administration → Users &amp; Access Control → Approval Matrix</a>.
+        The switches below still work and stay in step with it; the old &quot;Level&quot; number is not used — levels come from the Approval Matrix.
       </div>
 
       <div className="overflow-hidden rounded-xl border shadow-sm">
