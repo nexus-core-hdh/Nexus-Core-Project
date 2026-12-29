@@ -1,7 +1,8 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { assertOwnedRow, currentLegacyCompany } from './legacy-company-scope';
+import { assertOwnedRow, assertSameCompany, currentLegacyCompany } from './legacy-company-scope';
+import { companyBranchIds } from '../plm/plm-card-scope';
 import { sanitizeRawRow } from './raw-row.util';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { WorkOrderService } from './work-order.service';
@@ -10,7 +11,7 @@ import { assertNonNegative } from './numeric-guards.util';
 import { toBaseAmount, applyUnitFactor } from './unit-conversion.util';
 import { AuditService, AUDIT_ACTIONS } from '../audit/audit.service';
 import { WORK_ORDER_SCREEN_KEY, calculatedBomConsumption } from './work-order.service';
-import { readSizeQuantities, takesSizes } from './bom-size-quantities.util';
+import { normalizeSizeQuantities, readSizeQuantities, takesSizes, type SizeQuantity } from './bom-size-quantities.util';
 import { userGrants } from '../../common/security/user-permissions';
 
 // Fabric/Trim/Yarn Requirements — NOT a new entity. Reuses the exact same Work Order BOM data
@@ -51,6 +52,13 @@ const REQUIREMENT_TABLE = 'MA_Requirement';
 // only, no schema change"). This is the first backend reader of that convention; do not diverge
 // from this separator without updating the frontend's own constant.
 const COLOR_SIZE_SEP = '‖';
+// Manual requirement rows (user decisions 2026-12-29): a requirement added by hand on the Requirements screen, on any tab.
+// Marked by RequirementGroup = 'manual:<uuid>'; Calculate / Save never touch them (they only replace calculated rows);
+// optional per-size direct quantities in "SizeQuantities" (migration 20261229100000), the row's Quantity = their sum.
+// Quantity is in the item's Requirement Calculation unit, else its Base Unit — the unit the grid shows.
+const MANUAL_GROUP = 'manual:';
+const isManualGroup = (g: unknown) => typeof g === 'string' && g.startsWith(MANUAL_GROUP);
+const NOT_MANUAL = Prisma.sql`COALESCE("RequirementGroup", '') NOT LIKE 'manual:%'`;
 // One "Select Size" scope (sizeScope): pieces charged, raw requirement, average consumption, per-size detail.
 type SizeBreakdown = { size: string; quantity: number; consumption: number; willBeCut: number; onWorkOrder: boolean };
 type SizedScope = { quantity: number; matchedColor: string | null; raw: number; consumption: number; sizes: SizeBreakdown[] };
@@ -1252,8 +1260,17 @@ export class FabricYarnRequirementsService {
     const saved = sanitizeRawRow(savedRaw) as any[];
     // Same identity save() persisted into RequirementGroup (requirementGroupKey, sliced to 100).
     const liveByGroup = new Map(live.map((r) => [String(r.id).slice(0, 100), r]));
-    const base = saved.length
+    // Base units: a manual row's unit when its item has no Requirement Calculation unit.
+    const manualBase = await this.resolveBaseUnits(saved.filter((s) => isManualGroup(s.requirementGroup)).map((s) => (s.inventoryId != null ? Number(s.inventoryId) : null)));
+    // Only manual rows saved (the calculation never run): the calculated part is still the live one.
+    const onlyManual = saved.length > 0 && saved.every((s) => isManualGroup(s.requirementGroup));
+    const base = saved.length && !onlyManual
       ? saved.map((s) => {
+        if (isManualGroup(s.requirementGroup)) {
+          const inv = s.inventoryId != null ? Number(s.inventoryId) : null;
+          return { inventoryId: inv, colorCardId: s.colorCardId ?? null, quantity: Number(s.quantity) || 0, variant1: null, productionColor: null,
+            consumptionUnitCode: inv != null ? manualBase.get(inv)?.code ?? null : null, process: null, stale: false };
+        }
         const match = s.requirementGroup ? liveByGroup.get(String(s.requirementGroup)) : undefined;
         return {
           inventoryId: s.inventoryId != null ? Number(s.inventoryId) : null,
@@ -1266,7 +1283,7 @@ export class FabricYarnRequirementsService {
           stale: !match,
         };
       })
-      : live.map((r) => ({
+      : [...live.map((r) => ({
         inventoryId: r.inventoryId != null ? Number(r.inventoryId) : null,
         colorCardId: r.colorCardId,
         quantity: r.quantity,
@@ -1275,7 +1292,11 @@ export class FabricYarnRequirementsService {
         consumptionUnitCode: r.consumptionUnitCode,
         process: r.process,
         stale: false,
-      }));
+      })), ...saved.map((s) => {
+        const inv = s.inventoryId != null ? Number(s.inventoryId) : null;
+        return { inventoryId: inv, colorCardId: s.colorCardId ?? null, quantity: Number(s.quantity) || 0, variant1: null, productionColor: null,
+          consumptionUnitCode: inv != null ? manualBase.get(inv)?.code ?? null : null, process: null, stale: false };
+      })];
 
     const ids = base.map((r) => r.inventoryId);
     const [names, colors, { units }, unitFactors] = await Promise.all([
@@ -1324,7 +1345,7 @@ export class FabricYarnRequirementsService {
         } : {}),
       };
     });
-    return { source: saved.length ? ('saved' as const) : ('calculated' as const), rows, staleCount: rows.filter((r) => r.stale).length };
+    return { source: saved.length && !onlyManual ? ('saved' as const) : ('calculated' as const), rows, staleCount: rows.filter((r) => r.stale).length };
   }
 
   // ── Total Requirements Table — matches the legacy reference screen exactly: GROUP BY Inventory
@@ -1355,6 +1376,13 @@ export class FabricYarnRequirementsService {
       const key = r.inventoryId != null ? String(r.inventoryId) : `unresolved:${r.id}`;
       const existing = byItem.get(key);
       if (existing) existing.quantity += r.quantity;
+      else byItem.set(key, { id: key, inventoryId: r.inventoryId, inventoryCode: r.inventoryCode, inventoryName: r.inventoryName, quantity: r.quantity, requirementUnit: r.requirementUnit });
+    }
+    // Manual rows count in the total too (user decision 2026-12-29: a separate row, added to the item's total).
+    for (const r of await this.manualRequirementRows(await this.manualRecords(workOrderId, tab))) {
+      const key = r.inventoryId != null ? String(r.inventoryId) : `unresolved:${r.id}`;
+      const existing = byItem.get(key);
+      if (existing) existing.quantity = Math.round((existing.quantity + r.quantity) * 10000) / 10000;
       else byItem.set(key, { id: key, inventoryId: r.inventoryId, inventoryCode: r.inventoryCode, inventoryName: r.inventoryName, quantity: r.quantity, requirementUnit: r.requirementUnit });
     }
     return Array.from(byItem.values());
@@ -1689,11 +1717,12 @@ export class FabricYarnRequirementsService {
     const requirementType = REQUIREMENT_TYPE[tab];
     const toDb = buildDbValueCoercer(await getColumnTypeMap(this.prisma, REQUIREMENT_TABLE));
 
+    // Manual rows stay: Save replaces only what the calculation produces.
     await this.prisma.$executeRaw(Prisma.sql`
       UPDATE "MA_Requirement" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId}
       WHERE "RequirementType" = ${requirementType}
         AND "WorkOrderItemId" IN (SELECT "RecId" FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId})
-        AND "IsDeleted" = 0
+        AND "IsDeleted" = 0 AND ${NOT_MANUAL}
     `);
 
     const itemIdRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
@@ -1765,14 +1794,16 @@ export class FabricYarnRequirementsService {
     const requirementType = REQUIREMENT_TYPE[tab];
     const savedRows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT req."RecId" as id, req."RequirementGroup" as "requirementGroup", req."InventoryId" as "inventoryId",
-        req."ColorCardId" as "colorCardId", req."Quantity" as quantity
+        req."ColorCardId" as "colorCardId", req."Quantity" as quantity, req."SizeQuantities" as "sizeQuantities"
       FROM "MA_Requirement" req
       WHERE req."RequirementType" = ${requirementType}
         AND req."WorkOrderItemId" IN (SELECT "RecId" FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId})
         AND req."IsDeleted" = 0
     `);
-    const clean = sanitizeRawRow(savedRows);
-    if (!clean.length) return []; // nothing saved yet — caller falls back to the live preview grid, unchanged
+    const all = sanitizeRawRow(savedRows) as any[];
+    if (!all.length) return []; // nothing saved yet — the screen shows "Not calculated yet"
+    const manual = await this.manualRequirementRows(all.filter((r) => isManualGroup(r.requirementGroup)));
+    const clean = all.filter((r) => !isManualGroup(r.requirementGroup));
 
     const savedIdByGroup = new Map<string, number>();
     for (const r of clean) {
@@ -1820,8 +1851,149 @@ export class FabricYarnRequirementsService {
     // saved, never rewritten or deleted here: the user reviews them and explicitly Saves (which
     // replaces them) or Deletes them. Read-only on the grid (no BOM line behind them to edit).
     const stale = clean.filter((s) => !linesPerRecord.has(Number(s.id)));
-    if (!stale.length) return rows;
-    return [...rows, ...(await this.staleRequirementRows(stale))];
+    return [...rows, ...(stale.length ? await this.staleRequirementRows(stale) : []), ...manual];
+  }
+
+  /** The Base Unit (IsMainUnit) of each item, in the requirementUnit shape — a manual row's unit when the item has no
+   *  Requirement Calculation unit. */
+  private async resolveBaseUnits(inventoryIds: (number | null | undefined)[]) {
+    const ids = [...new Set(inventoryIds.filter((v): v is number => v != null))];
+    const out = new Map<number, { id: number; code: string; name: string; unitItemId: number }>();
+    if (!ids.length) return out;
+    for (const r of await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT DISTINCT ON (u."InventoryId") u."InventoryId"::int AS inv, u."RecId"::int AS id, u."UnitItemId"::int AS "unitItemId", msi."UnitCode"::text AS code, msi."UnitName"::text AS name
+      FROM "IM_ItemUnitItemSize" u JOIN "MD_UnitSetItem" msi ON msi."RecId" = u."UnitItemId"
+      WHERE u."InventoryId" IN (${Prisma.join(ids)}) AND u."IsDeleted" = 0 AND u."IsMainUnit" = 1
+      ORDER BY u."InventoryId", u."RecId"`)) {
+      out.set(Number(r.inv), { id: Number(r.id), code: r.code, name: r.name ?? r.code, unitItemId: Number(r.unitItemId) });
+    }
+    return out;
+  }
+
+  /** Manual requirement records, shaped like grid rows (isManual). Sizes: the quantity typed per size. */
+  private async manualRequirementRows(records: any[]) {
+    if (!records.length) return [];
+    const invIds = records.map((s) => (s.inventoryId != null ? Number(s.inventoryId) : null));
+    const [names, colors, { units }, base] = await Promise.all([
+      this.resolveInventoryNames(invIds),
+      this.resolveColorCards(records.map((s) => s.colorCardId)),
+      this.resolveRequirementUnits(invIds),
+      this.resolveBaseUnits(invIds),
+    ]);
+    return records.map((s) => {
+      const inventoryId = s.inventoryId != null ? Number(s.inventoryId) : null;
+      const color = s.colorCardId ? colors.get(String(s.colorCardId)) : null;
+      const unit = inventoryId != null ? units.get(inventoryId) ?? base.get(inventoryId) ?? null : null;
+      const sizes = readSizeQuantities(s.sizeQuantities);
+      return {
+        id: Number(s.id), lineId: null, inventoryId,
+        inventoryCode: inventoryId != null ? names.get(inventoryId)?.code ?? null : null,
+        inventoryName: inventoryId != null ? names.get(inventoryId)?.name ?? null : null,
+        process: null, variant1: null, variant1Explanation: null, variant2: null, variant2Explanation: null,
+        consumption: null, applicableQuantity: null, matchedColor: null,
+        quantity: Math.round((Number(s.quantity) || 0) * 10000) / 10000,
+        colorCardId: s.colorCardId ?? null, colorCode: color?.code ?? null, colorName: color?.name ?? null,
+        requirementUnit: unit ? { id: unit.id, code: unit.code, name: unit.name, unitItemId: unit.unitItemId } : null,
+        sizeBreakdown: sizes ? sizes.map((z) => ({ size: z.size, quantity: z.quantity, consumption: z.quantity, willBeCut: 1, onWorkOrder: true })) : null,
+        manualSizes: sizes,
+        isSaved: true, isStale: false, isManual: true, savedRecordId: Number(s.id), sharedLineCount: 1,
+      };
+    });
+  }
+
+  private async manualRecords(workOrderId: number, tab: RequirementTab, recordId?: number) {
+    return sanitizeRawRow(await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT "RecId" as id, "RequirementGroup" as "requirementGroup", "InventoryId" as "inventoryId", "ColorCardId" as "colorCardId",
+        "Quantity" as quantity, "SizeQuantities" as "sizeQuantities"
+      FROM "MA_Requirement"
+      WHERE "RequirementType" = ${REQUIREMENT_TYPE[tab]} AND "IsDeleted" = 0 AND "RequirementGroup" LIKE 'manual:%'
+        AND "WorkOrderItemId" IN (SELECT "RecId" FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId})
+        ${recordId != null ? Prisma.sql`AND "RecId" = ${recordId}` : Prisma.empty}
+      ORDER BY "RecId"`)) as any[];
+  }
+
+  /** Validates a manual requirement: an item of this company, an optional Material Color of this company, and either
+   *  sizes (each of this Work Order, quantity = their sum) or a quantity. */
+  private async cleanManualRequirement(workOrderId: number, body: any) {
+    const b = body ?? {};
+    const inventoryId = Number(b.inventoryId);
+    if (!Number.isInteger(inventoryId) || inventoryId <= 0) throw new BadRequestException('Choose the item.');
+    const ctx = await currentLegacyCompany(this.prisma);
+    await assertSameCompany(this.prisma, ctx, 'IM_Item', [inventoryId], 'Item', { badRequest: true });
+    const colorCardId = b.colorCardId == null || String(b.colorCardId).trim() === '' ? null : String(b.colorCardId).trim();
+    if (colorCardId) {
+      const branches = await companyBranchIds(this.prisma, ctx.companyId);
+      const ok = branches.length ? await this.prisma.$queryRaw<any[]>(Prisma.sql`SELECT 1 FROM "ColorCard" WHERE id = ${colorCardId} AND "branchId" IN (${Prisma.join(branches)})`) : [];
+      if (!ok.length) throw new BadRequestException('The Material Color is not one of your company\'s Color Cards.');
+    }
+    let sizes: SizeQuantity[] | null = normalizeSizeQuantities(b.sizes) ?? null;
+    if (sizes) sizes = sizes.filter((s) => s.quantity > 0);
+    let quantity: number;
+    if (sizes && sizes.length) {
+      const { bySize, sizeLabels } = await this.getManufacturingQuantityTotals(workOrderId);
+      sizes = sizes.map((s) => {
+        const key = s.size.trim().toLowerCase();
+        if (!bySize.has(key)) throw new BadRequestException(`Size ${s.size} is not one of this Work Order's sizes.`);
+        return { size: sizeLabels.get(key) ?? s.size, quantity: s.quantity };
+      });
+      quantity = Math.round(sizes.reduce((n, s) => n + s.quantity, 0) * 10000) / 10000;
+    } else {
+      sizes = null;
+      quantity = Number(b.quantity);
+      if (!Number.isFinite(quantity) || quantity <= 0) throw new BadRequestException('Enter a requirement quantity greater than 0 (or a quantity for at least one size).');
+      if (quantity >= 1e10) throw new BadRequestException('The requirement quantity is too large.');
+      quantity = Math.round(quantity * 10000) / 10000;
+    }
+    return { inventoryId, colorCardId, quantity, sizes };
+  }
+
+  /** Adds a manual requirement row to this Work Order + tab (lock respected). */
+  async addManualRequirement(workOrderId: number, tab: RequirementTab, body: any, userId: number, currentUserId: string, companyId?: string) {
+    await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
+    const workOrder = await this.workOrderSvc.get(workOrderId);
+    await this.assertMutationAllowed(workOrderId, tab, currentUserId);
+    const v = await this.cleanManualRequirement(workOrderId, body);
+    const [line] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT "RecId" as id FROM "MA_WorkOrderItem" WHERE "WorkOrderId" = ${workOrderId} AND "IsDeleted" = 0 ORDER BY "ItemOrderNo", "RecId" LIMIT 1`);
+    if (!line) throw new ConflictException('This Work Order has no style line yet — add one on the Work Order first.');
+    const [row] = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      INSERT INTO "MA_Requirement" ("RequirementType", "WorkOrderItemId", "InventoryId", "Quantity", "ColorCardId", "RequirementGroup", "SizeQuantities", "InsertedAt", "InsertedBy", "IsDeleted", "UUID")
+      VALUES (${REQUIREMENT_TYPE[tab]}, ${Number(line.id)}, ${v.inventoryId}, ${v.quantity}, ${v.colorCardId}, ${MANUAL_GROUP} || gen_random_uuid()::text,
+        ${v.sizes ? JSON.stringify(v.sizes) : null}, now(), ${userId}, 0, gen_random_uuid())
+      RETURNING "RecId"::int AS id`);
+    if (companyId) {
+      await this.audit.recordSafe({
+        userId: currentUserId, companyId, screenKey: WORK_ORDER_SCREEN_KEY, entityType: 'MA_Requirement', entityId: String(row.id),
+        parentEntityType: 'MA_WorkOrder', parentEntityId: String(workOrderId), parentDocumentNo: (workOrder as any)?.workOrderNo,
+        action: AUDIT_ACTIONS.CREATE, documentNo: (workOrder as any)?.workOrderNo,
+        after: { [`${this.tabLabel(tab)} Requirement (manual)`]: { inventoryId: v.inventoryId, colorCardId: v.colorCardId, quantity: v.quantity, sizes: v.sizes } },
+      });
+    }
+    return (await this.manualRequirementRows(await this.manualRecords(workOrderId, tab, Number(row.id))))[0];
+  }
+
+  /** Changes a manual requirement row (only manual rows; calculated rows come from the BOM). */
+  async updateManualRequirement(workOrderId: number, tab: RequirementTab, recordId: number, body: any, userId: number, currentUserId: string, companyId?: string) {
+    await assertOwnedRow(this.prisma, 'MA_WorkOrder', workOrderId, 'Work order'); // company isolation
+    const workOrder = await this.workOrderSvc.get(workOrderId);
+    await this.assertMutationAllowed(workOrderId, tab, currentUserId);
+    const [before] = await this.manualRecords(workOrderId, tab, recordId);
+    if (!before) throw new NotFoundException('This manual requirement no longer exists — reload and try again. (Calculated rows are changed on the BOM.)');
+    const v = await this.cleanManualRequirement(workOrderId, body);
+    await this.prisma.$executeRaw(Prisma.sql`
+      UPDATE "MA_Requirement" SET "InventoryId" = ${v.inventoryId}, "ColorCardId" = ${v.colorCardId}, "Quantity" = ${v.quantity},
+        "SizeQuantities" = ${v.sizes ? JSON.stringify(v.sizes) : null}, "UpdatedAt" = now(), "UpdatedBy" = ${userId}
+      WHERE "RecId" = ${recordId}`);
+    if (companyId) {
+      await this.audit.recordSafe({
+        userId: currentUserId, companyId, screenKey: WORK_ORDER_SCREEN_KEY, entityType: 'MA_Requirement', entityId: String(recordId),
+        parentEntityType: 'MA_WorkOrder', parentEntityId: String(workOrderId), parentDocumentNo: (workOrder as any)?.workOrderNo,
+        action: AUDIT_ACTIONS.UPDATE, documentNo: (workOrder as any)?.workOrderNo,
+        before: { [`${this.tabLabel(tab)} Requirement (manual)`]: { inventoryId: before.inventoryId, colorCardId: before.colorCardId, quantity: Number(before.quantity), sizes: readSizeQuantities(before.sizeQuantities) } },
+        after: { [`${this.tabLabel(tab)} Requirement (manual)`]: { inventoryId: v.inventoryId, colorCardId: v.colorCardId, quantity: v.quantity, sizes: v.sizes } },
+      });
+    }
+    return (await this.manualRequirementRows(await this.manualRecords(workOrderId, tab, recordId)))[0];
   }
 
   // A saved MA_Requirement record with no matching calculated line, shaped like a grid row. Its

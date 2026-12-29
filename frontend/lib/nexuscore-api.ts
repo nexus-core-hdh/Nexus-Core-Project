@@ -828,6 +828,11 @@ export const legacyErpApi = {
       // deletes the other two types' records. See the backend's own comment on why this used to
       // be a bug (deleted all three types at once regardless of `type`).
       deleteAll: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn") => api.delete(`/legacy-erp/work-orders/${workOrderId}/requirements/all?type=${type}`),
+      // Manual requirement rows (2026-12-29): any item added by hand, optional per-size direct quantities (row = their sum).
+      addManual: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn", body: ManualRequirementInput) =>
+        api.post(`/legacy-erp/work-orders/${workOrderId}/requirements/manual?type=${type}`, body),
+      updateManual: (workOrderId: number, type: "fabric" | "trim" | "ornament" | "yarn", recordId: number, body: ManualRequirementInput) =>
+        api.put(`/legacy-erp/work-orders/${workOrderId}/requirements/manual/${recordId}?type=${type}`, body),
       // Manual Material Color selection on this screen (Fabric/Trim only) — lineId is a live
       // requirement row's own `id` (a real MA_RecipeItem.id when the Work Order already owns this
       // lineType's BOM, or a StyleBomLine.id while still on the Style Card fallback; the backend
@@ -2104,6 +2109,7 @@ export type TaskStatus = 'not-started' | 'in-progress' | 'completed' | 'overdue'
 export interface TaskAssignee { kind: 'supervisor' | 'team' | 'resource'; id: string; name: string; employeeIds: string[] }
 export interface TaskCounts { total: number; inProgress: number; notStarted: number; completed: number; overdue: number; onHold: number; completedToday: number }
 export interface TaskEmployee { id: string; name: string; employeeNumber: string; departmentId: string | null; departmentName: string | null }
+export interface ManualRequirementInput { inventoryId: number; colorCardId?: string | null; quantity?: number | null; sizes?: { size: string; quantity: number }[] | null }
 export type TaskWorkMode = 'inhouse' | 'subcontract' | 'purchase';
 export type TaskRequirementType = 'fabric' | 'yarn' | 'trim' | 'ornament';
 export interface TaskItem {

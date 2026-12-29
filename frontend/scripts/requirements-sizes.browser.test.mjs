@@ -42,8 +42,11 @@ const STUBS = {
           getMappingWarnings: () => out([]),
           getBomSource: () => out({ tab: "trim", lineType: "trim", source: "style-card", styleNumber: "SC-2026-8611", inSync: true, differences: [] }),
           getLockStatus: () => out({ locked: false, canLock: true, canUnlock: true }),
+          addManual: (_id, type, body) => ((window.__manual = window.__manual || []).push({ type, body }), out({ id: 99 })),
+          updateManual: (_id, type, recordId, body) => ((window.__manual = window.__manual || []).push({ type, recordId, body }), out({ id: recordId })),
         }),
       }),
+      trimInventoryCards: loose({ list: () => out([{ id: 7, inventoryCode: "BTN-1", inventoryName: "Button 18L" }]) }),
     });
     exports.plmApi = loose({});
     exports.fetchAllPages = async () => [];`,
@@ -96,6 +99,52 @@ describe("Requirements screen: Select Size sizes", { skip: browser ? false : "no
 
   it("Production Quantities lists Will-Be-Cut by size", async () => {
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-mfg-sizes] span.rounded-full')].map((c) => c.textContent.trim())`), ["3Y: 1,116", "4Y: 1,484", "5Y: 1,532"]);
+  });
+});
+
+// Manual requirement rows (2026-12-29): "Add Requirement" adds any item by hand, sizes take a direct quantity each
+// (row = their sum); a manual row shows "Manual", "—" for Consumption / Applicable Qty, its sizes, and can be edited.
+describe("Requirements screen: manual requirement rows", { skip: browser ? false : "no Chrome/Edge found — set CHROME_PATH" }, () => {
+  let p;
+  const manualReq = { ...REQ, saved: [...REQ.saved, row(13, {
+    lineId: null, inventoryId: 7, inventoryCode: "BTN-1", inventoryName: "Button 18L", consumption: null, applicableQuantity: null, quantity: 320,
+    requirementUnit: { id: 2, code: "PCS", name: "Pieces" }, isManual: true, manualSizes: [{ size: "3Y", quantity: 120 }, { size: "4Y", quantity: 200 }],
+    sizeBreakdown: [{ size: "3Y", quantity: 120, consumption: 120, willBeCut: 1, onWorkOrder: true }, { size: "4Y", quantity: 200, consumption: 200, willBeCut: 1, onWorkOrder: true }],
+  })] };
+  before(async () => {
+    const js = bundle(path.join(FRONTEND, "scripts", "fixtures", "requirements-sizes.harness.tsx"), { stubs: STUBS });
+    p = await openPage(`<!doctype html><meta charset="utf-8"><body><div id="root"></div><script>window.__req = ${JSON.stringify(manualReq)}; window.__reqQuery = "type=trim&id=249";</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body>`, { width: 1450, height: 900 });
+    await p.waitFor(`document.querySelectorAll('[data-req-sizes]').length === 3`, { timeout: 20000, label: "requirements with a manual row" });
+  });
+  after(async () => {
+    if (p) { if (p.consoleErrors.length) console.log("page errors:", p.consoleErrors); await p.close(); }
+  });
+
+  it("a manual row: Manual badge, its sizes with their own quantities, no Consumption input", async () => {
+    assert.equal(await p.evaluate(`document.querySelectorAll('[data-manual-badge]').length`), 1);
+    const sizes = await p.evaluate(`[...document.querySelectorAll('[data-req-sizes]')].map((s) => [s.textContent.trim(), s.title])`);
+    assert.deepEqual(sizes[2], ["3Y, 4Y", "3Y: 120\n4Y: 200"]);
+    assert.equal(await p.evaluate(`document.querySelectorAll('#screen input[type=number]').length`), 1, "only the every-size BOM line has a Consumption input");
+  });
+
+  it("Add Requirement: item + per-size quantities → their sum, sent as sizes", async () => {
+    await p.click(`document.querySelector('[data-add-requirement]')`);
+    await p.waitFor(`!!document.querySelector('[data-manual-requirement-dialog]')`, { label: "dialog" });
+    assert.deepEqual(await p.evaluate(`[...document.querySelectorAll('[data-manual-sizes] tbody td:first-child')].map((t) => t.textContent)`), ["3Y", "4Y", "5Y"], "the Work Order's sizes");
+    // Saving without an item is refused.
+    await p.click(`document.querySelector('[data-manual-save]')`);
+    await p.waitFor(`(window.__toasts || []).some(([k, m]) => k === 'error' && /Choose the item/.test(m))`, { label: "item required" });
+    await p.click(`document.querySelector('[data-manual-item]')`);
+    await p.waitFor(`[...document.querySelectorAll('[role="dialog"] *')].some((e) => e.children.length === 0 && e.textContent.trim() === 'BTN-1')`, { label: "item lookup" });
+    await p.click(`[...document.querySelectorAll('[role="dialog"] *')].find((e) => e.children.length === 0 && e.textContent.trim() === 'BTN-1')`);
+    await p.waitFor(`/BTN-1/.test(document.querySelector('[data-manual-item]')?.textContent ?? '')`, { label: "item chosen" });
+    const typeIn = (label, v) => p.evaluate(`(() => { const el = document.querySelector('[aria-label="${label}"]'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, '${v}'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await typeIn("Requirement of size 3Y", "5");
+    await typeIn("Requirement of size 5Y", "7.5");
+    await p.waitFor(`document.querySelector('[aria-label="Requirement quantity"]').value === '12.5' && document.querySelector('[aria-label="Requirement quantity"]').disabled`, { label: "sum of sizes" });
+    await p.click(`document.querySelector('[data-manual-save]')`);
+    await p.waitFor(`(window.__manual || []).length === 1`, { label: "saved" });
+    assert.deepEqual(await p.evaluate(`window.__manual[0]`), { type: "trim", body: { inventoryId: 7, colorCardId: null, sizes: [{ size: "3Y", quantity: 5 }, { size: "5Y", quantity: 7.5 }], quantity: null } });
   });
 });
 

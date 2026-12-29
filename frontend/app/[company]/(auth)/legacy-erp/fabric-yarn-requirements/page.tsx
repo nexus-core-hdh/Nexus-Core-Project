@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ExternalLink, Lock, LockOpen, Trash2, ListX, Search } from "lucide-react";
+import { ExternalLink, Lock, LockOpen, Trash2, ListX, Search, Plus, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { legacyErpApi, plmApi } from "@/lib/nexuscore-api";
 import { getReceiptTypeLabel } from "@/lib/legacy-erp/receipt-types";
@@ -43,6 +43,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ReportGrid, type ReportColumn } from "./_components/report-grid";
+import { ManualRequirementDialog, type ManualRequirementEdit } from "./_components/manual-requirement-dialog";
 import { savedRecordIdOf } from "@/lib/legacy-erp/requirement-record";
 import { openTransactionReceipt, buildTransactionRowActions } from "./_components/transaction-row-actions";
 
@@ -117,10 +118,15 @@ interface RequirementRow {
   // "Select Size" on the BOM line (Fabric / Trim, and Yarn through its Fabric line): the sizes this
   // row was charged for, each with its quantity (Waste % applied) and Will-Be-Cut. Null = every size.
   sizeBreakdown?: { size: string; quantity: number; consumption: number; willBeCut: number; onWorkOrder: boolean }[] | null;
+  // Added by hand ("Add Requirement", 2026-12-29): not from the BOM, kept by Calculate / Save; its own per-size quantities.
+  isManual?: boolean;
+  manualSizes?: { size: string; quantity: number }[] | null;
 }
 
 const sizesTitle = (r: RequirementRow, fmt: (n: number) => string) =>
-  r.sizeBreakdown?.length
+  r.isManual
+    ? (r.manualSizes?.length ? r.manualSizes.map((s) => `${s.size}: ${fmt(s.quantity)}`).join("\n") : "Added by hand — one quantity, no sizes")
+    : r.sizeBreakdown?.length
     ? r.sizeBreakdown.map((b) => `${b.size}: ${fmt(b.consumption)} × ${fmt(b.willBeCut)} = ${fmt(b.consumption * b.willBeCut)}${b.onWorkOrder ? "" : " (not on this Work Order)"}`).join("\n")
     : "Every size of the order — no size selected on the BOM line (Select Size)";
 
@@ -279,6 +285,13 @@ export default function FabricYarnRequirementsPage() {
   // loadGrids' own comment), since a saved grid can still contain a genuinely new, not-yet-saved
   // row (e.g. a BOM line added after the last Save).
   const [requirementRowsAreSaved, setRequirementRowsAreSaved] = useState(false);
+  // Never calculated for this Work Order / type: nothing is shown until the user presses Calculate
+  // (user rule 2026-12-29 — opening the screen never calculates; Calculate calculates AND saves).
+  const [notCalculated, setNotCalculated] = useState(false);
+  // Only manual rows saved: the BOM part has not been calculated yet.
+  const [onlyManual, setOnlyManual] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualEditing, setManualEditing] = useState<ManualRequirementEdit | null>(null);
   // Delete-one confirmation — holds the exact row pending confirmation (not just a boolean), so
   // the dialog can show which record it's about to delete and the actual delete call has an
   // unambiguous target no matter what else changes on screen while the dialog is open.
@@ -356,6 +369,8 @@ export default function FabricYarnRequirementsPage() {
       const savedList = Array.isArray(saved) ? (saved as RequirementRow[]) : [];
       const persistedOnly = savedList.filter((r) => r.isSaved);
       setRequirementRowsAreSaved(persistedOnly.length > 0);
+      setNotCalculated(!persistedOnly.length && !hasHistory);
+      setOnlyManual(persistedOnly.length > 0 && persistedOnly.every((r) => r.isManual));
       if (persistedOnly.length) {
         // Only rows with a REAL, currently-active MA_Requirement record — never a live-but-not-saved
         // one (e.g. a BOM line added, or one just Deleted, since the last Save) on a plain reload.
@@ -376,15 +391,11 @@ export default function FabricYarnRequirementsPage() {
         setRequirementRows([]);
         setTotalRows([]);
       } else {
-        // Genuinely never saved for this Work Order/type — existing live-preview fallback,
-        // unchanged, so a Work Order that has never had Calculate/Save run still shows something
-        // meaningful to work from.
-        const [grid, total]: [any, any] = await Promise.all([
-          legacyErpApi.workOrders.requirements.getGrid(id, type).catch(() => []),
-          legacyErpApi.workOrders.requirements.getTotal(id, type).catch(() => []),
-        ]);
-        setRequirementRows(Array.isArray(grid) ? grid.map((r: any) => ({ ...r, isSaved: false })) : []);
-        setTotalRows(Array.isArray(total) ? total : []);
+        // Genuinely never saved for this Work Order/type: NOT calculated on open (user rule
+        // 2026-12-29). It used to show a live preview here, which looked like generated requirements
+        // although nothing was saved; now the grids stay empty until Calculate (which also saves).
+        setRequirementRows([]);
+        setTotalRows([]);
       }
       setTransactionRows(Array.isArray(transactions) ? transactions : []);
       setMfgQty(mfgQtySummary as ManufacturingQtySummary | null);
@@ -712,6 +723,11 @@ export default function FabricYarnRequirementsPage() {
       lockAction,
       unlockAction,
       {
+        key: "edit-manual", label: "Edit requirement", icon: Pencil,
+        onSelect: () => { setManualEditing({ ...row, id: Number(row.savedRecordId ?? row.id), inventoryId: row.inventoryId ?? null } as ManualRequirementEdit); setManualOpen(true); },
+        disabled: !workOrderId || mutationBlocked, hidden: !row.isManual,
+      },
+      {
         key: "delete-row", label: "Delete", icon: Trash2, onSelect: () => requestDeleteRow(row),
         disabled: !workOrderId || deleteBusy || mutationBlocked, destructive: true,
         hidden: !row.isSaved,
@@ -790,21 +806,21 @@ export default function FabricYarnRequirementsPage() {
         );
       },
     },
-    { key: "variant2", label: "Variant-2", defaultWidth: 130, render: (r) => r.variant2 || <span className="text-muted-foreground">{r.isStale ? "—" : "All Colors"}</span> },
+    { key: "variant2", label: "Variant-2", defaultWidth: 130, render: (r) => r.variant2 || <span className="text-muted-foreground">{r.isStale || r.isManual ? "—" : "All Colors"}</span> },
     {
       // "Select Size" on the BOM line — which sizes this row's requirement counts.
       key: "sizes", label: "Sizes", defaultWidth: 140,
       render: (r) => r.isStale ? <span className="text-muted-foreground">—</span> : (
         <span data-req-sizes className={r.sizeBreakdown?.length ? "" : "text-muted-foreground"} title={sizesTitle(r, (n) => round(n, "quantity").toLocaleString())}>
-          {r.sizeBreakdown?.length ? r.sizeBreakdown.map((b) => b.size).join(", ") : "All Sizes"}
+          {r.sizeBreakdown?.length ? r.sizeBreakdown.map((b) => b.size).join(", ") : r.isManual ? "—" : "All Sizes"}
         </span>
       ),
     },
     {
       key: "consumption", label: "Consumption", defaultWidth: 110, align: "right",
       render: (r) => {
-        // A stale saved record has no BOM line behind it — nothing to edit or recompute.
-        if (r.isStale) return <span className="text-muted-foreground">—</span>;
+        // A stale saved record / a manual row has no BOM line behind it — nothing to edit or recompute.
+        if (r.isStale || r.isManual) return <span className="text-muted-foreground">—</span>;
         // Yarn has no Consumption BOM field of its own — a Yarn row's real Requirement is Fabric
         // Requirement x its resolved Yarn Recipe %, not a per-unit Quantity anyone types (see
         // getYarnRequirements' own comment). This column shows that real, resolved recipe %
@@ -874,7 +890,7 @@ export default function FabricYarnRequirementsPage() {
     },
     {
       key: "applicableQuantity", label: "Applicable Qty", defaultWidth: 150, align: "right",
-      render: (r) => r.isStale ? <span className="text-muted-foreground">—</span> : (
+      render: (r) => r.isStale || r.isManual ? <span className="text-muted-foreground">—</span> : (
         <span title={r.matchedColor ? `Matched Manufacturing Quantity Color "${r.matchedColor}"` : "No Production Color entered — using the Work Order's total production quantity across every Size"}>
           {round(r.applicableQuantity, "quantity").toLocaleString()}
           <span className="ml-1 text-[10px] text-muted-foreground">{r.matchedColor || "All Colors"}{r.sizeBreakdown?.length ? ` · ${r.sizeBreakdown.map((b) => b.size).join(", ")}` : ""}</span>
@@ -904,7 +920,9 @@ export default function FabricYarnRequirementsPage() {
       // live re-fetch), just with zero visible change. "Not Saved" also correctly, honestly covers
       // a genuinely new row that has never been saved yet — the same real state either way.
       key: "isSaved", label: "Status", defaultWidth: 100,
-      render: (r) => r.isStale
+      render: (r) => r.isManual
+        ? <Badge variant="outline" data-manual-badge className="border-blue-500/60 text-[11px] font-normal text-blue-700 dark:text-blue-300" title="Added by hand (Add Requirement). Calculate keeps it; right-click to edit or delete it.">Manual</Badge>
+        : r.isStale
         ? <Badge variant="outline" className="border-amber-500/60 text-[11px] font-normal text-amber-700 dark:text-amber-400" title="Saved, but the current calculation no longer produces this requirement (e.g. its line is not mapped to a Production Color). Review it, then Save to replace it or Delete it.">Saved · Stale</Badge>
         : r.isSaved
         ? <Badge variant="secondary" className="text-[11px] font-normal">Saved</Badge>
@@ -1145,6 +1163,7 @@ export default function FabricYarnRequirementsPage() {
       <div data-requirements-grid="true">
         <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground/80">
           Requirements{requirementRowsAreSaved && <span className="ml-1.5 font-normal normal-case text-muted-foreground/70">(saved — right-click a row to delete it)</span>}
+          {onlyManual && <span className="ml-1.5 font-normal normal-case text-amber-700 dark:text-amber-400" data-bom-not-calculated>BOM requirements not calculated yet — click Calculate</span>}
           <span className="ml-1.5 font-normal normal-case text-muted-foreground/70">— click a row to see its Transaction Details below</span>
         </p>
         <ReportGrid
@@ -1152,7 +1171,9 @@ export default function FabricYarnRequirementsPage() {
           columns={requirementColumns}
           rows={requirementRows}
           loading={loadingGrids}
-          emptyLabel={workOrderId ? "No requirements yet — add BOM lines on this Work Order's own BOM tab first." : "Select an Order No above to load its requirements."}
+          emptyLabel={!workOrderId ? "Select an Order No above to load its requirements."
+            : notCalculated ? "Not calculated yet — click Calculate to calculate and save this Work Order's requirements."
+              : "No requirements yet — add BOM lines on this Work Order's own BOM tab first."}
           selectedId={selectedRequirementId}
           onRowClick={(r) => { setSelectedRequirementId(r.id); setSelectedTotalRowId(null); selectTransactionItem(r); }}
         />
@@ -1216,11 +1237,25 @@ export default function FabricYarnRequirementsPage() {
             the service's own comment). */}
         <Button size="sm" onClick={calculate} disabled={!workOrderId || calculating || mutationBlocked} title={mutationBlocked ? "Locked — Unlock first to Calculate" : undefined}>{calculating ? "Calculating..." : "Calculate"}</Button>
         <Button size="sm" onClick={save} disabled={!workOrderId || saving || mutationBlocked} title={mutationBlocked ? "Locked — Unlock first to Save" : undefined}>{saving ? "Saving..." : "Save"}</Button>
+        <Button variant="outline" size="sm" data-add-requirement onClick={() => { setManualEditing(null); setManualOpen(true); }}
+          disabled={!workOrderId || mutationBlocked} title={mutationBlocked ? "Locked — Unlock first to add a requirement" : "Add any item to this requirement by hand"}>
+          <Plus className="h-3.5 w-3.5 mr-1" />Add Requirement
+        </Button>
         <Button variant="outline" size="sm" onClick={openTransactionDetail}>
           <ExternalLink className="h-3.5 w-3.5 mr-1" />Transaction Detail
         </Button>
         <Button variant="outline" size="sm" onClick={close} className="ml-auto">Close</Button>
       </div>
+
+      <ManualRequirementDialog
+        open={manualOpen}
+        onOpenChange={(o) => { setManualOpen(o); if (!o) setManualEditing(null); }}
+        type={type}
+        workOrderId={workOrderId}
+        sizes={mfgQty?.bySize ?? []}
+        editing={manualEditing}
+        onSaved={() => { if (workOrderId) void loadGrids(workOrderId); }}
+      />
 
       <CardLookupDialog<StyleCardLookupRow>
         open={styleLookupOpen}

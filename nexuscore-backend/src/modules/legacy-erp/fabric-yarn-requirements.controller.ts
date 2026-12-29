@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Put, Query } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { FabricYarnRequirementsService, RequirementTab } from './fabric-yarn-requirements.service';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -122,6 +122,29 @@ export class FabricYarnRequirementsController {
     @CurrentUser('id') userId: string,
   ) {
     return this.svc.calculate(id, asTab(type), userId);
+  }
+
+  // Manual requirement rows (user decisions 2026-12-29) — any item added by hand, with optional per-size quantities.
+  // Same lock enforcement as Calculate / Save / Delete (service-level assertMutationAllowed).
+  @Post('manual') addManualRequirement(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('type') type: string | undefined,
+    @Body() body: { inventoryId: number; colorCardId?: string | null; quantity?: number; sizes?: { size: string; quantity: number }[] | null },
+    @CurrentUser('id') userId: string,
+    @CurrentUser('companyId') companyId: string,
+  ) {
+    return this.svc.addManualRequirement(id, asTab(type), body, Number(userId) || 1, userId, companyId);
+  }
+
+  @Put('manual/:recordId') updateManualRequirement(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('recordId', ParseIntPipe) recordId: number,
+    @Query('type') type: string | undefined,
+    @Body() body: { inventoryId: number; colorCardId?: string | null; quantity?: number; sizes?: { size: string; quantity: number }[] | null },
+    @CurrentUser('id') userId: string,
+    @CurrentUser('companyId') companyId: string,
+  ) {
+    return this.svc.updateManualRequirement(id, asTab(type), recordId, body, Number(userId) || 1, userId, companyId);
   }
 
   @Post('save') save(@Param('id', ParseIntPipe) id: number, @Query('type') type: string | undefined, @CurrentUser('id') userId: string) {
