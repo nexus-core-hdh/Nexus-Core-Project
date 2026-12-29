@@ -5,6 +5,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameCompany, currentLegacyCompany, legacyStampSql } from './legacy-company-scope';
 import { ownStyleCardIdForRequest } from '../plm/plm-card-scope';
 import { sanitizeRawRow } from './raw-row.util';
+import { getReceiptTypeConfig } from './receipt-types.config';
+import { getOrderTypeConfig } from './order-types.config';
 import { getColumnTypeMap, buildDbValueCoercer } from './legacy-db-types.util';
 import { assertAllNonNegative } from './numeric-guards.util';
 import { AuditService, AUDIT_ACTIONS, hasRealChanges, enrichDisplayRefs, FkResolver } from '../audit/audit.service';
@@ -433,6 +435,7 @@ export class WorkOrderService {
 
   async remove(id: number, userId: number, currentUserId?: string, companyId?: string) {
     const before = await this.get(id);
+    await this.assertDeletable(id, before.workOrderNo);
     await this.prisma.$executeRaw`
       UPDATE "MA_WorkOrder" SET "IsDeleted" = 1, "DeletedAt" = now(), "DeletedBy" = ${userId} WHERE "RecId" = ${id} AND "CompanyId" = ${await this.cid()}
     `;
@@ -445,6 +448,44 @@ export class WorkOrderService {
       });
     }
     return { message: 'Deleted' };
+  }
+
+  /**
+   * A Work Order can't be deleted while anything is built on it (user rule 2026-12-29):
+   *   1. its saved requirements (MA_Requirement — Fabric / Yarn / Trim / Ornament) until every one is deleted;
+   *   2. receipts and orders against it (IM_ReceiptItem / IM_OrderReceiptItem lines linked to the Work Order, directly
+   *      or through an order line) until those documents are deleted.
+   * The line → Work Order link is the same one the order / receipt lists' Work Order filter uses. Work Order lines are
+   * replaced on every save, so the requirement / line joins don't filter the Work Order line's own IsDeleted.
+   */
+  private async assertDeletable(id: number, workOrderNo: string | null) {
+    const name = workOrderNo || `Work Order #${id}`;
+    const req = await this.prisma.$queryRaw<{ t: number; n: number }[]>(Prisma.sql`
+      SELECT q."RequirementType"::int AS t, count(*)::int AS n
+      FROM "MA_Requirement" q JOIN "MA_WorkOrderItem" wi ON wi."RecId" = q."WorkOrderItemId"
+      WHERE q."IsDeleted" = 0 AND wi."WorkOrderId" = ${id} GROUP BY 1 ORDER BY 1`);
+    if (req.length) {
+      const label: Record<number, string> = { 1: 'Fabric', 2: 'Yarn', 3: 'Trim', 4: 'Ornament' };
+      throw new BadRequestException(`${name} can't be deleted: it has saved requirements (${req.map((r) => `${label[r.t] ?? `Type ${r.t}`} ${r.n}`).join(', ')}). Delete its requirements first.`);
+    }
+    const docs = await this.prisma.$queryRaw<{ kind: string; type: number; no: string }[]>(Prisma.sql`
+      SELECT DISTINCT 'receipt' AS kind, r."ReceiptType"::int AS type, r."ReceiptNo" AS no
+      FROM "IM_ReceiptItem" ri JOIN "IM_Receipt" r ON r."RecId" = ri."InventoryReceiptId" AND r."IsDeleted" = 0
+      LEFT JOIN "MA_WorkOrderItem" wwi ON wwi."RecId" = ri."WorkOrderReceiptItemId"
+      LEFT JOIN "IM_OrderReceiptItem" woi ON woi."RecId" = ri."OrderReceiptItemId"
+      LEFT JOIN "MA_WorkOrderItem" owi ON owi."RecId" = woi."WorkOrderReceiptItemId"
+      WHERE COALESCE(ri."IsDeleted", 0) = 0 AND (wwi."WorkOrderId" = ${id} OR woi."ManufacturingOrderId" = ${id} OR owi."WorkOrderId" = ${id})
+      UNION
+      SELECT DISTINCT 'order', o."ReceiptType"::int, o."ReceiptNo"
+      FROM "IM_OrderReceiptItem" oi JOIN "IM_OrderReceipt" o ON o."RecId" = oi."OrderReceiptId" AND o."IsDeleted" = 0
+      LEFT JOIN "MA_WorkOrderItem" owi ON owi."RecId" = oi."WorkOrderReceiptItemId"
+      WHERE COALESCE(oi."IsDeleted", 0) = 0 AND (oi."ManufacturingOrderId" = ${id} OR owi."WorkOrderId" = ${id})
+      ORDER BY 1, 2, 3`);
+    if (docs.length) {
+      const label = (d: { kind: string; type: number }) => (d.kind === 'order' ? getOrderTypeConfig(d.type)?.label : getReceiptTypeConfig(d.type)?.label) ?? (d.kind === 'order' ? 'Order' : 'Receipt');
+      const shown = docs.slice(0, 8).map((d) => `${label(d)} ${d.no}`).join(', ');
+      throw new BadRequestException(`${name} can't be deleted: it is used by ${shown}${docs.length > 8 ? ` and ${docs.length - 8} more` : ''}. Delete those first.`);
+    }
   }
 
   // Style Info lines (MA_WorkOrderItem) — replace-all per save, same pattern
