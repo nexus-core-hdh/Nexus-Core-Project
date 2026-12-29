@@ -59,7 +59,7 @@ let cut: number, sew: number, pack: number, resourceId: number;
 let wo: { id: number; no: string; entry: (processId: number, m: number, date: string) => Promise<void> };
 
 async function role(name: string, perms: [string, string][]) {
-  const ids = [];
+  const ids: string[] = [];
   for (const [module, action] of perms) {
     ids.push((await prisma.permission.upsert({ where: { module_action: { module, action } }, create: { module, action }, update: {}, select: { id: true } })).id);
   }
