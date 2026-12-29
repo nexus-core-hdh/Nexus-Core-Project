@@ -145,11 +145,16 @@ describe("Task Center (browser, StrictMode)", { skip: !findBrowser() && "no Chro
     ]);
     assert.equal(await page.evaluate(`document.querySelector('[data-scope="company"]').disabled`), true);
     const first = await text('[data-task="order:1"]');
-    assert.match(first, /SO-10451 ST-881 \| Polo Shirt Cutting Lay & Cut Cutting A\. Sial You 22 Dec – 26 Dec 60% In Progress/);
+    assert.match(first, /SO-10451 ST-881 \| Polo Shirt Cutting Lay & Cut Cutting A\. Sial You 22 Dec – 26 Dec 100 Pcs 0 Pcs 60% In Progress/);
     assert.match(await text('[data-task="line:2"]'), /Sewing Line-wise process Stitching Line 03 · A\. Sial/);
     assert.match(await text('[data-task="order:4"]'), /2 days late .*Overdue/);
     assert.equal(await text("[data-showing]"), "Showing 1 – 10 of 12 tasks");
     assert.equal((await rows()).length, 10);
+    // Clicking a row highlights it; clicking another moves the highlight.
+    await page.click(`document.querySelector('[data-task="order:1"] td:nth-child(3)')`);
+    await page.waitFor(`document.querySelector('[data-task="order:1"]').dataset.selected === 'true'`, { label: "row 1 selected" });
+    await page.click(`document.querySelector('[data-task="line:2"] td:nth-child(3)')`);
+    await page.waitFor(`document.querySelector('[data-task="line:2"]').dataset.selected === 'true' && !document.querySelector('[data-task="order:1"]').dataset.selected`, { label: "highlight moved" });
     await shot("task-center-my.png");
     // Page 2.
     await page.click(`[...document.querySelectorAll('[data-pager] button')].find((b) => b.textContent.trim() === '2')`);

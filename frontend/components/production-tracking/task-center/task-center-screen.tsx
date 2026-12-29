@@ -66,6 +66,7 @@ const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart
 const parse = (s: string) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
 const addDays = (s: string, n: number) => { const d = parse(s); d.setDate(d.getDate() + n); return iso(d); };
 const dayDiff = (a: string, b: string) => Math.round((parse(b).getTime() - parse(a).getTime()) / 86400000);
+const fmtQty = (n: number | null) => (n == null ? "—" : n.toLocaleString("en-US", { maximumFractionDigits: 2 }));
 const shortDate = (s: string | null) => { if (!s) return "—"; const d = parse(s); return `${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })}`; };
 export function periodRange(p: Period, today: string): [string, string] | null {
   if (p === "all") return null;
@@ -114,6 +115,8 @@ export function TaskCenterScreen() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [hold, setHold] = useState<TaskItem | null>(null);
+  // The task the user clicked stays highlighted (List and Kanban), also across view switches.
+  const [selected, setSelected] = useState<string | null>(null);
   const [milestone, setMilestone] = useState<TaskItem | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -298,9 +301,9 @@ export function TaskCenterScreen() {
               {tasks.length ? "No task matches the filters." : scope === "my" && !access.employee ? "Link your login to an Employee Card to see your tasks." : `No tasks in ${scopeLabel}.`}
             </div>
           ) : view === "list" ? (
-            <ListView rows={pageRows} offset={(Math.min(page, pages) - 1) * pageSize} access={access} onHold={setHold} onMilestone={setMilestone} onRelease={(t) => void release(t, reload)} />
+            <ListView rows={pageRows} offset={(Math.min(page, pages) - 1) * pageSize} selected={selected} onSelect={setSelected} access={access} onHold={setHold} onMilestone={setMilestone} onRelease={(t) => void release(t, reload)} />
           ) : view === "kanban" ? (
-            <KanbanView rows={shown} />
+            <KanbanView rows={shown} selected={selected} onSelect={setSelected} />
           ) : view === "timeline" ? (
             <TimelineView rows={pageRows} today={today} />
           ) : (
@@ -410,23 +413,26 @@ function TaskActions({ t, access, onHold, onMilestone, onRelease }: { t: TaskIte
   );
 }
 
-function ListView({ rows, offset, access, onHold, onMilestone, onRelease }: {
-  rows: TaskItem[]; offset: number; access: TaskCenterAccess; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void;
+function ListView({ rows, offset, selected, onSelect, access, onHold, onMilestone, onRelease }: {
+  rows: TaskItem[]; offset: number; selected: string | null; onSelect: (key: string) => void; access: TaskCenterAccess; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void;
 }) {
   const th = "whitespace-nowrap px-3 py-2.5 text-left text-xs font-semibold";
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[980px] text-sm" data-task-table>
+      <table className="w-full min-w-[1140px] text-sm" data-task-table>
         <thead className="border-b bg-muted/30">
           <tr>
             <th className={cn(th, "w-10 text-center")}>#</th><th className={th}>Order / Style</th><th className={th}>Process / Activity</th><th className={th}>Department</th>
-            <th className={th}>Resource / Assignee</th><th className={th}>Planned</th><th className={th}>Progress</th><th className={th}>Status</th><th className={cn(th, "text-center")}>Actions</th>
+            <th className={th}>Resource / Assignee</th><th className={th}>Planned</th><th className={cn(th, "text-right")}>Planned Qty</th><th className={cn(th, "text-right")}>Actual Qty</th><th className={th}>Progress</th><th className={th}>Status</th><th className={cn(th, "text-center")}>Actions</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((t, i) => (
-            <tr key={t.key} className="border-b last:border-0 hover:bg-muted/20" data-task={t.key}>
-              <td className="px-3 py-2.5 text-center tabular-nums">{offset + i + 1}</td>
+            <tr key={t.key} onClick={() => onSelect(t.key)} aria-selected={selected === t.key}
+              className={cn("cursor-pointer border-b transition-colors last:border-0",
+                selected === t.key ? "bg-blue-50 hover:bg-blue-100/70 dark:bg-blue-950/50 dark:hover:bg-blue-950/70" : "hover:bg-muted/60")}
+              data-task={t.key} data-selected={selected === t.key || undefined}>
+              <td className={cn("px-3 py-2.5 text-center tabular-nums", selected === t.key && "shadow-[inset_3px_0_0_0_rgb(37,99,235)]")}>{offset + i + 1}</td>
               <td className="px-3 py-2.5">
                 <div className="flex items-stretch gap-2.5">
                   <span className={cn("w-1 shrink-0 rounded-full", orderColor(t.workOrderId))} />
@@ -441,7 +447,11 @@ function ListView({ rows, offset, access, onHold, onMilestone, onRelease }: {
                 <p className="text-xs text-muted-foreground">{t.activity && t.activity !== t.processName ? t.activity : t.kind === "line" ? "Line-wise process" : "Order TNA process"}</p>
                 {t.onHold && t.holdReason && <p className="text-[11px] text-amber-700">On hold: {t.holdReason}</p>}
               </td>
-              <td className="px-3 py-2.5">{t.department?.name ?? <span className="text-muted-foreground">—</span>}</td>
+              <td className="px-3 py-2.5" data-department>
+                {t.department?.name
+                  ? <span className="block max-w-[160px] truncate" title={t.department.name}>{t.department.name}</span>
+                  : <span className="text-muted-foreground">—</span>}
+              </td>
               <td className="px-3 py-2.5">
                 <div className="flex items-center gap-2">
                   {t.kind === "line" ? <Users className="h-4 w-4 shrink-0 text-muted-foreground" /> : <User className="h-4 w-4 shrink-0 text-muted-foreground" />}
@@ -453,6 +463,8 @@ function ListView({ rows, offset, access, onHold, onMilestone, onRelease }: {
                 {shortDate(t.plannedStart)} – {shortDate(t.plannedEnd)}
                 {t.status === "overdue" && t.delayDays > 0 && <p className="text-[11px] text-red-600">{t.delayDays} day{t.delayDays === 1 ? "" : "s"} late</p>}
               </td>
+              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums" data-planned-qty>{fmtQty(t.plannedQty)}{t.plannedQty != null && t.unit ? <span className="text-xs text-muted-foreground"> {t.unit}</span> : null}</td>
+              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums" data-actual-qty>{fmtQty(t.completedQty ?? (t.plannedQty != null ? 0 : null))}{t.plannedQty != null && t.unit ? <span className="text-xs text-muted-foreground"> {t.unit}</span> : null}</td>
               <td className="px-3 py-2.5"><Progress t={t} /></td>
               <td className="px-3 py-2.5"><StatusBadge s={t.status} /></td>
               <td className="px-3 py-2.5 text-center"><TaskActions t={t} access={access} onHold={onHold} onMilestone={onMilestone} onRelease={onRelease} /></td>
@@ -464,7 +476,7 @@ function ListView({ rows, offset, access, onHold, onMilestone, onRelease }: {
   );
 }
 
-function KanbanView({ rows }: { rows: TaskItem[] }) {
+function KanbanView({ rows, selected, onSelect }: { rows: TaskItem[]; selected: string | null; onSelect: (key: string) => void }) {
   return (
     <div className="grid gap-3 overflow-x-auto p-3 md:grid-cols-5" data-kanban>
       {STATUS_ORDER.map((s) => {
@@ -477,13 +489,20 @@ function KanbanView({ rows }: { rows: TaskItem[] }) {
             </div>
             <div className="space-y-2">
               {col.slice(0, 50).map((t) => (
-                <div key={t.key} className="rounded-md border bg-card p-2.5 text-xs shadow-sm" data-kanban-card={t.key}>
+                <div key={t.key} onClick={() => onSelect(t.key)} aria-selected={selected === t.key}
+                  className={cn("cursor-pointer rounded-md border bg-card p-2.5 text-xs shadow-sm transition-colors hover:border-blue-300",
+                    selected === t.key && "border-blue-600 bg-blue-50 ring-2 ring-blue-600/30 dark:bg-blue-950/50")}
+                  data-kanban-card={t.key} data-selected={selected === t.key || undefined}>
                   <div className="flex items-center gap-1.5"><span className={cn("h-3 w-1 rounded-full", orderColor(t.workOrderId))} /><span className="font-semibold text-blue-700 dark:text-blue-300">{t.workOrderNo}</span></div>
                   <p className="mt-1 text-sm font-medium">{t.processName}</p>
                   <p className="truncate text-muted-foreground">{assigneeLabel(t)}</p>
                   <div className="mt-1.5 flex items-center justify-between gap-2">
                     <span className="tabular-nums text-muted-foreground">{shortDate(t.plannedStart)} – {shortDate(t.plannedEnd)}</span>
                     <span className="tabular-nums">{t.progress == null ? "" : `${t.progress}%`}</span>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between gap-2 tabular-nums" data-kanban-qty>
+                    <span><span className="text-muted-foreground">Plan </span>{fmtQty(t.plannedQty)}</span>
+                    <span><span className="text-muted-foreground">Actual </span>{fmtQty(t.completedQty ?? (t.plannedQty != null ? 0 : null))}{t.unit ? <span className="text-muted-foreground"> {t.unit}</span> : null}</span>
                   </div>
                 </div>
               ))}
