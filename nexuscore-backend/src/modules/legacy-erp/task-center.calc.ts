@@ -8,6 +8,7 @@
 //     Department = tasks of that employee's department (the task's own department, or one of its people works there);
 //     Company = every task. Department and Company each need their own right (task-center:department / :company).
 import type { TnaStatus } from './production-tna.calc';
+import { daysBetween } from './production-tracking.calc';
 
 export const TASK_SCOPES = ['my', 'department', 'company'] as const;
 export type TaskScope = (typeof TASK_SCOPES)[number];
@@ -15,6 +16,10 @@ export type TaskStatus = 'not-started' | 'in-progress' | 'completed' | 'overdue'
 export const TASK_STATUSES: TaskStatus[] = ['not-started', 'in-progress', 'completed', 'overdue', 'on-hold'];
 export type TaskKind = 'order' | 'line';
 export type LineProcessStatus = 'completed' | 'delayed' | 'in-progress' | 'due' | 'planned';
+/** Process Card "Work done by" (phase 2, 2026-12-29): in-house = production entries; subcontract = sent vs received;
+ *  purchase = saved requirement vs purchase receipts. Null = not set (treated as in-house, every action shown). */
+export const WORK_MODES = ['inhouse', 'subcontract', 'purchase'] as const;
+export type WorkMode = (typeof WORK_MODES)[number];
 
 export interface TaskPerson { id: string; name: string; departmentId: string | null }
 export interface TaskAssignee {
@@ -62,6 +67,10 @@ export interface TaskRow {
   /** Order tasks only: the TNA Sheet milestone (null for line tasks). */
   milestone: { status: string | null; round: number | null; label: string | null; submittedAt: string | null; doneAt: string | null; remarks: string | null } | null;
   hasProduction: boolean;
+  /** From the process's Process Card. */
+  workMode: WorkMode | null;
+  subcontractType: { id: number; name: string | null } | null;
+  requirementType: string | null;
   /** Every Employee Card the task names (for the My scope). */
   employeeIds: string[];
   /** The departments of those employees (for the Department scope). */
@@ -79,6 +88,40 @@ export function lineTaskStatus(s: LineProcessStatus): TaskStatus {
   if (s === 'delayed') return 'overdue';
   if (s === 'in-progress') return 'in-progress';
   return 'not-started';
+}
+
+/** Figures of a subcontract / purchase task, measured from its documents (user decision 2026-12-29):
+ *  subcontract — planned = sent − sent returns, actual = received; purchase — planned = saved requirement,
+ *  actual = purchase receipts (`measured` = Σ per item min(received, required), so one over-received item can't
+ *  complete the others). Completed when measured reaches planned; status / delay follow TNA vs Actual's milestone rule
+ *  (calendar days past the planned finish). */
+export interface DocumentProgressInput {
+  planned: number | null;
+  actual: number;
+  measured?: number;
+  firstDate: string | null;
+  lastDate: string | null;
+  plannedStart: string | null;
+  plannedEnd: string | null;
+  today: string;
+  onHold: boolean;
+}
+export function documentTaskActual(i: DocumentProgressInput): { status: TaskStatus; progress: number | null; delayDays: number; actualStart: string | null; actualEnd: string | null } {
+  const measured = i.measured ?? i.actual;
+  const planned = i.planned != null && i.planned > 0 ? i.planned : null;
+  const done = planned != null && measured >= planned - 1e-6;
+  const late = !done && !!i.plannedEnd && i.plannedEnd < i.today;
+  const started = i.firstDate != null || i.actual > 0;
+  const status: TaskStatus = done ? 'completed' : i.onHold ? 'on-hold' : late ? 'overdue' : started ? 'in-progress' : 'not-started';
+  const actualEnd = done ? i.lastDate : null;
+  const delayDays = !i.plannedEnd ? 0
+    : done ? (actualEnd && actualEnd > i.plannedEnd ? daysBetween(i.plannedEnd, actualEnd) : 0)
+      : late ? Math.max(0, daysBetween(i.plannedEnd, i.today)) : 0;
+  return {
+    status,
+    progress: done ? 100 : planned == null ? null : Math.max(0, Math.min(100, Math.round((Math.max(0, measured) / planned) * 100))),
+    delayDays, actualStart: i.firstDate, actualEnd,
+  };
 }
 
 export interface Me { employeeId: string; departmentId: string | null }

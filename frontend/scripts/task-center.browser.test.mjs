@@ -265,7 +265,8 @@ describe("Task Center (browser, StrictMode)", { skip: !findBrowser() && "no Chro
       return page.evaluate(`${open}.map((a) => [a.dataset.action, a.getAttribute('href')])`);
     };
     assert.deepEqual(await sub("Requirements", "fabric"), [
-      ["fabric", "/legacy-erp/fabric-yarn-requirements?id=101&type=fabric"], ["yarn", "/legacy-erp/fabric-yarn-requirements?id=101&type=yarn"], ["trim", "/legacy-erp/fabric-yarn-requirements?id=101&type=trim"]]);
+      ["fabric", "/legacy-erp/fabric-yarn-requirements?id=101&type=fabric"], ["yarn", "/legacy-erp/fabric-yarn-requirements?id=101&type=yarn"], ["trim", "/legacy-erp/fabric-yarn-requirements?id=101&type=trim"],
+      ["ornament", "/legacy-erp/fabric-yarn-requirements?id=101&type=ornament"]]);
     assert.deepEqual(await sub("Subcontract", "subcontract-orders"), [
       ["subcontract-orders", "/legacy-erp/subcontract-orders-list?wo=101&woNo=SO-10451"], ["subcontract-receipts", "/legacy-erp/subcontract-receipts-list?wo=101&woNo=SO-10451"]]);
     assert.deepEqual(await sub("Purchase", "purchase-orders"), [
@@ -280,6 +281,36 @@ describe("Task Center (browser, StrictMode)", { skip: !findBrowser() && "no Chro
     await page.waitFor(`(window.__pushed || []).includes('/legacy-erp/order-manufacturing-entry?id=101&processId=5')`, { label: "second entry" });
     await page.dblclick(`document.querySelector('[data-task="line:2"] td:nth-child(3)')`);
     await page.waitFor(`(window.__pushed || []).some((h) => h.startsWith('/production-tracking/line-daily?date=2026-12-24&wo=102&lp=2'))`, { label: "opened line daily" });
+  });
+
+  it("8. Process Card 'Work done by': a subcontract task opens its receipts / orders / requirement, a purchase task its purchase screens; no Production Entry or milestone", async () => {
+    const base = fixture({ access: { ...ACCESS, productionEntry: true } });
+    base.tasks[0] = { ...base.tasks[0], processName: "Knitting", workMode: "subcontract", subcontractType: { id: 29, name: "knitting" }, requirementType: "yarn", unit: "KG" };
+    base.tasks[2] = { ...base.tasks[2], processName: "Trims", workMode: "purchase", subcontractType: null, requirementType: "trim" };
+    await boot(base);
+    await ready();
+    const menu = async (name) => {
+      await page.click(label(name));
+      await page.waitFor(`[...document.querySelectorAll('[role="menuitem"]')].length > 0`, { label: name });
+      return page.evaluate(`[...document.querySelectorAll('[data-task-menu] [role="menuitem"], [data-task-menu] [role="group"] > div[data-slot="dropdown-menu-label"]')].map((m) => m.dataset.action ?? m.textContent.trim())`);
+    };
+    const close = async (l) => { await page.press("Escape"); await page.waitFor(`!document.querySelector('[role="menu"]') && document.body.style.pointerEvents !== 'none'`, { label: l }); };
+    const knit = await menu("Actions for SO-10451 Knitting");
+    assert.ok(knit.includes("Subcontract · knitting"), JSON.stringify(knit));
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-work-mode="subcontract"] a')].map((a) => a.dataset.action + ' ' + a.getAttribute('href')).join('|')`),
+      "subcontract-receipts /legacy-erp/subcontract-receipts-list?wo=101&woNo=SO-10451|subcontract-orders /legacy-erp/subcontract-orders-list?wo=101&woNo=SO-10451|yarn /legacy-erp/fabric-yarn-requirements?id=101&type=yarn");
+    assert.ok(!knit.includes("production-entry") && !knit.includes("milestone"), "no Production Entry / milestone");
+    assert.ok(knit.includes("hold"), "On Hold stays");
+    await close("knit closed");
+    const trims = await menu("Actions for SO-10453 Trims");
+    assert.ok(trims.includes("Purchase · Trim"), JSON.stringify(trims));
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-work-mode="purchase"] a')].map((a) => a.dataset.action).join(',')`), "purchase-receipts,purchase-orders,trim");
+    await close("trims closed");
+    // Double-click opens the receipts that measure the task.
+    await page.dblclick(`document.querySelector('[data-task="order:1"] td:nth-child(3)')`);
+    await page.waitFor(`(window.__pushed || []).includes('/legacy-erp/subcontract-receipts-list?wo=101&woNo=SO-10451')`, { label: "opened subcontract receipts" });
+    await page.dblclick(`document.querySelector('[data-task="order:3"] td:nth-child(3)')`);
+    await page.waitFor(`(window.__pushed || []).includes('/legacy-erp/inventory-receipts-list?receiptType=2&wo=103&woNo=SO-10453')`, { label: "opened purchase receipts" });
   });
 
   it("5. views: Kanban columns by status, Timeline bars, Calendar on the planned finish date", async () => {

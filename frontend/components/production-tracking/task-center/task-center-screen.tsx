@@ -116,12 +116,13 @@ export function lineDailyHref(t: TaskItem, today: string) {
 export function materialLinks(t: TaskItem) {
   const wo = new URLSearchParams({ wo: String(t.workOrderId) });
   if (t.workOrderNo) wo.set("woNo", t.workOrderNo);
-  const req = (type: "fabric" | "yarn" | "trim") => `/legacy-erp/fabric-yarn-requirements?id=${t.workOrderId}&type=${type}`;
+  const req = (type: "fabric" | "yarn" | "trim" | "ornament") => `/legacy-erp/fabric-yarn-requirements?id=${t.workOrderId}&type=${type}`;
   return {
     requirements: [
       { key: "fabric", label: "Fabric Requirements", href: req("fabric") },
       { key: "yarn", label: "Yarn Requirements", href: req("yarn") },
       { key: "trim", label: "Trim Requirements", href: req("trim") },
+      { key: "ornament", label: "Ornament Requirements", href: req("ornament") },
     ],
     subcontract: [
       { key: "subcontract-orders", label: "Subcontract Orders", href: `/legacy-erp/subcontract-orders-list?${wo}` },
@@ -134,8 +135,23 @@ export function materialLinks(t: TaskItem) {
   };
 }
 
-/** The main entry screen of a task (double-click): order task → Production Entry, line task → Line Daily Production. */
+/** A subcontract / purchase task's own screens (Process Card "Work done by"): receipts first (they are its progress),
+ *  then the orders, then the card's requirement. Null for in-house / not set. */
+export function documentLinks(t: TaskItem) {
+  if (t.kind !== "order" || (t.workMode !== "subcontract" && t.workMode !== "purchase")) return null;
+  const m = materialLinks(t);
+  const by = (list: { key: string; label: string; href: string }[], key: string) => list.find((x) => x.key === key)!;
+  const req = t.requirementType ? m.requirements.find((r) => r.key === t.requirementType) ?? null : null;
+  return t.workMode === "subcontract"
+    ? { title: `Subcontract${t.subcontractType?.name ? ` · ${t.subcontractType.name}` : ""}`, main: by(m.subcontract, "subcontract-receipts"), others: [by(m.subcontract, "subcontract-orders"), ...(req ? [req] : [])] }
+    : { title: `Purchase${req ? ` · ${req.label.replace(" Requirements", "")}` : ""}`, main: by(m.purchase, "purchase-receipts"), others: [by(m.purchase, "purchase-orders"), ...(req ? [req] : [])] };
+}
+
+/** The main entry screen of a task (double-click): order task → Production Entry (subcontract → Subcontract Receipts,
+ *  purchase → Purchase Receipts of its order), line task → Line Daily Production. */
 export function mainEntryHref(t: TaskItem, access: TaskCenterAccess, today: string): string | null {
+  const docs = documentLinks(t);
+  if (docs) return docs.main.href;
   if (t.kind === "line") return access.openLineDaily ? lineDailyHref(t, today) : access.productionEntry ? productionEntryHref(t) : null;
   return access.productionEntry ? productionEntryHref(t) : null;
 }
@@ -478,6 +494,7 @@ function TaskActions({ t, access, today, onHold, onMilestone, onRelease }: {
 }) {
   const isOrder = t.kind === "order";
   const canUpdateTask = isOrder; // milestone / hold belong to the Order TNA process (Production TNA routes)
+  const docs = documentLinks(t);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -496,6 +513,19 @@ function TaskActions({ t, access, today, onHold, onMilestone, onRelease }: {
         </div>
         <DropdownMenuSeparator />
 
+        {docs ? (
+          <DropdownMenuGroup data-work-mode={t.workMode}>
+            <DropdownMenuLabel className={sectionLabel}>{docs.title}</DropdownMenuLabel>
+            <DropdownMenuItem asChild className="bg-blue-50 font-medium text-blue-700 focus:bg-blue-100 dark:bg-blue-950/50 dark:text-blue-300">
+              <Link href={docs.main.href} data-action={docs.main.key}><PlusCircle className="mr-2 h-4 w-4" />{docs.main.label}</Link>
+            </DropdownMenuItem>
+            {docs.others.map((i) => (
+              <DropdownMenuItem key={i.key} asChild>
+                <Link href={i.href} data-action={i.key}><PackageCheck className="mr-2 h-4 w-4 opacity-60" />{i.label}</Link>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuGroup>
+        ) : (<>
         <DropdownMenuGroup>
           <DropdownMenuLabel className={sectionLabel}>Enter production</DropdownMenuLabel>
           {access.productionEntry
@@ -517,15 +547,17 @@ function TaskActions({ t, access, today, onHold, onMilestone, onRelease }: {
           <LinkSub icon={Factory} label="Subcontract" items={materialLinks(t).subcontract} hint="this order" />
           <LinkSub icon={ShoppingCart} label="Purchase" items={materialLinks(t).purchase} hint="this order" />
         </DropdownMenuGroup>
+        </>)}
 
         {canUpdateTask && (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
               <DropdownMenuLabel className={sectionLabel}>Update task</DropdownMenuLabel>
-              <DropdownMenuItem onSelect={() => onMilestone(t)} data-action="milestone">
+              {/* A subcontract / purchase task's status comes from its receipts, so it has no milestone to record. */}
+              {!docs && <DropdownMenuItem onSelect={() => onMilestone(t)} data-action="milestone">
                 <Flag className="mr-2 h-4 w-4" />{t.hasProduction ? "View production figures" : access.holdAndMilestone ? "Record milestone" : "View milestone"}
-              </DropdownMenuItem>
+              </DropdownMenuItem>}
               {access.holdAndMilestone && t.status !== "completed" && (t.onHold
                 ? <DropdownMenuItem onSelect={() => onRelease(t)} data-action="release"><PlayCircle className="mr-2 h-4 w-4" />Release</DropdownMenuItem>
                 : <DropdownMenuItem onSelect={() => onHold(t)} data-action="hold"><PauseCircle className="mr-2 h-4 w-4" />Put on hold</DropdownMenuItem>)}

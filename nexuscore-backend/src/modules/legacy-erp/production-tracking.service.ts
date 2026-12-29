@@ -563,7 +563,7 @@ export class ProductionTrackingService {
     const today = localToday();
     const { snaps, truncated } = await this.filtered(f, today);
     const rows = await mapLimit(snaps, PER_ORDER_CONCURRENCY, async (s) => {
-      const lists = await this.packingLists.packedByList(s.id).catch(() => []);
+      const lists = await this.packingLists.packedByList(s.id).catch(() => [] as Awaited<ReturnType<PackingListService['packedByList']>>);
       const st = (g: Stage['group']) => s.stages.find((x) => x.group === g);
       const finishing = s.stages.filter((x) => x.group === 'process' && x.completed > 0).slice(-1)[0]; // the last process (master order) with work done
       const dispatched = st('dispatch')?.completed ?? 0;

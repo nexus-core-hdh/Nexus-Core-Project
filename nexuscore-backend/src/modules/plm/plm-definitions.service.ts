@@ -217,11 +217,46 @@ export class PlmDefinitionsService {
 
   // ── Process Cards ─────────────────────────────────────────────────────────────
   async listProcessCards(departmentId?: string) {
-    return this.prisma.processCard.findMany({
+    const rows = await this.prisma.processCard.findMany({
       where: departmentId ? { departmentId } : undefined,
       include: { department: { select: { id: true, name: true } } },
       orderBy: { name: 'asc' },
     });
+    // The Subcontract Type's name (MD_SubcontractType) for the list / form display.
+    const ids = [...new Set(rows.map((r) => r.subcontractTypeId).filter((v): v is number => v != null))];
+    const names = ids.length
+      ? new Map((await this.prisma.$queryRaw<{ id: number; name: string }[]>(Prisma.sql`SELECT "RecId"::int AS id, "SubcontractTypeName" AS name FROM "MD_SubcontractType" WHERE "RecId" IN (${Prisma.join(ids)})`)).map((r) => [r.id, r.name]))
+      : new Map<number, string>();
+    return rows.map((r) => ({ ...r, subcontractTypeName: r.subcontractTypeId != null ? names.get(r.subcontractTypeId) ?? null : null }));
+  }
+  /**
+   * How the process is done (Task Center phase 2, user decision 2026-12-29) — only when "workMode" is sent:
+   *   inhouse      no Subcontract Type, no requirement (both cleared)
+   *   subcontract  a Subcontract Type is required (its Sent / Received receipts are the task's progress);
+   *                the requirement type is optional (the task's Requirements link)
+   *   purchase     a requirement type is required (that requirement vs Purchase Receipts is the progress)
+   *   blank        not set: all three cleared
+   */
+  private async checkWorkMode(dto: any) {
+    if (!('workMode' in dto)) {
+      const { subcontractTypeId: _s, requirementType: _r, ...rest } = dto;
+      return rest;
+    }
+    const blank = (v: any) => v === '' || v === null || v === undefined;
+    const mode = blank(dto.workMode) ? null : String(dto.workMode);
+    if (mode && !['inhouse', 'subcontract', 'purchase'].includes(mode)) throw new BadRequestException('Work done by must be In-house, Subcontract or Purchase.');
+    let req = blank(dto.requirementType) ? null : String(dto.requirementType);
+    if (req && !['fabric', 'yarn', 'trim', 'ornament'].includes(req)) throw new BadRequestException('Requirement must be Fabric, Yarn, Trim or Ornament.');
+    let sub: number | null = blank(dto.subcontractTypeId) ? null : Number(dto.subcontractTypeId);
+    if (mode === 'subcontract') {
+      if (sub == null) throw new BadRequestException('Choose the Subcontract Type of this subcontract process.');
+      if (!Number.isInteger(sub) || sub <= 0) throw new BadRequestException('Choose a valid Subcontract Type.');
+      const found = await this.prisma.$queryRaw<{ id: number }[]>(Prisma.sql`SELECT "RecId" AS id FROM "MD_SubcontractType" WHERE "RecId" = ${sub} AND COALESCE("IsDeleted", 0) = 0`);
+      if (!found.length) throw new BadRequestException('The chosen Subcontract Type does not exist (or has been deleted).');
+    } else sub = null;
+    if (mode === 'purchase' && !req) throw new BadRequestException('Choose the Requirement (Fabric, Yarn, Trim or Ornament) this purchase process buys.');
+    if (mode === 'inhouse' || mode === null) req = null;
+    return { ...dto, workMode: mode, subcontractTypeId: sub, requirementType: req };
   }
   // Department is optional (departmentId is a nullable FK) — "" (the Select's own empty-option
   // value) must become a real NULL, not a literal empty-string FK value, which Postgres would
@@ -251,7 +286,7 @@ export class PlmDefinitionsService {
   async createProcessCard(dto: any) {
     try {
       return await this.prisma.processCard.create({
-        data: await this.checkLegacyProcessLink(this.normalizeProcessCardDto(dto)),
+        data: await this.checkWorkMode(await this.checkLegacyProcessLink(this.normalizeProcessCardDto(dto))),
         include: { department: { select: { id: true, name: true } } },
       });
     } catch (e: any) {
@@ -269,7 +304,7 @@ export class PlmDefinitionsService {
   async updateProcessCard(id: string, dto: any) {
     await this.getProcessCard(id);
     try {
-      return await this.prisma.processCard.update({ where: { id }, data: await this.checkLegacyProcessLink(this.normalizeProcessCardDto(dto), id) });
+      return await this.prisma.processCard.update({ where: { id }, data: await this.checkWorkMode(await this.checkLegacyProcessLink(this.normalizeProcessCardDto(dto), id)) });
     } catch (e: any) {
       rethrowFriendlyUniqueError(e, 'A process already exists with this code.');
     }

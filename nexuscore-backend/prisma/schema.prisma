@@ -3424,6 +3424,12 @@ model ProcessCard {
   // (MA_WorkOrderProduction.ProcessId). The two process masters share no key — their codes
   // differ — so this explicit link is the only mapping used; blank = not available there yet.
   legacyProcessId Int?
+  // How the process is done (migration 20261229000000_process_card_work_mode; Task Center phase 2):
+  // 'inhouse' | 'subcontract' | 'purchase' (NULL = not set), the Subcontract Type (MD_SubcontractType.RecId) its
+  // subcontract receipts carry, and the order requirement it works on ('fabric' | 'yarn' | 'trim' | 'ornament').
+  workMode          String? @db.VarChar(12)
+  subcontractTypeId Int?
+  requirementType   String? @db.VarChar(10)
 
   department    DepartmentCard?     @relation(fields: [departmentId], references: [id])
   studyLines    StudyTemplateLine[]

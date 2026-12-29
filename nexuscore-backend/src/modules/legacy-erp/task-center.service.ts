@@ -5,12 +5,14 @@ import { companyBranchIds } from '../plm/plm-card-scope';
 import { userGrants } from '../../common/security/user-permissions';
 import { currentLegacyCompany } from './legacy-company-scope';
 import { sanitizeRawRow } from './raw-row.util';
+import { baseQuantityJoinSql, baseQuantitySql, toBaseAmount } from './unit-conversion.util';
+import { REQUIREMENT_TYPE } from './fabric-yarn-requirements.service';
 import { ProductionTnaService } from './production-tna.service';
 import { LineTnaService } from './line-tna.service';
 import { localToday } from './production-tracking.service';
 import {
-  compareTasks, countTasks, inScope, lineTaskStatus, orderTaskStatus, taskDepartment,
-  type LineProcessStatus, type Me, type ScopeCounts, type TaskAssignee, type TaskRow, type TaskScope,
+  compareTasks, countTasks, documentTaskActual, inScope, lineTaskStatus, orderTaskStatus, taskDepartment,
+  type LineProcessStatus, type Me, type ScopeCounts, type TaskAssignee, type TaskRow, type TaskScope, type WorkMode,
 } from './task-center.calc';
 
 // Production TNA → Task Center (user decisions 2026-12-28; rules in task-center.calc.ts). Read-only: every figure comes
@@ -23,6 +25,7 @@ export const TC_DEPARTMENT = { module: 'task-center', action: 'department' };
 export const TC_COMPANY = { module: 'task-center', action: 'company' };
 
 const num = (v: unknown) => (v == null ? null : Number(v));
+const round4 = (n: number) => Math.round(n * 10000) / 10000;
 
 interface Assign {
   departmentCardId: string | null; supervisorEmployeeId: string | null; teamId: number | null;
@@ -163,7 +166,7 @@ export class TaskCenterService {
         plannedQty: l.plannedQty == null ? null : Number(l.plannedQty), completedQty: l.completedQty == null ? null : Number(l.completedQty), unit: l.unit ?? null,
         progress: l.status === 'completed' ? 100 : l.completion == null ? null : Math.max(0, Math.min(100, Math.round(Number(l.completion)))),
         status: orderTaskStatus(l.status), delayDays: Number(l.delayDays ?? 0) || 0, onHold: l.onHold, holdReason: l.holdReason,
-        milestone: l.milestone, hasProduction: l.hasProduction,
+        milestone: l.milestone, hasProduction: l.hasProduction, workMode: null, subcontractType: null, requirementType: null,
         ...people_(orderAssign.get(l.id)),
       });
     }
@@ -181,6 +184,8 @@ export class TaskCenterService {
         plannedQty: r.plannedQty == null ? null : Number(r.plannedQty), completedQty: r.lineActual ? Number(r.lineActual.good) : null, unit: r.unitCode ?? null,
         progress: status === 'completed' ? 100 : pct == null ? null : Math.max(0, Math.min(100, Math.round(Number(pct)))),
         status, delayDays: Number(r.delayDays ?? 0) || 0, onHold: false, holdReason: null, milestone: null, hasProduction: !!r.lineActual?.entries,
+        // A line task is the line's own production (Line Daily), whatever the process card says.
+        workMode: 'inhouse', subcontractType: null, requirementType: null,
         ...people_(lineAssign.get(Number(r.id))),
       });
     }
@@ -190,6 +195,125 @@ export class TaskCenterService {
       const o = orderInfo.get(t.workOrderId);
       if (o) { t.customer = o.customer ?? null; t.style = o.style; t.tnaId = o.tnaId; t.tnaNo = o.tnaNo; }
     }
+    await this.applyWorkModes(rows.filter((t) => t.kind === 'order'), today);
     return { rows, today, truncated: !!report.truncated || !!gantt.truncated };
+  }
+
+  /**
+   * Phase 2 (user decisions 2026-12-29): the Process Card's "Work done by" decides where an order task's progress comes
+   * from. In-house keeps TNA vs Actual's production figures. Subcontract = that Work Order's receipts of the card's
+   * Subcontract Type: planned = Sent (134) − Sent Return (133), actual = Received (11). Purchase = the Work Order's
+   * saved requirement of the card's type (MA_Requirement) vs its Purchase Receipts (2) of those same items.
+   * Quantities are compared in each item's Base Unit (the unit shown only when every item shares one).
+   */
+  private async applyWorkModes(tasks: TaskRow[], today: string) {
+    const processIds = [...new Set(tasks.map((t) => t.processId))];
+    if (!processIds.length) return;
+    const cards = new Map<number, { workMode: WorkMode | null; subcontractTypeId: number | null; subcontractTypeName: string | null; requirementType: string | null }>();
+    for (const c of await this.prisma.$queryRaw<any[]>(Prisma.sql`
+      SELECT c."legacyProcessId"::int AS pid, c."workMode", c."subcontractTypeId"::int AS "subcontractTypeId", c."requirementType", st."SubcontractTypeName" AS "subcontractTypeName"
+      FROM "ProcessCard" c LEFT JOIN "MD_SubcontractType" st ON st."RecId" = c."subcontractTypeId"
+      WHERE c."legacyProcessId" IN (${Prisma.join(processIds)})`)) {
+      cards.set(Number(c.pid), { workMode: c.workMode ?? null, subcontractTypeId: num(c.subcontractTypeId), subcontractTypeName: c.subcontractTypeName ?? null, requirementType: c.requirementType ?? null });
+    }
+    for (const t of tasks) {
+      const c = cards.get(t.processId);
+      if (!c) continue;
+      t.workMode = c.workMode;
+      t.subcontractType = c.workMode === 'subcontract' && c.subcontractTypeId != null ? { id: c.subcontractTypeId, name: c.subcontractTypeName } : null;
+      t.requirementType = c.workMode === 'inhouse' ? null : c.requirementType;
+    }
+    const sub = tasks.filter((t) => t.workMode === 'subcontract' && t.subcontractType);
+    const pur = tasks.filter((t) => t.workMode === 'purchase' && t.requirementType && t.requirementType in REQUIREMENT_TYPE);
+    if (!sub.length && !pur.length) return;
+    const ctx = await currentLegacyCompany(this.prisma);
+    // The Work Order of a receipt line: its own Work Order line, else its order line's Work Order.
+    const lineWo = Prisma.sql`COALESCE(wwi."WorkOrderId", woi."ManufacturingOrderId", owi."WorkOrderId")`;
+    const lineJoins = Prisma.sql`
+      LEFT JOIN "MA_WorkOrderItem" wwi ON wwi."RecId" = ri."WorkOrderReceiptItemId"
+      LEFT JOIN "IM_OrderReceiptItem" woi ON woi."RecId" = ri."OrderReceiptItemId"
+      LEFT JOIN "MA_WorkOrderItem" owi ON owi."RecId" = woi."WorkOrderReceiptItemId"
+      ${baseQuantityJoinSql(Prisma.sql`ri."InventoryId"`, Prisma.sql`ri."UnitId"`, 'ri')}
+      LEFT JOIN LATERAL (
+        SELECT usi."UnitCode"::text AS code FROM "IM_ItemUnitItemSize" iu JOIN "MD_UnitSetItem" usi ON usi."RecId" = iu."UnitItemId"
+        WHERE iu."InventoryId" = ri."InventoryId" AND iu."IsDeleted" = 0 AND iu."IsMainUnit" = 1 LIMIT 1
+      ) bu ON true`;
+    const baseQty = baseQuantitySql(Prisma.sql`ri."Quantity"`, Prisma.sql`ri."InventoryId"`, Prisma.sql`ri."UnitId"`, 'ri');
+    const unitOf = (codes: (string | null)[]) => { const u = [...new Set(codes)]; return u.length === 1 ? u[0] : null; };
+
+    if (sub.length) {
+      const woIds = [...new Set(sub.map((t) => t.workOrderId))];
+      const typeIds = [...new Set(sub.map((t) => t.subcontractType!.id))];
+      const sums = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT ${lineWo}::int AS wo, r."SubcontractTypeId"::int AS st, r."ReceiptType"::int AS rt, SUM(${baseQty})::float8 AS qty,
+          to_char(MIN(r."ReceiptDate"), 'YYYY-MM-DD') AS first, to_char(MAX(r."ReceiptDate"), 'YYYY-MM-DD') AS last,
+          array_agg(DISTINCT bu.code) AS units
+        FROM "IM_Receipt" r JOIN "IM_ReceiptItem" ri ON ri."InventoryReceiptId" = r."RecId" AND COALESCE(ri."IsDeleted", 0) = 0
+        ${lineJoins}
+        WHERE r."IsDeleted" = 0 AND r."CompanyId" = ${ctx.legacyCompanyId} AND r."ReceiptType" IN (11, 133, 134)
+          AND r."SubcontractTypeId" IN (${Prisma.join(typeIds)}) AND ${lineWo} IN (${Prisma.join(woIds)})
+        GROUP BY 1, 2, 3`);
+      for (const t of sub) {
+        const of = (rt: number) => sums.find((s) => s.wo === t.workOrderId && s.st === t.subcontractType!.id && s.rt === rt);
+        const sent = of(134), back = of(133), recv = of(11);
+        const docs = [sent, back, recv].filter(Boolean);
+        const planned = sent ? Number(sent.qty) - Number(back?.qty ?? 0) : null;
+        const actual = Number(recv?.qty ?? 0);
+        const dates = docs.flatMap((d) => [d.first, d.last]).filter(Boolean).sort();
+        Object.assign(t, documentTaskActual({ planned, actual, firstDate: dates[0] ?? null, lastDate: recv?.last ?? null, plannedStart: t.plannedStart, plannedEnd: t.plannedEnd, today, onHold: t.onHold }));
+        t.plannedQty = planned == null ? null : round4(planned);
+        t.completedQty = round4(actual);
+        t.unit = unitOf(docs.flatMap((d) => d.units ?? []));
+        t.hasProduction = docs.length > 0;
+      }
+    }
+
+    if (pur.length) {
+      const woIds = [...new Set(pur.map((t) => t.workOrderId))];
+      const types = [...new Set(pur.map((t) => REQUIREMENT_TYPE[t.requirementType as keyof typeof REQUIREMENT_TYPE]))];
+      // The saved requirement is in the item's Requirement Calculation unit (UseForRecipe) → to its Base Unit.
+      const req = await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT wi."WorkOrderId"::int AS wo, q."RequirementType"::int AS rt, q."InventoryId"::int AS inv, SUM(q."Quantity")::float8 AS qty,
+          ru."UnitFactor"::float8 AS f, ru."UnitDivisor"::float8 AS d, bu.code AS unit
+        FROM "MA_Requirement" q JOIN "MA_WorkOrderItem" wi ON wi."RecId" = q."WorkOrderItemId"
+        JOIN "MA_WorkOrder" w ON w."RecId" = wi."WorkOrderId" AND w."CompanyId" = ${ctx.legacyCompanyId}
+        LEFT JOIN LATERAL (SELECT u."UnitFactor", u."UnitDivisor" FROM "IM_ItemUnitItemSize" u
+          WHERE u."InventoryId" = q."InventoryId" AND u."IsDeleted" = 0 AND u."InUse" = 1 AND u."UseForRecipe" = 1 LIMIT 1) ru ON true
+        LEFT JOIN LATERAL (SELECT usi."UnitCode"::text AS code FROM "IM_ItemUnitItemSize" iu JOIN "MD_UnitSetItem" usi ON usi."RecId" = iu."UnitItemId"
+          WHERE iu."InventoryId" = q."InventoryId" AND iu."IsDeleted" = 0 AND iu."IsMainUnit" = 1 LIMIT 1) bu ON true
+        WHERE q."IsDeleted" = 0 AND q."InventoryId" IS NOT NULL AND q."RequirementType" IN (${Prisma.join(types)}) AND wi."WorkOrderId" IN (${Prisma.join(woIds)})
+        GROUP BY 1, 2, 3, 5, 6, 7`);
+      const invIds = [...new Set(req.map((r) => r.inv))];
+      const recv = invIds.length ? await this.prisma.$queryRaw<any[]>(Prisma.sql`
+        SELECT ${lineWo}::int AS wo, ri."InventoryId"::int AS inv, SUM(${baseQty})::float8 AS qty,
+          to_char(MIN(r."ReceiptDate"), 'YYYY-MM-DD') AS first, to_char(MAX(r."ReceiptDate"), 'YYYY-MM-DD') AS last
+        FROM "IM_Receipt" r JOIN "IM_ReceiptItem" ri ON ri."InventoryReceiptId" = r."RecId" AND COALESCE(ri."IsDeleted", 0) = 0
+        ${lineJoins}
+        WHERE r."IsDeleted" = 0 AND r."CompanyId" = ${ctx.legacyCompanyId} AND r."ReceiptType" = 2
+          AND ri."InventoryId" IN (${Prisma.join(invIds)}) AND ${lineWo} IN (${Prisma.join(woIds)})
+        GROUP BY 1, 2`) : [];
+      for (const t of pur) {
+        const rt = REQUIREMENT_TYPE[t.requirementType as keyof typeof REQUIREMENT_TYPE];
+        const items = new Map<number, { req: number; unit: string | null }>();
+        for (const r of req) if (r.wo === t.workOrderId && r.rt === rt) {
+          const q = toBaseAmount(Number(r.qty), r.f, r.d);
+          const cur = items.get(r.inv);
+          items.set(r.inv, { req: (cur?.req ?? 0) + q, unit: r.unit ?? null });
+        }
+        let planned = 0, actual = 0, measured = 0, first: string | null = null, last: string | null = null;
+        for (const [inv, it] of items) {
+          const got = recv.find((x) => x.wo === t.workOrderId && x.inv === inv);
+          const q = Number(got?.qty ?? 0);
+          planned += it.req; actual += q; measured += Math.min(q, it.req);
+          if (got?.first && (!first || got.first < first)) first = got.first;
+          if (got?.last && (!last || got.last > last)) last = got.last;
+        }
+        Object.assign(t, documentTaskActual({ planned: items.size ? planned : null, actual, measured, firstDate: first, lastDate: last, plannedStart: t.plannedStart, plannedEnd: t.plannedEnd, today, onHold: t.onHold }));
+        t.plannedQty = items.size ? round4(planned) : null;
+        t.completedQty = round4(actual);
+        t.unit = unitOf([...items.values()].map((i) => i.unit));
+        t.hasProduction = actual > 0;
+      }
+    }
   }
 }

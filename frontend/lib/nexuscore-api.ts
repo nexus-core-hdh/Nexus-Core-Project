@@ -2104,6 +2104,8 @@ export type TaskStatus = 'not-started' | 'in-progress' | 'completed' | 'overdue'
 export interface TaskAssignee { kind: 'supervisor' | 'team' | 'resource'; id: string; name: string; employeeIds: string[] }
 export interface TaskCounts { total: number; inProgress: number; notStarted: number; completed: number; overdue: number; onHold: number; completedToday: number }
 export interface TaskEmployee { id: string; name: string; employeeNumber: string; departmentId: string | null; departmentName: string | null }
+export type TaskWorkMode = 'inhouse' | 'subcontract' | 'purchase';
+export type TaskRequirementType = 'fabric' | 'yarn' | 'trim' | 'ornament';
 export interface TaskItem {
   key: string; kind: 'order' | 'line'; id: number; workOrderId: number; workOrderNo: string | null; customer: string | null;
   style: { code: string | null; name: string | null }; deliveryDate: string | null; tnaId: number | null; tnaNo: string | null;
@@ -2115,6 +2117,8 @@ export interface TaskItem {
   status: TaskStatus; delayDays: number; onHold: boolean; holdReason: string | null;
   milestone: { status: string | null; round: number | null; label: string | null; submittedAt: string | null; doneAt: string | null; remarks: string | null } | null;
   hasProduction: boolean; mine: boolean;
+  /** From the Process Card "Work done by" (null = not set). Subcontract / purchase figures come from their documents. */
+  workMode: TaskWorkMode | null; subcontractType: { id: number; name: string | null } | null; requirementType: TaskRequirementType | null;
 }
 export interface TaskList { scope: TaskScope; today: string; truncated: boolean; employee: TaskEmployee | null; counts: Partial<Record<TaskScope, TaskCounts>>; tasks: TaskItem[] }
 export interface TaskCenterAccess { read: boolean; department: boolean; company: boolean; holdAndMilestone: boolean; openTna: boolean; openLineDaily: boolean; productionEntry?: boolean; employee: TaskEmployee | null }
