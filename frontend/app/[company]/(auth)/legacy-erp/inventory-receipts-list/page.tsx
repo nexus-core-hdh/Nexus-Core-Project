@@ -29,6 +29,7 @@ import { WorklistBar } from "@/components/legacy-erp/worklist-bar";
 import { useWorklist } from "@/hooks/legacy-erp/use-worklist";
 import { WorklistTable, type WorklistTableColumn } from "@/components/legacy-erp/worklist-table";
 import { useRowSelection } from "@/hooks/use-row-selection";
+import { WorkOrderFilterChip, useWorkOrderLinkFilter } from "@/components/legacy-erp/work-order-link-filter";
 import { ModuleHeader } from "@/components/legacy-erp/module-header";
 
 type SortKey = "receiptNo" | "documentNo" | "receiptDate";
@@ -54,16 +55,19 @@ export default function InventoryReceiptListPage() {
   // worklist's fields carry their own source tag, so switching receiptType just re-resolves the
   // same active worklist against the newly selected type's rows.
   const wl = useWorklist({ storageKey: "inventoryReceiptsListWorklists" });
+  // ?wo= (Task Center): only this Work Order's receipts.
+  const wo = useWorkOrderLinkFilter(() => load(search.trim() || undefined, undefined, paging.firstPage()));
 
   const load = async (term?: string, worklistOverride?: Worklist | null, req: PageRequest = paging.request) => {
     setLoading(true);
     try {
-      const worklist = worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
+      const workOrderId = wo.ref.current?.id ?? null;
+      const worklist = workOrderId ? null : worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
       const r: any = worklist
         ? await legacyErpApi.worklistFields.resolve(cfg.key, worklist.fields.map((f) => ({ source: f.source, key: f.key })), term, { page: req.page, pageSize: req.pageSize })
         : receiptType === 2
-          ? await legacyErpApi.inventoryReceipts.list(term, req)
-          : await legacyErpApi.receipts(receiptType).list(term, undefined, req);
+          ? await legacyErpApi.inventoryReceipts.list(term, req, workOrderId)
+          : await legacyErpApi.receipts(receiptType).list(term, undefined, req, workOrderId);
       const list = paging.take(r);
       setRows(worklist ? wl.normalizeRows(list) : list);
     } catch (e: any) {
@@ -206,6 +210,7 @@ export default function InventoryReceiptListPage() {
           <Button variant="outline" size="sm" onClick={refresh} title="Refresh">
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
+          <WorkOrderFilterChip filter={wo.filter} onClear={wo.clear} />
         </div>
         <Button size="sm" onClick={createNew}>
           <Plus className="h-3.5 w-3.5 mr-2" />Create New

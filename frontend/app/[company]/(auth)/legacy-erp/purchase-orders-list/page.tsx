@@ -26,6 +26,7 @@ import { WorklistBar } from "@/components/legacy-erp/worklist-bar";
 import { useWorklist } from "@/hooks/legacy-erp/use-worklist";
 import { WorklistTable, type WorklistTableColumn } from "@/components/legacy-erp/worklist-table";
 import { useRowSelection } from "@/hooks/use-row-selection";
+import { WorkOrderFilterChip, useWorkOrderLinkFilter } from "@/components/legacy-erp/work-order-link-filter";
 
 type SortKey = "receiptNo" | "documentNo" | "receiptDate";
 type ApprovalFilter = "all" | "approved" | "unapproved" | "rejected";
@@ -49,6 +50,8 @@ export default function PurchaseOrderListPage() {
   // Server-side paging + sorting: the API searches/sorts the whole table, then returns one page.
   const paging = useServerPaging({ defaultSortBy: "receiptNo", defaultSortDir: "desc" });
   const wl = useWorklist({ storageKey: "purchaseOrdersListWorklists" });
+  // ?wo= (Task Center): only this Work Order's orders.
+  const wo = useWorkOrderLinkFilter(() => load(search.trim() || undefined, undefined, undefined, paging.firstPage()));
 
   // General Settings -> Approval Configuration — the status filter (and its column) only ever
   // appears when this screen is actually configured to require approval; hidden entirely
@@ -67,12 +70,13 @@ export default function PurchaseOrderListPage() {
   const load = async (term?: string, worklistOverride?: Worklist | null, statusOverride?: ApprovalFilter, req: PageRequest = paging.request) => {
     setLoading(true);
     try {
-      const worklist = worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
+      const workOrderId = wo.ref.current?.id ?? null;
+      const worklist = workOrderId ? null : worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
       const status = statusOverride ?? approvalFilter;
       // The approval filter is applied by the API before paging, so it covers every order.
       const r: any = worklist
         ? await legacyErpApi.worklistFields.resolve("purchase-order-list", worklist.fields.map((f) => ({ source: f.source, key: f.key })), term, { page: req.page, pageSize: req.pageSize })
-        : await legacyErpApi.purchaseOrders.list(term, status === "all" ? undefined : status, req);
+        : await legacyErpApi.purchaseOrders.list(term, status === "all" ? undefined : status, req, workOrderId);
       const list = paging.take(r);
       setRows(worklist ? wl.normalizeRows(list) : list);
     } catch (e: any) {
@@ -223,6 +227,7 @@ export default function PurchaseOrderListPage() {
           <Button variant="outline" size="sm" onClick={refresh} title="Refresh">
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
+          <WorkOrderFilterChip filter={wo.filter} onClear={wo.clear} />
           {approvalRequired && (
             <Select value={approvalFilter} onValueChange={(v) => onApprovalFilterChange(v as ApprovalFilter)}>
               <SelectTrigger size="sm" className="h-9 w-40">

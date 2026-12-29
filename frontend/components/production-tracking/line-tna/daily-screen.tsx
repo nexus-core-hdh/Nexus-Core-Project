@@ -12,6 +12,8 @@
 //     good output to a following process, receive, cancel).
 // Every rule is checked by the server (line-tna-daily.service.ts); posting needs line-tna:update AND
 // order-manufacturing:update.
+// Link (Task Center, 2026-12-29): ?date=YYYY-MM-DD&lineId=&line=<label>&wo=&woNo=&lp=<line process id> opens the board on
+// that day, filtered to that line + order, with the process row highlighted. Without a link: today, all lines (as before).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { CalendarCheck, ChevronLeft, ChevronRight, ClipboardPlus, Loader2, PackageCheck, Pencil, RefreshCw, Send, Trash2, Wand2 } from "lucide-react";
@@ -20,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useWorkspaceSearchParams } from "@/hooks/use-workspace-search-params";
 import { lineTnaApi } from "@/lib/nexuscore-api";
 import { cn } from "@/lib/utils";
 import { PageHeader } from "../shared";
@@ -83,11 +86,40 @@ function DayPlanCell({ row, date, canEdit, onSaved }: { row: BoardRow; date: str
   );
 }
 
+type DailyLink = { date: string | null; line: { id: number; label: string } | null; order: { id: number; label: string } | null; lp: number | null };
+export function readDailyLink(p: { get: (k: string) => string | null }): DailyLink {
+  const d = p.get("date");
+  const num = (k: string) => { const n = Number(p.get(k)); return Number.isInteger(n) && n > 0 ? n : null; };
+  const lineId = num("lineId"), wo = num("wo");
+  return {
+    date: d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null,
+    line: lineId ? { id: lineId, label: p.get("line") || `Line ${lineId}` } : null,
+    order: wo ? { id: wo, label: p.get("woNo") || String(wo) } : null,
+    lp: num("lp"),
+  };
+}
+
 export function LineDailyScreen() {
   const { access, error: accessError } = useLineTnaAccess();
-  const [date, setDate] = useState(localToday);
-  const [line, setLine] = useState<{ id: number | null; label: string }>({ id: null, label: "" });
-  const [order, setOrder] = useState<{ id: number | null; label: string }>({ id: null, label: "" });
+  const params = useWorkspaceSearchParams();
+  const linkKey = params.toString();
+  const [first] = useState(() => readDailyLink(params));
+  const [date, setDate] = useState(() => first.date ?? localToday());
+  const [line, setLine] = useState<{ id: number | null; label: string }>(() => first.line ?? { id: null, label: "" });
+  const [order, setOrder] = useState<{ id: number | null; label: string }>(() => first.order ?? { id: null, label: "" });
+  const [focusLp, setFocusLp] = useState<number | null>(first.lp);
+  // The tab re-pointed at another task's link (Task Center opened it again): apply that link.
+  const seenLink = useRef(linkKey);
+  useEffect(() => {
+    if (seenLink.current === linkKey) return;
+    seenLink.current = linkKey;
+    const l = readDailyLink(params);
+    if (!l.date && !l.line && !l.order && !l.lp) return;
+    setDate(l.date ?? localToday());
+    setLine(l.line ?? { id: null, label: "" });
+    setOrder(l.order ?? { id: null, label: "" });
+    setFocusLp(l.lp);
+  }, [linkKey, params]);
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -105,6 +137,12 @@ export function LineDailyScreen() {
       .finally(() => { if (my === seq.current) setLoading(false); });
   }, [date, line.id, order.id]);
   useEffect(() => { if (access?.read) load(); }, [access?.read, load]);
+
+  // Bring the linked process row into view once the board shows it.
+  useEffect(() => {
+    if (focusLp == null || !board?.rows.some((r) => r.id === focusLp)) return;
+    document.querySelector(`[data-board-lp="${focusLp}"]`)?.scrollIntoView({ block: "center" });
+  }, [board, focusLp]);
 
   const unplanned = useMemo(() => (board?.rows ?? []).filter((r) => !r.hasPlan && r.plannedQty), [board]);
   const generate = async () => {
@@ -180,7 +218,8 @@ export function LineDailyScreen() {
             {board?.rows.map((r) => {
               const behind = r.planToDate != null && r.goodToDate + 1e-9 < r.planToDate;
               return (
-                <tr key={r.id} className={cn("[&>td]:border-b [&>td]:px-2 [&>td]:py-1.5", !r.inWindow && "bg-red-50/40 dark:bg-red-950/10")} data-board-row={`${r.lineCode}/${r.workOrderNo}/${r.itemNo}`}>
+                <tr key={r.id} className={cn("[&>td]:border-b [&>td]:px-2 [&>td]:py-1.5", !r.inWindow && "bg-red-50/40 dark:bg-red-950/10")} data-board-row={`${r.lineCode}/${r.workOrderNo}/${r.itemNo}`}
+                  data-board-lp={r.id} data-row-highlight={focusLp === r.id ? "" : undefined}>
                   <td className="font-medium">{r.lineCode}</td>
                   <td>{r.workOrderNo}</td>
                   <td><span className="text-muted-foreground">{r.itemNo}.</span> {r.processName}{r.critical && <span className="ml-1 font-bold text-red-600" title="Critical path">●</span>}</td>

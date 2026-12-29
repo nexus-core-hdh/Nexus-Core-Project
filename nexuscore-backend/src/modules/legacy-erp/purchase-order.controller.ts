@@ -17,8 +17,9 @@ export class PurchaseOrderController {
     private readonly attachments: PurchaseOrderAttachmentsService,
   ) {}
 
-  @Get() list(@Query('search') search?: string, @Query('approvalStatus') approvalStatus?: 'all' | 'approved' | 'unapproved' | 'rejected', @Paging() paging?: ListPaging | null) {
-    return this.svc.list(search, approvalStatus, undefined, paging ?? null);
+  @Get() list(@Query('search') search?: string, @Query('approvalStatus') approvalStatus?: 'all' | 'approved' | 'unapproved' | 'rejected', @Paging() paging?: ListPaging | null,
+    @Query('workOrderId') workOrderId?: string) {
+    return this.svc.list(search, approvalStatus, undefined, paging ?? null, workOrderId && Number(workOrderId) > 0 ? Number(workOrderId) : undefined);
   }
 
   @Get('by-receipt-no/:receiptNo') getByReceiptNo(@Param('receiptNo') receiptNo: string) {

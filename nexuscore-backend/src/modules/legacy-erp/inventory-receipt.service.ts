@@ -299,7 +299,7 @@ export class InventoryReceiptService {
   // num(r.netItemTotal ?? 0), 0)`) — same NetItemTotal column, same "null treated as 0" rule,
   // just computed server-side as SUM() instead of client-side reduce() so it can be a sortable/
   // searchable list column without loading every receipt's full line grid.
-  async list(search?: string, receiptType: number | number[] = RECEIPT_TYPE, subcontractTypeId?: number, paging: ListPaging | null = null) {
+  async list(search?: string, receiptType: number | number[] = RECEIPT_TYPE, subcontractTypeId?: number, paging: ListPaging | null = null, workOrderId?: number) {
     const typeFilter = Array.isArray(receiptType)
       ? Prisma.sql`"IM_Receipt"."ReceiptType" IN (${Prisma.join(receiptType)})`
       : Prisma.sql`"IM_Receipt"."ReceiptType" = ${receiptType}`;
@@ -319,6 +319,16 @@ export class InventoryReceiptService {
       : Prisma.sql``;
     const subcontractTypeFilter = subcontractTypeId !== undefined
       ? Prisma.sql`AND "IM_Receipt"."SubcontractTypeId" = ${subcontractTypeId}`
+      : Prisma.sql``;
+    // Task Center link (2026-12-29): only receipts with a line for this Work Order — its Work Order item, or the
+    // order line it was imported from (that line's Manufacturing Order / Work Order item).
+    const workOrderFilter = workOrderId
+      ? Prisma.sql`AND EXISTS (SELECT 1 FROM "IM_ReceiptItem" wri
+          LEFT JOIN "MA_WorkOrderItem" wwi ON wwi."RecId" = wri."WorkOrderReceiptItemId"
+          LEFT JOIN "IM_OrderReceiptItem" woi ON woi."RecId" = wri."OrderReceiptItemId"
+          LEFT JOIN "MA_WorkOrderItem" owi ON owi."RecId" = woi."WorkOrderReceiptItemId"
+          WHERE wri."InventoryReceiptId" = "IM_Receipt"."RecId" AND COALESCE(wri."IsDeleted", 0) = 0
+            AND (wwi."WorkOrderId" = ${workOrderId} OR woi."ManufacturingOrderId" = ${workOrderId} OR owi."WorkOrderId" = ${workOrderId}))`
       : Prisma.sql``;
     // Company isolation: only the current company's receipts.
     const ctx = await currentLegacyCompany(this.prisma);
@@ -340,7 +350,7 @@ export class InventoryReceiptService {
         FROM "IM_ReceiptItem" ri
         WHERE ri."InventoryReceiptId" = "IM_Receipt"."RecId" AND ri."IsDeleted" = 0
       ) tot ON true
-      WHERE "IM_Receipt"."IsDeleted" = 0 AND ${companyIs('IM_Receipt', ctx)} AND ${typeFilter} ${searchFilter} ${subcontractTypeFilter}`,
+      WHERE "IM_Receipt"."IsDeleted" = 0 AND ${companyIs('IM_Receipt', ctx)} AND ${typeFilter} ${searchFilter} ${subcontractTypeFilter} ${workOrderFilter}`,
       sortable: {
         receiptNo: Prisma.sql`"IM_Receipt"."ReceiptNo"`, documentNo: Prisma.sql`"IM_Receipt"."DocumentNo"`,
         receiptType: Prisma.sql`"IM_Receipt"."ReceiptType"`,

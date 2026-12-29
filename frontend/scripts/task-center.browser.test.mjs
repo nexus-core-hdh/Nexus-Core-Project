@@ -203,14 +203,19 @@ describe("Task Center (browser, StrictMode)", { skip: !findBrowser() && "no Chro
     assert.equal(await page.evaluate(`!!document.querySelector('[data-task="order:13"] [data-mine]')`), false);
   });
 
-  it("4. row actions: Put on hold needs a reason and calls the Production TNA route; Release; links to the TNA screens", async () => {
+  it("4. row actions: grouped menu; Production Entry locked without its right; Put on hold needs a reason; Release; TNA links", async () => {
     await boot(fixture());
     await ready();
     await page.click(label("Actions for SO-10451 Cutting"));
     await page.waitFor(`[...document.querySelectorAll('[role="menuitem"]')].length > 0`, { label: "menu open" });
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role="menuitem"]')].map((m) => [m.textContent.trim(), m.getAttribute('href')])`), [
-      ["Open Production TNA", "/production-tracking/tna?id=7"], ["Open Line-wise TNA", "/production-tracking/line-tna?wo=101"], ["Record milestone", null], ["Put on hold", null],
+      ["Production EntryNo access", null], ["Requirements", null], ["Subcontract", null], ["Purchase", null], ["Record milestone", null], ["Put on hold", null],
+      ["Production TNA (this order)", "/production-tracking/tna?id=7"], ["Line-wise TNA (this order)", "/production-tracking/line-tna?wo=101"],
     ]);
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-task-menu] [role="group"] > :first-child')].map((g) => g.textContent.trim())`),
+      ["Enter production", "Materials & subcontract", "Update task", "Open"]);
+    assert.match(await text("[data-task-menu]"), /SO-10451 · Cutting In Progress Plan 100 · Actual 0 Pcs/);
+    assert.equal(await page.evaluate(`[...document.querySelectorAll('[role="menuitem"]')][0].getAttribute('aria-disabled')`), "true");
     await page.click(`[...document.querySelectorAll('[role="menuitem"]')].find((m) => m.textContent.trim() === 'Put on hold')`);
     await page.waitFor(`!!document.querySelector('[data-hold-dialog]')`, { label: "hold dialog" });
     assert.equal(await page.evaluate(`${btn("Put on hold")}.disabled`), true, "a reason is required");
@@ -230,7 +235,51 @@ describe("Task Center (browser, StrictMode)", { skip: !findBrowser() && "no Chro
     await page.click(label("Actions for SO-10452 Sewing"));
     await page.waitFor(`[...document.querySelectorAll('[role="menuitem"]')].length > 0`, { label: "line menu" });
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[role="menuitem"]')].map((m) => m.textContent.trim())`),
-      ["Open Production TNA", "Open Line-wise TNA", "Line Daily Production (enter actual)"]);
+      ["Production EntryNo access", "Line Daily Production", "Requirements", "Subcontract", "Purchase", "Production TNA (this order)", "Line-wise TNA (this order)"]);
+  });
+
+  it("7. Production Entry opens Order Manufacturing Entry on the order + process; Line Daily on the line, order and day; double-click opens the main entry", async () => {
+    await boot(fixture({ access: { ...ACCESS, productionEntry: true } }));
+    await ready();
+    await page.click(label("Actions for SO-10451 Cutting"));
+    await page.waitFor(`!!document.querySelector('[data-action="production-entry"]')`, { label: "menu open" });
+    assert.equal(await page.evaluate(`document.querySelector('[data-action="production-entry"]').getAttribute('href')`), "/legacy-erp/order-manufacturing-entry?id=101&processId=1");
+    await page.press("Escape");
+    await page.waitFor(`!document.querySelector('[role="menu"]') && document.body.style.pointerEvents !== 'none'`, { label: "menu closed" });
+    await page.click(label("Actions for SO-10452 Sewing"));
+    await page.waitFor(`!!document.querySelector('[data-action="line-daily"]')`, { label: "line menu" });
+    const daily = new URL(await page.evaluate(`document.querySelector('[data-action="line-daily"]').getAttribute('href')`), "http://x");
+    assert.equal(daily.pathname, "/production-tracking/line-daily");
+    assert.deepEqual(Object.fromEntries(daily.searchParams), { date: "2026-12-24", wo: "102", lp: "2", woNo: "SO-10452", lineId: "3", line: "L03 — Line 03" });
+    assert.equal(await page.evaluate(`document.querySelector('[data-action="production-entry"]').getAttribute('href')`), "/legacy-erp/order-manufacturing-entry?id=102&processId=2");
+    await page.press("Escape");
+    await page.waitFor(`!document.querySelector('[role="menu"]') && document.body.style.pointerEvents !== 'none'`, { label: "menu closed 2" });
+    // Materials & Subcontract: requirements of the order, and the order / receipt lists filtered to it.
+    await page.click(label("Actions for SO-10451 Cutting"));
+    await page.waitFor(`!!document.querySelector('[data-sub="Requirements"]')`, { label: "menu again" });
+    // Hovering / clicking a submenu trigger opens its submenu (and closes the one open before).
+    const sub = async (name, first) => {
+      await page.click(`document.querySelector('[data-sub="${name}"]')`);
+      const open = `[...document.querySelectorAll('[data-slot="dropdown-menu-sub-content"][data-state="open"] a')]`;
+      await page.waitFor(`${open}.length > 0 && ${open}[0].dataset.action === ${JSON.stringify(first)}`, { label: name + " submenu" });
+      return page.evaluate(`${open}.map((a) => [a.dataset.action, a.getAttribute('href')])`);
+    };
+    assert.deepEqual(await sub("Requirements", "fabric"), [
+      ["fabric", "/legacy-erp/fabric-yarn-requirements?id=101&type=fabric"], ["yarn", "/legacy-erp/fabric-yarn-requirements?id=101&type=yarn"], ["trim", "/legacy-erp/fabric-yarn-requirements?id=101&type=trim"]]);
+    assert.deepEqual(await sub("Subcontract", "subcontract-orders"), [
+      ["subcontract-orders", "/legacy-erp/subcontract-orders-list?wo=101&woNo=SO-10451"], ["subcontract-receipts", "/legacy-erp/subcontract-receipts-list?wo=101&woNo=SO-10451"]]);
+    assert.deepEqual(await sub("Purchase", "purchase-orders"), [
+      ["purchase-orders", "/legacy-erp/purchase-orders-list?wo=101&woNo=SO-10451"], ["purchase-receipts", "/legacy-erp/inventory-receipts-list?receiptType=2&wo=101&woNo=SO-10451"]]);
+    await page.press("Escape");
+    await page.waitFor(`!document.querySelector('[role="menu"]') && document.body.style.pointerEvents !== 'none'`, { label: "menu closed 3" });
+    // Double-click: an order task opens Production Entry, a line task Line Daily Production (the day it is due).
+    await page.dblclick(`document.querySelector('[data-task="order:1"] td:nth-child(3)')`);
+    await page.waitFor(`(window.__pushed || []).includes('/legacy-erp/order-manufacturing-entry?id=101&processId=1')`, { label: "opened entry" });
+    assert.equal(await page.evaluate(`document.querySelector('[data-task="order:1"]').dataset.selected`), "true");
+    await page.dblclick(`document.querySelector('[data-task="order:5"] td:nth-child(3)')`);
+    await page.waitFor(`(window.__pushed || []).includes('/legacy-erp/order-manufacturing-entry?id=101&processId=5')`, { label: "second entry" });
+    await page.dblclick(`document.querySelector('[data-task="line:2"] td:nth-child(3)')`);
+    await page.waitFor(`(window.__pushed || []).some((h) => h.startsWith('/production-tracking/line-daily?date=2026-12-24&wo=102&lp=2'))`, { label: "opened line daily" });
   });
 
   it("5. views: Kanban columns by status, Timeline bars, Calendar on the planned finish date", async () => {

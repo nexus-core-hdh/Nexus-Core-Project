@@ -36,10 +36,12 @@ export class OrderTypeController {
     @Param('receiptType') receiptType: string,
     @Query('search') search?: string,
     @Query('approvalStatus') approvalStatus?: 'all' | 'approved' | 'unapproved' | 'rejected',
+    // Task Center link: only rows with a line for this Work Order (MA_WorkOrder.RecId).
+    @Query('workOrderId') workOrderId?: string,
     @Paging() paging?: ListPaging | null,
   ) {
     const cfg = this.resolve(receiptType);
-    return this.svc.list(search, approvalStatus, cfg.receiptType, paging ?? null);
+    return this.svc.list(search, approvalStatus, cfg.receiptType, paging ?? null, workOrderId && Number(workOrderId) > 0 ? Number(workOrderId) : undefined);
   }
 
   @Get('by-receipt-no/:receiptNo') getByReceiptNo(@Param('receiptType') receiptType: string, @Param('receiptNo') receiptNo: string) {

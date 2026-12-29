@@ -8,12 +8,22 @@
 //     Department / Company Tasks each need their own right (Users & Access Control → Task Center).
 //   • Row actions reuse the existing screens and routes: open the TNA / Line-wise TNA / Line Daily Production, put a
 //     process On Hold or release it, record a milestone (production-tna: update).
+//   • "Production Entry" (user decision 2026-12-29) opens Order Manufacturing Entry on the task's order + process (the
+//     colour is picked there); a line task's "Line Daily Production" opens on its line + order and the right day.
+//     Double-clicking a task opens its main entry screen (order task → Production Entry, line task → Line Daily).
+//   • "Materials & Subcontract" (2026-12-29, phase 1): Fabric / Yarn / Trim Requirements on the task's order, and the
+//     Subcontract / Purchase Order and Receipt lists filtered to it (?wo=). Phase 2 shows only the section that fits the
+//     process (in-house / subcontract / purchase, set on the Process master) and takes subcontract / purchase progress
+//     from those receipts.
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "@/lib/app-navigation";
+import { navigateOrOpenTab } from "@/lib/workspace/navigate";
 import { toast } from "sonner";
 import {
-  AlertTriangle, Building2, CalendarDays, CheckCircle2, ChevronLeft, ChevronRight, ClipboardCheck, Clock3, Columns3, GanttChartSquare, List,
-  Loader2, Lock, MoreHorizontal, PauseCircle, PlayCircle, RefreshCw, Search, User, UserX, Users,
+  AlertTriangle, Building2, CalendarCheck, CalendarDays, CheckCircle2, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardList, Clock3, Columns3,
+  Boxes, Factory, Flag, GanttChartSquare, List, Loader2, Lock, MoreHorizontal, PackageCheck, PauseCircle, PlayCircle, PlusCircle, RefreshCw, Search,
+  ShoppingCart, User, UserX, Users, Waypoints,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,7 +31,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub,
+  DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { productionTnaApi, taskCenterApi, type TaskCenterAccess, type TaskItem, type TaskList, type TaskScope, type TaskStatus } from "@/lib/nexuscore-api";
 import { fmtDate } from "@/lib/production-tracking/types";
@@ -85,6 +96,50 @@ export const assigneeLabel = (t: TaskItem) => {
 };
 const orderStyle = (t: TaskItem) => [t.style.code, t.style.name].filter(Boolean).join(" | ") || t.customer || "";
 
+// ── where a task's entry happens ──
+/** Order Manufacturing Entry on the task's order + process (that screen reads ?id= & ?processId=; MA_Process ids). */
+export const productionEntryHref = (t: TaskItem) => `/legacy-erp/order-manufacturing-entry?id=${t.workOrderId}&processId=${t.processId}`;
+/** The day Line Daily Production opens on: today while the task is in its window or overdue (an unfinished overdue
+ *  process is listed on today's board); a task that has not reached its window yet opens on its planned start. */
+export function lineDailyDate(t: TaskItem, today: string) {
+  if (t.plannedStart && today < t.plannedStart) return t.plannedStart;
+  return today;
+}
+export function lineDailyHref(t: TaskItem, today: string) {
+  const q = new URLSearchParams({ date: lineDailyDate(t, today), wo: String(t.workOrderId), lp: String(t.id) });
+  if (t.workOrderNo) q.set("woNo", t.workOrderNo);
+  if (t.line) { q.set("lineId", String(t.line.id)); q.set("line", [t.line.code, t.line.name].filter(Boolean).join(" — ")); }
+  return `/production-tracking/line-daily?${q.toString()}`;
+}
+/** Materials & Subcontract screens of the task's Work Order: requirements (?id=&type=) and the order / receipt lists
+ *  filtered to it (?wo=&woNo=, components/legacy-erp/work-order-link-filter.tsx). */
+export function materialLinks(t: TaskItem) {
+  const wo = new URLSearchParams({ wo: String(t.workOrderId) });
+  if (t.workOrderNo) wo.set("woNo", t.workOrderNo);
+  const req = (type: "fabric" | "yarn" | "trim") => `/legacy-erp/fabric-yarn-requirements?id=${t.workOrderId}&type=${type}`;
+  return {
+    requirements: [
+      { key: "fabric", label: "Fabric Requirements", href: req("fabric") },
+      { key: "yarn", label: "Yarn Requirements", href: req("yarn") },
+      { key: "trim", label: "Trim Requirements", href: req("trim") },
+    ],
+    subcontract: [
+      { key: "subcontract-orders", label: "Subcontract Orders", href: `/legacy-erp/subcontract-orders-list?${wo}` },
+      { key: "subcontract-receipts", label: "Subcontract Receipts", href: `/legacy-erp/subcontract-receipts-list?${wo}` },
+    ],
+    purchase: [
+      { key: "purchase-orders", label: "Purchase Orders", href: `/legacy-erp/purchase-orders-list?${wo}` },
+      { key: "purchase-receipts", label: "Purchase Receipts", href: `/legacy-erp/inventory-receipts-list?receiptType=2&${wo}` },
+    ],
+  };
+}
+
+/** The main entry screen of a task (double-click): order task → Production Entry, line task → Line Daily Production. */
+export function mainEntryHref(t: TaskItem, access: TaskCenterAccess, today: string): string | null {
+  if (t.kind === "line") return access.openLineDaily ? lineDailyHref(t, today) : access.productionEntry ? productionEntryHref(t) : null;
+  return access.productionEntry ? productionEntryHref(t) : null;
+}
+
 /** The TNA Sheet milestone dialog takes TNA vs Actual's line shape — built from the task (order tasks only). */
 function asTrackingLine(t: TaskItem): TnaTrackingLine {
   return {
@@ -140,6 +195,13 @@ export function TaskCenterScreen() {
   useEffect(() => { setPage(1); }, [scope, statuses, dept, proc, search, period]);
 
   const today = data?.today ?? iso(new Date());
+  const router = useRouter();
+  const openEntry = (t: TaskItem) => {
+    setSelected(t.key);
+    const href = access ? mainEntryHref(t, access, today) : null;
+    if (href) navigateOrOpenTab(router, href);
+    else toast.info("You don't have the right to enter production for this task");
+  };
   // The list of another scope (still loading the new one) is never shown under this scope's title.
   const fresh = data?.scope === scope;
   const tasks = fresh ? data!.tasks : [];
@@ -301,9 +363,9 @@ export function TaskCenterScreen() {
               {tasks.length ? "No task matches the filters." : scope === "my" && !access.employee ? "Link your login to an Employee Card to see your tasks." : `No tasks in ${scopeLabel}.`}
             </div>
           ) : view === "list" ? (
-            <ListView rows={pageRows} offset={(Math.min(page, pages) - 1) * pageSize} selected={selected} onSelect={setSelected} access={access} onHold={setHold} onMilestone={setMilestone} onRelease={(t) => void release(t, reload)} />
+            <ListView rows={pageRows} offset={(Math.min(page, pages) - 1) * pageSize} selected={selected} onSelect={setSelected} onOpen={openEntry} today={today} access={access} onHold={setHold} onMilestone={setMilestone} onRelease={(t) => void release(t, reload)} />
           ) : view === "kanban" ? (
-            <KanbanView rows={shown} selected={selected} onSelect={setSelected} />
+            <KanbanView rows={shown} selected={selected} onSelect={setSelected} onOpen={openEntry} />
           ) : view === "timeline" ? (
             <TimelineView rows={pageRows} today={today} />
           ) : (
@@ -386,26 +448,99 @@ function Progress({ t }: { t: TaskItem }) {
   );
 }
 
-function TaskActions({ t, access, onHold, onMilestone, onRelease }: { t: TaskItem; access: TaskCenterAccess; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void }) {
+const sectionLabel = "px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground";
+function LockedItem({ icon: Icon, label }: { icon: typeof Lock; label: string }) {
+  return (
+    <DropdownMenuItem disabled className="justify-between" title="You don't have the right to use this screen">
+      <span className="flex items-center gap-2"><Icon className="h-4 w-4" />{label}</span>
+      <span className="flex items-center gap-1 text-[10px]"><Lock className="h-3 w-3" />No access</span>
+    </DropdownMenuItem>
+  );
+}
+
+function LinkSub({ icon: Icon, label, items, hint }: { icon: typeof Lock; label: string; items: { key: string; label: string; href: string }[]; hint?: string }) {
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger data-sub={label}><Icon className="mr-2 h-4 w-4" />{label}</DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="w-56">
+        {items.map((i) => (
+          <DropdownMenuItem key={i.key} asChild>
+            <Link href={i.href} data-action={i.key}><PackageCheck className="mr-2 h-4 w-4 opacity-60" />{i.label}{hint && <span className="ml-auto text-[10px] text-muted-foreground">{hint}</span>}</Link>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  );
+}
+
+function TaskActions({ t, access, today, onHold, onMilestone, onRelease }: {
+  t: TaskItem; access: TaskCenterAccess; today: string; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void;
+}) {
   const isOrder = t.kind === "order";
+  const canUpdateTask = isOrder; // milestone / hold belong to the Order TNA process (Production TNA routes)
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="icon" className="h-8 w-8" aria-label={`Actions for ${t.workOrderNo ?? ""} ${t.processName}`}><MoreHorizontal className="h-4 w-4" /></Button>
+        <Button variant="outline" size="icon" className="h-8 w-8" aria-label={`Actions for ${t.workOrderNo ?? ""} ${t.processName}`} onDoubleClick={(e) => e.stopPropagation()}><MoreHorizontal className="h-4 w-4" /></Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56">
-        <DropdownMenuLabel className="truncate text-xs">{t.workOrderNo} · {t.processName}</DropdownMenuLabel>
+      <DropdownMenuContent align="end" className="w-64" data-task-menu>
+        <div className="px-2 py-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-xs font-semibold">{t.workOrderNo} · {t.processName}</span>
+            <StatusBadge s={t.status} />
+          </div>
+          <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+            Plan {fmtQty(t.plannedQty)} · Actual {fmtQty(t.completedQty ?? (t.plannedQty != null ? 0 : null))}{t.unit ? ` ${t.unit}` : ""}
+            {t.line ? ` · ${t.line.code ?? t.line.name ?? "Line"}` : ""}
+          </p>
+        </div>
         <DropdownMenuSeparator />
-        {access.openTna && t.tnaId != null && <DropdownMenuItem asChild><Link href={`/production-tracking/tna?id=${t.tnaId}`}>Open Production TNA</Link></DropdownMenuItem>}
-        {access.openLineDaily && <DropdownMenuItem asChild><Link href={`/production-tracking/line-tna?wo=${t.workOrderId}`}>Open Line-wise TNA</Link></DropdownMenuItem>}
-        {!isOrder && access.openLineDaily && <DropdownMenuItem asChild><Link href="/production-tracking/line-daily">Line Daily Production (enter actual)</Link></DropdownMenuItem>}
-        {isOrder && (
+
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className={sectionLabel}>Enter production</DropdownMenuLabel>
+          {access.productionEntry
+            ? <DropdownMenuItem asChild className={cn(isOrder && "bg-blue-50 font-medium text-blue-700 focus:bg-blue-100 dark:bg-blue-950/50 dark:text-blue-300")}>
+                <Link href={productionEntryHref(t)} data-action="production-entry"><PlusCircle className="mr-2 h-4 w-4" />Production Entry</Link>
+              </DropdownMenuItem>
+            : <LockedItem icon={PlusCircle} label="Production Entry" />}
+          {!isOrder && (access.openLineDaily
+            ? <DropdownMenuItem asChild className="bg-blue-50 font-medium text-blue-700 focus:bg-blue-100 dark:bg-blue-950/50 dark:text-blue-300">
+                <Link href={lineDailyHref(t, today)} data-action="line-daily"><CalendarCheck className="mr-2 h-4 w-4" />Line Daily Production</Link>
+              </DropdownMenuItem>
+            : <LockedItem icon={CalendarCheck} label="Line Daily Production" />)}
+        </DropdownMenuGroup>
+
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className={sectionLabel}>Materials &amp; subcontract</DropdownMenuLabel>
+          <LinkSub icon={Boxes} label="Requirements" items={materialLinks(t).requirements} />
+          <LinkSub icon={Factory} label="Subcontract" items={materialLinks(t).subcontract} hint="this order" />
+          <LinkSub icon={ShoppingCart} label="Purchase" items={materialLinks(t).purchase} hint="this order" />
+        </DropdownMenuGroup>
+
+        {canUpdateTask && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => onMilestone(t)}>{t.hasProduction ? "View production figures" : access.holdAndMilestone ? "Record milestone" : "View milestone"}</DropdownMenuItem>
-            {access.holdAndMilestone && t.status !== "completed" && (t.onHold
-              ? <DropdownMenuItem onSelect={() => onRelease(t)}><PlayCircle className="mr-2 h-4 w-4" />Release</DropdownMenuItem>
-              : <DropdownMenuItem onSelect={() => onHold(t)}><PauseCircle className="mr-2 h-4 w-4" />Put on hold</DropdownMenuItem>)}
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className={sectionLabel}>Update task</DropdownMenuLabel>
+              <DropdownMenuItem onSelect={() => onMilestone(t)} data-action="milestone">
+                <Flag className="mr-2 h-4 w-4" />{t.hasProduction ? "View production figures" : access.holdAndMilestone ? "Record milestone" : "View milestone"}
+              </DropdownMenuItem>
+              {access.holdAndMilestone && t.status !== "completed" && (t.onHold
+                ? <DropdownMenuItem onSelect={() => onRelease(t)} data-action="release"><PlayCircle className="mr-2 h-4 w-4" />Release</DropdownMenuItem>
+                : <DropdownMenuItem onSelect={() => onHold(t)} data-action="hold"><PauseCircle className="mr-2 h-4 w-4" />Put on hold</DropdownMenuItem>)}
+            </DropdownMenuGroup>
+          </>
+        )}
+
+        {((access.openTna && t.tnaId != null) || access.openLineDaily) && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className={sectionLabel}>Open</DropdownMenuLabel>
+              {access.openTna && t.tnaId != null && <DropdownMenuItem asChild><Link href={`/production-tracking/tna?id=${t.tnaId}`} data-action="open-tna"><ClipboardList className="mr-2 h-4 w-4" />Production TNA (this order)</Link></DropdownMenuItem>}
+              {access.openLineDaily && <DropdownMenuItem asChild><Link href={`/production-tracking/line-tna?wo=${t.workOrderId}`} data-action="open-line-tna"><Waypoints className="mr-2 h-4 w-4" />Line-wise TNA (this order)</Link></DropdownMenuItem>}
+            </DropdownMenuGroup>
           </>
         )}
       </DropdownMenuContent>
@@ -413,8 +548,8 @@ function TaskActions({ t, access, onHold, onMilestone, onRelease }: { t: TaskIte
   );
 }
 
-function ListView({ rows, offset, selected, onSelect, access, onHold, onMilestone, onRelease }: {
-  rows: TaskItem[]; offset: number; selected: string | null; onSelect: (key: string) => void; access: TaskCenterAccess; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void;
+function ListView({ rows, offset, selected, onSelect, onOpen, today, access, onHold, onMilestone, onRelease }: {
+  rows: TaskItem[]; offset: number; selected: string | null; onSelect: (key: string) => void; onOpen: (t: TaskItem) => void; today: string; access: TaskCenterAccess; onHold: (t: TaskItem) => void; onMilestone: (t: TaskItem) => void; onRelease: (t: TaskItem) => void;
 }) {
   const th = "whitespace-nowrap px-3 py-2.5 text-left text-xs font-semibold";
   return (
@@ -428,7 +563,8 @@ function ListView({ rows, offset, selected, onSelect, access, onHold, onMileston
         </thead>
         <tbody>
           {rows.map((t, i) => (
-            <tr key={t.key} onClick={() => onSelect(t.key)} aria-selected={selected === t.key}
+            <tr key={t.key} onClick={() => onSelect(t.key)} onDoubleClick={() => onOpen(t)} aria-selected={selected === t.key}
+              title="Double-click to open its entry screen"
               className={cn("cursor-pointer border-b transition-colors last:border-0",
                 selected === t.key ? "bg-blue-50 hover:bg-blue-100/70 dark:bg-blue-950/50 dark:hover:bg-blue-950/70" : "hover:bg-muted/60")}
               data-task={t.key} data-selected={selected === t.key || undefined}>
@@ -467,7 +603,7 @@ function ListView({ rows, offset, selected, onSelect, access, onHold, onMileston
               <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums" data-actual-qty>{fmtQty(t.completedQty ?? (t.plannedQty != null ? 0 : null))}{t.plannedQty != null && t.unit ? <span className="text-xs text-muted-foreground"> {t.unit}</span> : null}</td>
               <td className="px-3 py-2.5"><Progress t={t} /></td>
               <td className="px-3 py-2.5"><StatusBadge s={t.status} /></td>
-              <td className="px-3 py-2.5 text-center"><TaskActions t={t} access={access} onHold={onHold} onMilestone={onMilestone} onRelease={onRelease} /></td>
+              <td className="px-3 py-2.5 text-center"><TaskActions t={t} access={access} today={today} onHold={onHold} onMilestone={onMilestone} onRelease={onRelease} /></td>
             </tr>
           ))}
         </tbody>
@@ -476,7 +612,7 @@ function ListView({ rows, offset, selected, onSelect, access, onHold, onMileston
   );
 }
 
-function KanbanView({ rows, selected, onSelect }: { rows: TaskItem[]; selected: string | null; onSelect: (key: string) => void }) {
+function KanbanView({ rows, selected, onSelect, onOpen }: { rows: TaskItem[]; selected: string | null; onSelect: (key: string) => void; onOpen: (t: TaskItem) => void }) {
   return (
     <div className="grid gap-3 overflow-x-auto p-3 md:grid-cols-5" data-kanban>
       {STATUS_ORDER.map((s) => {
@@ -489,7 +625,7 @@ function KanbanView({ rows, selected, onSelect }: { rows: TaskItem[]; selected: 
             </div>
             <div className="space-y-2">
               {col.slice(0, 50).map((t) => (
-                <div key={t.key} onClick={() => onSelect(t.key)} aria-selected={selected === t.key}
+                <div key={t.key} onClick={() => onSelect(t.key)} onDoubleClick={() => onOpen(t)} aria-selected={selected === t.key} title="Double-click to open its entry screen"
                   className={cn("cursor-pointer rounded-md border bg-card p-2.5 text-xs shadow-sm transition-colors hover:border-blue-300",
                     selected === t.key && "border-blue-600 bg-blue-50 ring-2 ring-blue-600/30 dark:bg-blue-950/50")}
                   data-kanban-card={t.key} data-selected={selected === t.key || undefined}>

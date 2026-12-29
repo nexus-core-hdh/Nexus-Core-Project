@@ -101,7 +101,8 @@ before(async () => {
   const reader = await role('Task reader', [['task-center', 'read']]);
   const deptLead = await role('Task dept', [['task-center', 'read'], ['task-center', 'department']]);
   const manager = await role('Task manager', [['task-center', 'read'], ['task-center', 'department'], ['task-center', 'company']]);
-  for (const [k, r] of [['cutter', reader], ['sewer', deptLead], ['member', reader], ['operator', reader], ['manager', manager], ['nobody', null], ['unlinked', reader]] as const) {
+  const enterer = await role('Task enterer', [['task-center', 'read'], ['order-manufacturing', 'create']]);
+  for (const [k, r] of [['cutter', reader], ['sewer', deptLead], ['member', reader], ['operator', enterer], ['manager', manager], ['nobody', null], ['unlinked', reader]] as const) {
     U[k] = (await prisma.user.create({ data: { companyId, name: `${k} ${RUN}`, email: `tc-${k}-${RUN}@test.invalid`, password: 'x' } })).id;
     if (r) await prisma.userRole.create({ data: { userId: U[k], roleId: r } });
   }
@@ -229,6 +230,9 @@ describe('Task Center (test database)', () => {
     assert.deepEqual([acc.read, acc.department, acc.company, acc.employee], [false, false, false, null]);
     const m = await asA(() => tc.access(U.manager));
     assert.deepEqual([m.read, m.department, m.company], [true, true, true]);
+    // "Production Entry" (Order Manufacturing Entry) needs an order-manufacturing write right.
+    assert.equal(m.productionEntry, false);
+    assert.equal((await asA(() => tc.access(U.operator))).productionEntry, true);
     // The guard metadata: each scope route needs its own right.
     const meta = (h: string) => Reflect.getMetadata(PERMISSIONS_KEY, (TaskCenterController.prototype as any)[h]).map((p: any) => `${p.module}:${p.action}`);
     assert.deepEqual(meta('my'), ['task-center:read']);

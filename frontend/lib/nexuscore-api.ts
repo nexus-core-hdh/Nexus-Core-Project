@@ -873,10 +873,12 @@ export const legacyErpApi = {
     getYarnRecipeSummary: (id: number) => api.get(`/legacy-erp/fabric-cards/${id}/yarn-recipe/summary`),
   },
   purchaseOrders: {
-    list: (search?: string, approvalStatus?: "all" | "approved" | "unapproved" | "rejected", paging?: PageRequest) => {
+    // `workOrderId`: only orders with a line for that Work Order (Task Center link).
+    list: (search?: string, approvalStatus?: "all" | "approved" | "unapproved" | "rejected", paging?: PageRequest, workOrderId?: number | null) => {
       const qs = new URLSearchParams();
       if (search) qs.set("search", search);
       if (approvalStatus) qs.set("approvalStatus", approvalStatus);
+      if (workOrderId) qs.set("workOrderId", String(workOrderId));
       const query = qs.toString();
       return api.get(withPaging(`/legacy-erp/purchase-orders${query ? `?${query}` : ''}`, paging));
     },
@@ -929,10 +931,11 @@ export const legacyErpApi = {
   orders: (receiptType: number) => {
     const base = `/legacy-erp/orders/${receiptType}`;
     return {
-      list: (search?: string, approvalStatus?: "all" | "approved" | "unapproved" | "rejected", paging?: PageRequest) => {
+      list: (search?: string, approvalStatus?: "all" | "approved" | "unapproved" | "rejected", paging?: PageRequest, workOrderId?: number | null) => {
         const qs = new URLSearchParams();
         if (search) qs.set("search", search);
         if (approvalStatus) qs.set("approvalStatus", approvalStatus);
+        if (workOrderId) qs.set("workOrderId", String(workOrderId));
         const query = qs.toString();
         return api.get(withPaging(`${base}${query ? `?${query}` : ''}`, paging));
       },
@@ -976,7 +979,13 @@ export const legacyErpApi = {
   // IM_OrderReceipt (see inventory-receipt.service.ts's own comment). Same shape as
   // purchaseOrders above minus the variant/explanation endpoints (not part of this screen).
   inventoryReceipts: {
-    list: (search?: string, paging?: PageRequest) => api.get(withPaging(`/legacy-erp/inventory-receipts${search ? `?search=${encodeURIComponent(search)}` : ''}`, paging)),
+    list: (search?: string, paging?: PageRequest, workOrderId?: number | null) => {
+      const qs = new URLSearchParams();
+      if (search) qs.set("search", search);
+      if (workOrderId) qs.set("workOrderId", String(workOrderId));
+      const query = qs.toString();
+      return api.get(withPaging(`/legacy-erp/inventory-receipts${query ? `?${query}` : ''}`, paging));
+    },
     get: (id: number) => api.get(`/legacy-erp/inventory-receipts/${id}`),
     getByReceiptNo: (receiptNo: string) => api.get(`/legacy-erp/inventory-receipts/by-receipt-no/${encodeURIComponent(receiptNo)}`),
     previewNextReceiptNo: () => api.get(`/legacy-erp/inventory-receipts/next-receipt-no`),
@@ -1094,10 +1103,11 @@ export const legacyErpApi = {
     return {
       // `subcontractTypeId` — Subcontract Receipts List's own "Subcontractation" filter
       // dropdown; every other caller omits it and gets the exact same rows as before.
-      list: (search?: string, subcontractTypeId?: number, paging?: PageRequest) => {
+      list: (search?: string, subcontractTypeId?: number, paging?: PageRequest, workOrderId?: number | null) => {
         const params = new URLSearchParams();
         if (search) params.set('search', search);
         if (subcontractTypeId !== undefined) params.set('subcontractTypeId', String(subcontractTypeId));
+        if (workOrderId) params.set('workOrderId', String(workOrderId));
         const qs = params.toString();
         return api.get(withPaging(`${base}${qs ? `?${qs}` : ''}`, paging));
       },
@@ -2107,7 +2117,7 @@ export interface TaskItem {
   hasProduction: boolean; mine: boolean;
 }
 export interface TaskList { scope: TaskScope; today: string; truncated: boolean; employee: TaskEmployee | null; counts: Partial<Record<TaskScope, TaskCounts>>; tasks: TaskItem[] }
-export interface TaskCenterAccess { read: boolean; department: boolean; company: boolean; holdAndMilestone: boolean; openTna: boolean; openLineDaily: boolean; employee: TaskEmployee | null }
+export interface TaskCenterAccess { read: boolean; department: boolean; company: boolean; holdAndMilestone: boolean; openTna: boolean; openLineDaily: boolean; productionEntry?: boolean; employee: TaskEmployee | null }
 const TASK_CENTER = '/legacy-erp/task-center';
 export const taskCenterApi = {
   access: () => api.get<TaskCenterAccess>(`${TASK_CENTER}/access`),

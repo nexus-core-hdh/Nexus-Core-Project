@@ -17,8 +17,8 @@ export class InventoryReceiptController {
     private readonly attachments: InventoryReceiptAttachmentsService,
   ) {}
 
-  @Get() list(@Query('search') search?: string, @Paging() paging?: ListPaging | null) {
-    return this.svc.list(search, undefined, undefined, paging ?? null);
+  @Get() list(@Query('search') search?: string, @Paging() paging?: ListPaging | null, @Query('workOrderId') workOrderId?: string) {
+    return this.svc.list(search, undefined, undefined, paging ?? null, workOrderId && Number(workOrderId) > 0 ? Number(workOrderId) : undefined);
   }
 
   @Get('by-receipt-no/:receiptNo') getByReceiptNo(@Param('receiptNo') receiptNo: string) {

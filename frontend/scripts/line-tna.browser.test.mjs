@@ -598,4 +598,18 @@ describe("Line-wise Production TNA screens (browser, StrictMode)", { skip: !find
     assert.equal(await page.evaluate(`[...document.querySelectorAll('[data-report-table="expense-entries"] [data-report-row]')].pop().getAttribute('data-report-row')`), "503");
     await shot("line-reports-expense.png");
   });
+
+  it("14. Line Daily Production from a Task Center link: that day, line and order; the process row highlighted", async () => {
+    const q = new URLSearchParams({ date: "2026-12-20", wo: "55", lp: "2", woNo: "WO-55", lineId: "1", line: "L1 — Line 1" });
+    await boot(`${B}/line-daily?${q}`, fixture());
+    await page.waitFor(`document.querySelectorAll('[data-board-row]').length === 2`, { timeout: 20000, label: "board" });
+    const boards = await reqs("GET", "daily/board");
+    assert.equal(boards.length, 1, "one board read, straight on the linked day");
+    const qs = new URLSearchParams(boards[0].path.split("?")[1]);
+    assert.deepEqual([qs.get("date"), qs.get("lineId"), qs.get("workOrderId")], ["2026-12-20", "1", "55"]);
+    assert.equal(await page.evaluate(`document.querySelector('[aria-label="Date"]').value`), "2026-12-20");
+    assert.equal(await page.evaluate(`document.querySelector('[aria-label="Order filter"]').textContent.trim()`), "WO-55");
+    assert.equal(await page.evaluate(`document.querySelector('[aria-label="Line filter"]').textContent.trim()`), "L1 — Line 1");
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[data-board-lp][data-row-highlight]')].map((r) => r.dataset.boardLp)`), ["2"]);
+  });
 });

@@ -40,10 +40,12 @@ export class ReceiptTypeController {
     // Subcontract Receipts List's own "Subcontractation" filter dropdown — every other caller
     // omits this.
     @Query('subcontractTypeId') subcontractTypeId?: string,
+    // Task Center link: only rows with a line for this Work Order (MA_WorkOrder.RecId).
+    @Query('workOrderId') workOrderId?: string,
     @Paging() paging?: ListPaging | null,
   ) {
     const types = receiptType.split(',').map((t) => this.resolve(t.trim()).receiptType);
-    return this.svc.list(search, types.length === 1 ? types[0] : types, subcontractTypeId ? Number(subcontractTypeId) : undefined, paging ?? null);
+    return this.svc.list(search, types.length === 1 ? types[0] : types, subcontractTypeId ? Number(subcontractTypeId) : undefined, paging ?? null, workOrderId && Number(workOrderId) > 0 ? Number(workOrderId) : undefined);
   }
 
   @Get('by-receipt-no/:receiptNo') getByReceiptNo(@Param('receiptType') receiptType: string, @Param('receiptNo') receiptNo: string) {

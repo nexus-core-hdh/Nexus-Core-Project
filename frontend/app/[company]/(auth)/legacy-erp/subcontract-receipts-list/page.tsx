@@ -29,6 +29,7 @@ import { WorklistBar } from "@/components/legacy-erp/worklist-bar";
 import { useWorklist } from "@/hooks/legacy-erp/use-worklist";
 import { WorklistTable, type WorklistTableColumn } from "@/components/legacy-erp/worklist-table";
 import { useRowSelection } from "@/hooks/use-row-selection";
+import { WorkOrderFilterChip, useWorkOrderLinkFilter } from "@/components/legacy-erp/work-order-link-filter";
 
 // "Subcontract Receipts" — a dedicated nav entry over a curated subset of the existing generic
 // Inventory Receipt types (SUBCONTRACT_RECEIPT_TYPES: the four "Outside Process" types — see
@@ -69,6 +70,8 @@ export default function SubcontractReceiptsListPage() {
   // tag, so switching receiptType just re-resolves the same active worklist against the newly
   // selected type's rows.
   const wl = useWorklist({ storageKey: "subcontractReceiptsListWorklists" });
+  // ?wo= (Task Center): only this Work Order's subcontract receipts.
+  const wo = useWorkOrderLinkFilter(() => load(receiptType, search.trim() || undefined, undefined, undefined, paging.firstPage()));
   // "Subcontractation" filter — the reference screen's own second selector, reusing the existing
   // Subcontract Type master/MasterAutocompleteField wholesale (see legacy-master-lookup.service.ts's
   // TABLES config). "" = no filter (every existing behavior before this filter existed).
@@ -84,7 +87,8 @@ export default function SubcontractReceiptsListPage() {
     setLoading(true);
     try {
       const types = type === "all" ? [...SUBCONTRACT_RECEIPT_TYPES] : [type];
-      const worklist = worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
+      const workOrderId = wo.ref.current?.id ?? null;
+      const worklist = workOrderId ? null : worklistOverride !== undefined ? worklistOverride : wl.activeWorklist;
       const subType = subcontractTypeOverride !== undefined ? subcontractTypeOverride : subcontractTypeFilterId;
       // The filter only applies to the Standard path today — a custom worklist's rows come from
       // the generic cross-source resolver (worklistFields.resolve), which has no
@@ -103,7 +107,7 @@ export default function SubcontractReceiptsListPage() {
         setRows(wl.normalizeRows(paging.take(merged)));
       } else {
         // One query across every selected type: exact total, sorted/paged as a single list.
-        const r = await legacyErpApi.receipts(types.length === 1 ? types[0] : types).list(term, subType ? Number(subType) : undefined, req);
+        const r = await legacyErpApi.receipts(types.length === 1 ? types[0] : types).list(term, subType ? Number(subType) : undefined, req, workOrderId);
         setRows(paging.take(r));
       }
     } catch (e: any) {
@@ -271,6 +275,7 @@ export default function SubcontractReceiptsListPage() {
           <Button variant="outline" size="sm" onClick={refresh} title="Refresh">
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
+          <WorkOrderFilterChip filter={wo.filter} onClear={wo.clear} />
           <Button size="sm" onClick={createNew}>
             <Plus className="h-3.5 w-3.5 mr-2" />Create New
           </Button>

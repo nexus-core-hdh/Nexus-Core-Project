@@ -278,7 +278,7 @@ export class PurchaseOrderService {
     }
   }
 
-  async list(search?: string, approvalStatus?: 'all' | 'approved' | 'unapproved' | 'rejected', receiptType: number = RECEIPT_TYPE, paging: ListPaging | null = null) {
+  async list(search?: string, approvalStatus?: 'all' | 'approved' | 'unapproved' | 'rejected', receiptType: number = RECEIPT_TYPE, paging: ListPaging | null = null, workOrderId?: number) {
     const cid = await this.cid();
     const statusFilter = !approvalStatus || approvalStatus === 'all'
       ? Prisma.sql``
@@ -288,13 +288,19 @@ export class PurchaseOrderService {
           ? Prisma.sql`AND ar."status" = 'rejected'`
           : Prisma.sql`AND (ar."status" IS NULL OR ar."status" IN ('pending_approval', 'draft'))`; // draft = unapproved back for correction
     const searchFilter = search ? Prisma.sql`AND ("t"."ReceiptNo" ILIKE ${`%${search}%`} OR "t"."DocumentNo" ILIKE ${`%${search}%`})` : Prisma.sql``;
+    // Task Center link (2026-12-29): only orders with a line for this Work Order — the line's own Manufacturing Order
+    // (MA_WorkOrder) or its Work Order item (MA_WorkOrderItem.WorkOrderId).
+    const workOrderFilter = workOrderId
+      ? Prisma.sql`AND EXISTS (SELECT 1 FROM "IM_OrderReceiptItem" woi LEFT JOIN "MA_WorkOrderItem" wwi ON wwi."RecId" = woi."WorkOrderReceiptItemId"
+          WHERE woi."OrderReceiptId" = t."RecId" AND COALESCE(woi."IsDeleted", 0) = 0 AND (woi."ManufacturingOrderId" = ${workOrderId} OR wwi."WorkOrderId" = ${workOrderId}))`
+      : Prisma.sql``;
     return runLegacyList(this.prisma, {
       select: Prisma.sql`${Prisma.raw(['t."RecId" as id', ...HEADER_COLUMNS.map((c) => `t."${c}" as "${camel(c)}"`)].join(', '))},
         CASE WHEN ar."status" IN ('approved', 'rejected') THEN ar."status" ELSE 'unapproved' END as "approvalStatus"`,
       // ApprovalRequest is unique per (screenKey, transactionId): the join keeps one row per order.
       from: Prisma.sql`FROM "IM_OrderReceipt" t
       LEFT JOIN "ApprovalRequest" ar ON ar."screenKey" = ${screenKeyFor(receiptType)} AND ar."transactionId" = t."RecId"::text
-      WHERE t."IsDeleted" = 0 AND t."ReceiptType" = ${receiptType} AND t."CompanyId" = ${cid} ${searchFilter} ${statusFilter}`,
+      WHERE t."IsDeleted" = 0 AND t."ReceiptType" = ${receiptType} AND t."CompanyId" = ${cid} ${searchFilter} ${statusFilter} ${workOrderFilter}`,
       sortable: { receiptNo: Prisma.sql`t."ReceiptNo"`, documentNo: Prisma.sql`t."DocumentNo"`, receiptDate: Prisma.sql`t."ReceiptDate"`, approvalStatus: Prisma.sql`ar."status"` },
       defaultSortBy: 'receiptNo', defaultSortDir: 'desc', tiebreak: Prisma.sql`t."RecId"`, legacyLimit: 50,
     }, paging, sanitizeRawRow);

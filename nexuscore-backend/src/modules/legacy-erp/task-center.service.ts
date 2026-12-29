@@ -58,6 +58,8 @@ export class TaskCenterService {
       read, department: read && g.has('task-center:department'), company: read && g.has('task-center:company'),
       // The existing Production TNA rights the row actions need.
       holdAndMilestone: g.has('production-tna:update'), openTna: g.has('production-tna:read'), openLineDaily: g.has('line-tna:read'),
+      // "Production Entry" (Order Manufacturing Entry): saving an IN / OUT entry needs one of these.
+      productionEntry: g.has('order-manufacturing:create') || g.has('order-manufacturing:update'),
       employee: read ? await this.me(userId) : null,
     };
   }
