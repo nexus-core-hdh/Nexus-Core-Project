@@ -10,6 +10,7 @@ import { CompanyCheck } from "./components/company-check";
 import { SessionExpiredDialog } from "@/components/layout/session-expired-dialog";
 import { ExceptionLogger } from "./components/exception-logger";
 import { ContentContainer } from "./components/contentContainer";
+import { RowHighlight } from "@/components/layout/row-highlight";
 
 export default async function AuthLayout({
   children
@@ -53,6 +54,7 @@ export default async function AuthLayout({
         <SiteHeader />
         <WorkspaceTabBar />
         <ExceptionLogger />
+        <RowHighlight />
         <div className="flex min-w-0 min-h-0 flex-1 flex-col">
           <ContentContainer>{children}</ContentContainer>
         </div>

@@ -61,6 +61,7 @@
     "test:production-tracking-browser": "node --test scripts/production-tracking.browser.test.mjs",
     "test:line-tna-browser": "node --test scripts/line-tna.browser.test.mjs",
     "test:task-center-browser": "node --test scripts/task-center.browser.test.mjs",
+    "test:row-highlight-browser": "node --test scripts/row-highlight.browser.test.mjs",
     "test:om-entry-line-browser": "node --test scripts/om-entry-line-price.browser.test.mjs",
     "test:email-schedules-browser": "node --test scripts/email-schedules.browser.test.mjs",
     "test:vat-rules": "node --test scripts/vat-rules.test.mjs"

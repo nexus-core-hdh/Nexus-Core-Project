@@ -384,3 +384,22 @@
   body.pt-printing [data-pt-print-root="1"] tr { break-inside: avoid; }
   @page { size: landscape; margin: 10mm; }
 }
+
+/* Row highlight (components/layout/row-highlight.tsx): the row the user clicked, in any table. Layered OVER the
+   cell's own background (background-image), so a coloured row (e.g. red = overdue) keeps its tint; unlayered, so it
+   wins over Tailwind utilities. */
+:root {
+  --row-highlight: rgb(37 99 235 / 0.13);
+  --row-highlight-edge: rgb(37 99 235);
+}
+.dark {
+  --row-highlight: rgb(59 130 246 / 0.24);
+  --row-highlight-edge: rgb(96 165 250);
+}
+tbody > tr[data-row-highlight] > td,
+tbody > tr[data-row-highlight] > th {
+  background-image: linear-gradient(var(--row-highlight), var(--row-highlight));
+}
+tbody > tr[data-row-highlight] > :first-child {
+  box-shadow: inset 3px 0 0 0 var(--row-highlight-edge);
+}
